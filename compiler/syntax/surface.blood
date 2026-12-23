@@ -53,11 +53,11 @@ pub struct Surface {
     pub pats: Vec<SurfacePat>
 }
 
-/// A declaration's visibility. Dual-Accept keeps `priv` and bare items working while `pub` lands,
-/// so this names the fact `private_item` stores: a bare item and `pub` are `Public`, `priv` is
-/// `Private`.
-@derive(Copy)
-pub enum Vis { Public, Private }
+/// A declaration's written visibility marker. Dual-Accept keeps `Bare` effectively public
+/// (`private_item` and `private` stay `false`) until bare flips to private, while preserving
+/// whether the source wrote `pub`, `priv`, or nothing.
+@derive(Eq, Copy)
+pub enum Vis { Bare, Public, Private }
 
 /// attrs and contracts are written before and after the signature; members of a trait,
 /// service, layer or impl are items of their own, in `Surface.members` (not in `items`).
@@ -70,6 +70,11 @@ pub struct SurfaceItem {
     pub span: TextSpan
     pub kind: SurfaceItemKind
     pub private_item: bool = false
+    /// Written visibility marker (`Bare` when omitted; `private_item` holds effective privacy).
+    pub vis: Vis = Vis.Bare
+    /// Span of the `pub` or `priv` token, or an empty span right after attributes and docs
+    /// where a visibility marker may be inserted.
+    pub vis_span: TextSpan = TextSpan { lo: 0, hi: 0 }
     pub attrs: Vec<SurfaceAttr> = []
     pub contracts: Vec<SurfaceContract> = []
     /// The namespace in effect: the file's, or a later `namespace` line's.
@@ -144,8 +149,25 @@ pub struct SurfaceGeneric { pub name: str, pub bounds: Vec<SurfaceTyId>, pub rel
 /// target is the byte offset of the declaration, namespace, field, or variant documented.
 pub struct SurfaceDoc { pub text: str, pub span: TextSpan, pub target: u32 }
 /// `default` is the field's declared default expression (`count: u64 = 0`).
-pub struct SurfaceField { pub name: str, pub ty: SurfaceTyId, pub span: TextSpan, pub default: Option<SurfaceExprId> = Option<SurfaceExprId>.None, pub attrs: Vec<SurfaceAttr> = [], pub private: bool = false }
-pub struct SurfaceVariant { pub name: str, pub fields: Vec<SurfaceField>, pub span: TextSpan, pub attrs: Vec<SurfaceAttr> = [], pub private: bool = false }
+pub struct SurfaceField {
+    pub name: str
+    pub ty: SurfaceTyId
+    pub span: TextSpan
+    pub default: Option<SurfaceExprId> = Option<SurfaceExprId>.None
+    pub attrs: Vec<SurfaceAttr> = []
+    pub private: bool = false
+    pub vis: Vis = Vis.Bare
+    pub vis_span: TextSpan = TextSpan { lo: 0, hi: 0 }
+}
+pub struct SurfaceVariant {
+    pub name: str
+    pub fields: Vec<SurfaceField>
+    pub span: TextSpan
+    pub attrs: Vec<SurfaceAttr> = []
+    pub private: bool = false
+    pub vis: Vis = Vis.Bare
+    pub vis_span: TextSpan = TextSpan { lo: 0, hi: 0 }
+}
 pub struct SurfaceType { pub span: TextSpan, pub kind: SurfaceTypeKind }
 pub enum SurfaceTypeKind {
     Unit

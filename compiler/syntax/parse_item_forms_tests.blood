@@ -251,6 +251,83 @@ test "pub and default stay ordinary names in binding and member positions" {
     assert match ctx.items[1].kind { SurfaceItemKind.Struct { fields } => fields[0].name == "pub", _ => false }
 }
 
+priv fn span_slice(src: str, sp: TextSpan) -> str {
+    src[sp.lo.to_u64()..sp.hi.to_u64()].clone()
+}
+
+test "Vis and vis_span distinguish bare, pub, and priv after attrs and doc comments" {
+    let src = "/// doc\n@derive(Copy)\n/// between\nstruct S {\n    /// field doc\n    @attr\n    bare: u64\n}\nstruct SPubBare { pub: u64 }\nstruct SPubPub { pub pub: u64 }\nstruct SPrivPub { priv pub: u64 }\npub enum EPubBare {\n    pub\n    Named { x: u64, pub y: u64, priv z: u64 }\n}\nenum EPubPub { pub pub }\nenum EPrivPub { priv pub }\npriv fn hidden() { () }\n/// trait doc\ntrait T {\n    fn bare_m();\n    pub fn pub_m();\n    priv fn priv_m();\n}\nlinear struct L { v: u64 }\npub linear struct PL { v: u64 }\n"
+    let t = parse(src)?
+    assert t.items.len() == 11
+
+    // Bare struct with doc before attr, attr, and doc between attr and `struct`.
+    let s = t.items[0]
+    assert s.vis == .Bare && !s.private_item
+    assert s.vis_span.lo == s.vis_span.hi && s.vis_span.lo == s.head
+    assert src[s.vis_span.lo.to_u64()..src.len()].starts_with("struct S")
+    let inserted = "${src[0..s.vis_span.lo.to_u64()]}pub ${src[s.vis_span.hi.to_u64()..src.len()]}"
+    assert inserted.contains("/// between\npub struct S")
+    let reparsed = parse(inserted)?
+    assert reparsed.items[0].vis == .Public && reparsed.items[0].attrs.len() == 1
+
+    // Struct field with doc and attr keeps both strictly above `vis_span`.
+    let SurfaceItemKind.Struct { fields: s_fields } = s.kind else { assert false; return }
+    assert s_fields[0].name == "bare" && s_fields[0].vis == .Bare && !s_fields[0].private
+    assert s_fields[0].vis_span.lo == s_fields[0].vis_span.hi
+    assert src[s_fields[0].vis_span.lo.to_u64()..src.len()].starts_with("bare: u64")
+    assert s_fields[0].vis_span.lo > s_fields[0].attrs[0].span.hi
+
+    // Contextual `pub` field names: `pub: u64`, `pub pub: u64`, `priv pub: u64`.
+    let SurfaceItemKind.Struct { fields: fb } = t.items[1].kind else { assert false; return }
+    assert fb[0].name == "pub" && fb[0].vis == .Bare && !fb[0].private
+    assert fb[0].vis_span.lo == fb[0].vis_span.hi
+    assert src[fb[0].vis_span.lo.to_u64()..src.len()].starts_with("pub: u64")
+
+    let SurfaceItemKind.Struct { fields: fp } = t.items[2].kind else { assert false; return }
+    assert fp[0].name == "pub" && fp[0].vis == .Public && !fp[0].private
+    assert span_slice(src, fp[0].vis_span) == "pub"
+    assert src[fp[0].vis_span.lo.to_u64()..src.len()].starts_with("pub pub: u64")
+
+    let SurfaceItemKind.Struct { fields: fr } = t.items[3].kind else { assert false; return }
+    assert fr[0].name == "pub" && fr[0].vis == .Private && fr[0].private
+    assert span_slice(src, fr[0].vis_span) == "priv"
+    assert src[fr[0].vis_span.lo.to_u64()..src.len()].starts_with("priv pub: u64")
+
+    // Enum variants (including contextual `pub`) and braced variant fields.
+    let e = t.items[4]
+    assert e.vis == .Public && !e.private_item && span_slice(src, e.vis_span) == "pub"
+    let SurfaceItemKind.Enum { variants: eb } = e.kind else { assert false; return }
+    assert eb[0].name == "pub" && eb[0].vis == .Bare && !eb[0].private
+    assert eb[0].vis_span.lo == eb[0].vis_span.hi
+    assert eb[1].vis == .Bare && eb[1].vis_span.lo == eb[1].vis_span.hi
+    assert eb[1].fields[0].vis == .Bare
+    assert eb[1].fields[1].vis == .Public && span_slice(src, eb[1].fields[1].vis_span) == "pub"
+    assert eb[1].fields[2].vis == .Private && span_slice(src, eb[1].fields[2].vis_span) == "priv"
+
+    let SurfaceItemKind.Enum { variants: ep } = t.items[5].kind else { assert false; return }
+    assert ep[0].name == "pub" && ep[0].vis == .Public && span_slice(src, ep[0].vis_span) == "pub"
+    let SurfaceItemKind.Enum { variants: er } = t.items[6].kind else { assert false; return }
+    assert er[0].name == "pub" && er[0].vis == .Private && span_slice(src, er[0].vis_span) == "priv"
+
+    // Private top-level fn.
+    assert t.items[7].vis == .Private && t.items[7].private_item
+    assert span_slice(src, t.items[7].vis_span) == "priv"
+
+    // Trait members.
+    let SurfaceItemKind.Trait { members, .. } = t.items[8].kind else { assert false; return }
+    assert t.items[8].vis == .Bare && src[t.items[8].vis_span.lo.to_u64()..src.len()].starts_with("trait T")
+    let m0 = t.members[members[0].index()]
+    let m1 = t.members[members[1].index()]
+    let m2 = t.members[members[2].index()]
+    assert m0.vis == .Bare && m0.vis_span.lo == m0.vis_span.hi
+    assert src[m0.vis_span.lo.to_u64()..src.len()].starts_with("fn bare_m")
+    assert m1.vis == .Public && span_slice(src, m1.vis_span) == "pub"
+    assert m2.vis == .Private && span_slice(src, m2.vis_span) == "priv"
+
+    // `linear struct` places `vis_span` before `linear`.
+    assert t.items[9].vis == .Bare && src[t.items[9].vis_span.lo.to_u64()..src.len()].starts_with("linear struct L")
+    assert t.items[10].vis == .Public && span_slice(src, t.items[10].vis_span) == "pub"
+}
 test "bundle names a bundle and keeps the layer = spelling as its alias" {
     let t = parse("bundle Native = { NativeTty, std.sys.Clock.Live }\nlayer Legacy = { A }")?
     assert t.items.len() == 2

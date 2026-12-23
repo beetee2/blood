@@ -19,32 +19,16 @@ priv fn lint_fix_edit_is_decl(e: LintFixEdit) -> bool {
 }
 
 priv fn lint_edit_cand_cmp(a: LintEditCand, b: LintEditCand) -> Ordering {
-    let ch = a.edit.hi.cmp(b.edit.hi)
-    if !(ch is Ordering.Equal) { return ch }
-    // Keep a non-empty span `[lo, hi)` before a zero-width insertion `[hi, hi)` so adjacent
-    // edits at the same right boundary do not treat each other as overlapping.
-    let a_ne = a.edit.hi > a.edit.lo
-    let b_ne = b.edit.hi > b.edit.lo
-    if a_ne != b_ne { return if a_ne { Ordering.Less } else { Ordering.Greater } }
-    // Innermost span first when ends match (higher `lo` first).
-    let cl = b.edit.lo.cmp(a.edit.lo)
-    if !(cl is Ordering.Equal) { return cl }
+    let cs_span = blood.rewrite.compare_spans(a.edit.lo, a.edit.hi, b.edit.lo, b.edit.hi)
+    if !(cs_span is .Equal) { return cs_span }
     let a_decl = lint_fix_edit_is_decl(a.edit)
     let b_decl = lint_fix_edit_is_decl(b.edit)
-    if a_decl != b_decl { return if a_decl { Ordering.Less } else { Ordering.Greater } }
+    if a_decl != b_decl { return if a_decl { .Less } else { .Greater } }
     let cs = a.edit.symbol.cmp(b.edit.symbol)
-    if !(cs is Ordering.Equal) { return cs }
+    if !(cs is .Equal) { return cs }
     let ca = a.edit.after.cmp(b.edit.after)
-    if !(ca is Ordering.Equal) { return ca }
+    if !(ca is .Equal) { return ca }
     a.idx.cmp(b.idx)
-}
-
-/// Whether `pos` is a valid edit boundary in `text`: in bounds, on a UTF-8 char boundary, and
-/// not splitting a `\r\n` CRLF pair.
-@inline
-priv fn lint_is_edit_boundary(text: str, pos: u64) -> bool {
-    if pos > text.len() || !std.text.is_char_boundary(text, pos) { return false }
-    !(pos > 0u64 && pos < text.len() && text.byte(pos - 1u64) == '\r' && text.byte(pos) == '\n')
 }
 
 /// Partition `candidates` for `text` into valid, non-overlapping `kept` edits (ordered for
@@ -56,26 +40,26 @@ priv fn lint_select_file_edits(text: str, candidates: [LintFixEdit]) -> LintEdit
     let rejected: Vec<LintFixEdit> = []
     for i in 0..candidates.len() {
         let ed = candidates[i].clone()
-        if ed.lo > ed.hi || !lint_is_edit_boundary(text, ed.lo) || !lint_is_edit_boundary(text, ed.hi) {
+        let ok = ed.lo <= ed.hi
+            && blood.rewrite.is_edit_boundary(text, ed.lo)
+            && blood.rewrite.is_edit_boundary(text, ed.hi)
+        if !ok {
             rejected.push(ed)
         } else {
             valid.push(LintEditCand { idx: i, edit: ed })
         }
     }
-    valid.sort_by(|a: LintEditCand, b: LintEditCand| -> Ordering lint_edit_cand_cmp(a, b))
+    valid.sort_by({ a, b => lint_edit_cand_cmp(a, b) })
     let kept: Vec<LintFixEdit> = []
     let deferred: Vec<LintFixEdit> = []
-    let has_last = false
-    let last_lo = 0u64
-    let last_hi = 0u64
+    let last_lo: u64 = 0
+    let last_hi: u64 = 0
     for cand in move valid {
         let ed = cand.edit
-        let overlaps = has_last && (ed.lo < last_hi || (ed.lo == last_lo && ed.hi == last_hi))
-        if overlaps {
+        if kept.len() > 0 && blood.rewrite.spans_overlap(last_lo, last_hi, ed.lo, ed.hi) {
             deferred.push(ed)
             continue
         }
-        has_last = true
         last_lo = ed.lo
         last_hi = ed.hi
         kept.push(ed)
@@ -84,22 +68,9 @@ priv fn lint_select_file_edits(text: str, candidates: [LintFixEdit]) -> LintEdit
 }
 
 /// `edits` sorted by start, none overlapping: `lint_select_file_edits` keeps only such sets.
-/// Forward splicing over disjoint ascending spans yields the exact same bytes as descending
-/// application in linear time.
 priv fn lint_splice(text: str, edits: [LintFixEdit]) -> str {
-    let total = text.len()
-    for e in edits {
-        total = total - (e.hi - e.lo) + e.after.len()
-    }
-    let out = std.text.with_capacity(total)
-    let at = 0u64
-    for e in edits {
-        if at < e.lo { out.push(text[at..e.lo]) }
-        out.push(e.after)
-        at = e.hi
-    }
-    if at < text.len() { out.push(text[at..text.len()]) }
-    out
+    let raw = [blood.rewrite.SpanEdit { lo: e.lo, hi: e.hi, after: e.after.clone() } for e in edits]
+    blood.rewrite.splice_edits(text, raw.view_of())
 }
 
 /// Whether every byte of `text[lo..hi]` is a space, tab or carriage return: an anchor's head may
@@ -695,7 +666,7 @@ priv fn lint_fix_plan_pass(
                             if !anchors.contains(eid) || matched.contains(eid) { continue }
                             let lo = base + pe.lo
                             let hi = base + pe.hi
-                            if lo >= hi || !lint_is_edit_boundary(text, lo) || !lint_is_edit_boundary(text, hi) { continue }
+                            if lo >= hi || !blood.rewrite.is_edit_boundary(text, lo) || !blood.rewrite.is_edit_boundary(text, hi) { continue }
                             if text[lo..hi] != pe.before { continue }
                             let _ = matched.insert(eid)
                             if pe.after == pe.before { continue }

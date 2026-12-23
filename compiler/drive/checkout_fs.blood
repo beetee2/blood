@@ -158,6 +158,14 @@ priv const CHECKOUT_DEFAULT_MODE: u32 = 420u32
 /// Error returned by the checked checkout writer on platforms without POSIX openat/fstatat.
 priv const CHECKOUT_UNSUPPORTED_MSG: str = "checked checkout writer is not supported on this platform"
 
+/// Device and inode tuple identifying one file object on POSIX filesystems.
+@derive(Eq, Copy)
+pub struct FileIdentity {
+    pub dev: u64
+    pub inode: u64
+    pub inode_hi: u64
+}
+
 /// A regular file snapshot captured by `CheckedCheckoutWriter.read_writable_at`. POSIX-only;
 /// callers on Windows/WASM use `k2_replace_regular_file` / `std.sys.Fs.write_os`.
 pub struct CheckedCheckoutFile {
@@ -198,10 +206,15 @@ priv fn CheckedCheckoutFile.matches_stat(f: CheckedCheckoutFile, st: std.sys.Sta
     st.inode == f.inode && st.inode_hi == f.inode_hi && st.dev == f.dev && st.len == f.len && st.modified.ns == f.modified_ns && st.changed.ns == f.changed_ns
 }
 
+/// The POSIX device and inode identity of this snapshot.
+pub fn CheckedCheckoutFile.identity(f: CheckedCheckoutFile) -> FileIdentity {
+    FileIdentity { dev: f.dev, inode: f.inode, inode_hi: f.inode_hi }
+}
+
 /// Outcome of `CheckedCheckoutWriter.replace_at`. POSIX-only; callers on Windows/WASM use
 /// `k2_replace_regular_file` / `std.sys.Fs.write_os`.
 pub enum CheckoutReplaceOutcome {
-    Published { sync_errno: Option<i32> }
+    Published { sync_errno: Option<i32>, id: Option<FileIdentity> = Option<FileIdentity>.None }
     Stale
     Failed { why: str }
 }
@@ -212,11 +225,42 @@ pub struct CheckedCheckoutWriter {
     pub temp_prefix: str
 }
 
-priv fn checkout_errno_dir_msg(code: i32) -> str {
-    if code == std.os.ENOENT { return "file not found" }
-    if code == std.os.ELOOP { return "refused to write (has a symbolic link ancestor)" }
-    if code == std.os.ENOTDIR { return "refused to write (has a non-directory ancestor)" }
-    "could not open directory (errno ${code})"
+@derive(Copy)
+priv enum CheckoutAccess {
+    ReadOnly
+    Writable
+}
+
+priv enum CheckoutOpenError {
+    NotFound
+    Symlink
+    SymlinkAncestor
+    NotRegular
+    NonDirAncestor
+    ReadOnly
+    Changed
+    Invalid { why: str }
+    Io { why: str }
+}
+
+priv fn CheckoutOpenError.message(move err: CheckoutOpenError) -> str {
+    match move err {
+        .NotFound => "file not found"
+        .Symlink => "refused to write (is a symbolic link)"
+        .SymlinkAncestor => "refused to write (has a symbolic link ancestor)"
+        .NotRegular => "refused to write (is not a regular file)"
+        .NonDirAncestor => "refused to write (has a non-directory ancestor)"
+        .ReadOnly => "refused to write (not a writable regular file)"
+        .Changed => "changed while it was read"
+        .Invalid { why } | .Io { why } => why
+    }
+}
+
+priv fn checkout_dir_open_err(code: i32) -> CheckoutOpenError {
+    if code == std.os.ENOENT { return .NotFound }
+    if code == std.os.ELOOP { return .SymlinkAncestor }
+    if code == std.os.ENOTDIR { return .NonDirAncestor }
+    .Io { why: "could not open directory (errno ${code})" }
 }
 
 priv fn checkout_unlink_quiet(parent: std.os.DirFd, name: str) needs { std.os.Libc } {
@@ -240,93 +284,121 @@ priv fn checkout_too_big_msg(limit: u64) -> str {
     }
 }
 
-/// Opens the parent directory for `parts` under `root`, refusing any invalid segment before
-/// touching the filesystem. POSIX-only; callers on Windows/WASM use `k2_replace_regular_file` /
-/// `std.sys.Fs.write_os`.
-pub fn CheckedCheckoutWriter.open_parent(root: str, parts: [str]) -> Result<std.os.DirFd, str> needs { std.os.Libc } {
-    if std.os.target() is .Windows | .Wasm { return Result.Err(CHECKOUT_UNSUPPORTED_MSG) }
-    if parts.len() == 0u64 {
-        return Result.Err("empty path")
-    }
-    for i in 0u64..parts.len() {
+priv fn checkout_open_parent(
+    root: str,
+    parts: [str],
+) -> Result<std.os.DirFd, CheckoutOpenError> needs { std.os.Libc } {
+    if std.os.target() is .Windows | .Wasm { return .Err(.Io { why: CHECKOUT_UNSUPPORTED_MSG }) }
+    if parts.len() == 0 { return .Err(.Invalid { why: "empty path" }) }
+    for i in 0..parts.len() {
         if !checkout_leaf_valid(parts[i]) {
-            return Result.Err("refused to write (invalid path segment)")
+            return .Err(.Invalid { why: "refused to write (invalid path segment)" })
         }
     }
     let root_path = if root == "" { "." } else { root }
     let cur = try { std.os.DirFd.open_dir(root_path)? } catch {
-        std.os.Errno { code } => return Result.Err(checkout_errno_dir_msg(code))
+        std.os.Errno { code } => return .Err(checkout_dir_open_err(code))
     }
-    let last = parts.len() - 1u64
-    for i in 0u64..last {
+    let last = parts.len() - 1
+    for i in 0..last {
         let next = try { cur.open_dir_at_nofollow(parts[i])? } catch {
             std.os.Errno { code } => {
                 std.os.DirFd.close_quiet(move cur)
-                return Result.Err(checkout_errno_dir_msg(code))
+                return .Err(checkout_dir_open_err(code))
             }
         }
         std.os.DirFd.close_quiet(move cur)
         cur = next
     }
-    Result.Ok(move cur)
+    .Ok(move cur)
 }
 
-/// Reads a writable regular file safely through `parent` and snapshots its metadata.
-/// POSIX-only; callers on Windows/WASM use `k2_replace_regular_file` / `std.sys.Fs.write_os`.
-pub fn CheckedCheckoutWriter.read_writable_at(parent: std.os.DirFd, base: str, max_bytes: Option<u64>) -> Result<CheckedCheckoutFile, str> needs { std.os.Libc } {
-    if std.os.target() is .Windows | .Wasm { return Result.Err(CHECKOUT_UNSUPPORTED_MSG) }
+/// Opens the parent directory for `parts` under `root`, refusing any invalid segment before
+/// touching the filesystem. POSIX-only; callers on Windows/WASM use `k2_replace_regular_file` /
+/// `std.sys.Fs.write_os`.
+pub fn CheckedCheckoutWriter.open_parent(
+    root: str,
+    parts: [str],
+) -> Result<std.os.DirFd, str> needs { std.os.Libc } {
+    match move checkout_open_parent(root, parts) {
+        .Ok(fd) => .Ok(move fd)
+        .Err(err) => .Err((move err).message())
+    }
+}
+
+priv fn checkout_read_at(
+    parent: std.os.DirFd,
+    base: str,
+    max_bytes: Option<u64>,
+    access: CheckoutAccess,
+) -> Result<CheckedCheckoutFile, CheckoutOpenError> needs { std.os.Libc } {
+    if std.os.target() is .Windows | .Wasm { return .Err(.Io { why: CHECKOUT_UNSUPPORTED_MSG }) }
     if !checkout_leaf_valid(base) {
-        return Result.Err("refused to write (invalid file name)")
+        return .Err(.Invalid { why: "refused to write (invalid file name)" })
     }
     let base_bytes = std.bytes.of_str(base)
     let rd_flags: i32 = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow() | std.os.O_CLOEXEC
     let opened = try {
-        Result<std.os.Fd, i32>.Ok(parent.open_at_bytes(base_bytes.view_of(), rd_flags, 0u32)?)
+        Result<std.os.Fd, i32>.Ok(parent.open_at_bytes(base_bytes.view_of(), rd_flags, 0)?)
     } catch {
         std.os.Errno { code } => Result<std.os.Fd, i32>.Err(code)
     }
     let fd = match move opened {
-        Result.Ok(fd) => move fd
-        Result.Err(code) => {
-            if code == std.os.ENOENT { return Result.Err("file not found") }
-            if code == std.os.ELOOP { return Result.Err("refused to write (is a symbolic link)") }
-            if code == std.os.EISDIR { return Result.Err("refused to write (is not a regular file)") }
-            return Result.Err("could not be opened (errno ${code})")
+        .Ok(fd) => move fd
+        .Err(code) => {
+            if code == std.os.ENOENT { return .Err(.NotFound) }
+            if code == std.os.ELOOP { return .Err(.Symlink) }
+            if code == std.os.EISDIR { return .Err(.NotRegular) }
+            return .Err(.Io { why: "could not be opened (errno ${code})" })
         }
     }
     defer { std.os.close_quiet(move fd) }
     let st = try { std.sys.stat_meta(fd.borrow().fstat()?) } catch {
-        std.os.Errno { code } => return Result.Err("could not be inspected (errno ${code})")
+        std.os.Errno { code } => return .Err(.Io { why: "could not be inspected (errno ${code})" })
     }
-    if !(st.kind is std.sys.FileKind.File) {
-        return Result.Err("refused to write (is not a regular file)")
+    if !(st.kind is .File) { return .Err(.NotRegular) }
+    if access is .Writable && st.mode != 0 && (st.mode & CHECKOUT_WRITE_BITS) == 0 {
+        return .Err(.ReadOnly)
     }
-    if st.mode != 0u16 && (st.mode & CHECKOUT_WRITE_BITS) == 0u16 {
-        return Result.Err("refused to write (not a writable regular file)")
+    if max_bytes is .Some(limit) && st.len > limit {
+        return .Err(.Invalid { why: checkout_too_big_msg(limit) })
     }
-    if max_bytes is Option.Some(limit) && st.len > limit {
-        return Result.Err(checkout_too_big_msg(limit))
+    if st.len >= std.sys.MAX_FILE_LEN {
+        return .Err(.Invalid { why: "is too large to read" })
     }
-    let cap: u64 = if st.len < 65_536u64 { st.len + 1u64 } else { 65_536u64 }
+    let cap: u64 = if st.len < 65_536 { st.len + 1 } else { 65_536 }
     let buf = std.bytes.Bytes.with_capacity(cap)
     loop {
         // `buf.len() <= st.len` holds on entry: the loop exits as soon as a read passes `st.len`.
         let rem = st.len - buf.len()
-        let want: u64 = if rem < 8192u64 { rem + 1u64 } else { 8192u64 }
+        let want: u64 = if rem < 8192 { rem + 1 } else { 8192 }
         let n = try { buf.read_from_fd_upto(fd, want)? } catch {
-            std.os.Errno { code } => return Result.Err("could not be read (errno ${code})")
+            std.os.Errno { code } => return .Err(.Io { why: "could not be read (errno ${code})" })
         }
-        if n == 0u64 { break }
-        if max_bytes is Option.Some(limit) && buf.len() > limit {
-            return Result.Err(checkout_too_big_msg(limit))
+        if n == 0 { break }
+        if max_bytes is .Some(limit) && buf.len() > limit {
+            return .Err(.Invalid { why: checkout_too_big_msg(limit) })
         }
-        if buf.len() > st.len { return Result.Err("changed while it was read") }
+        if buf.len() > st.len { return .Err(.Changed) }
     }
-    if buf.len() != st.len { return Result.Err("changed while it was read") }
+    if buf.len() != st.len { return .Err(.Changed) }
     let text = try { std.bytes.to_str(buf.view_of())? } catch {
-        std.Malformed { .. } => return Result.Err("file is not valid UTF-8")
+        std.Malformed { .. } => return .Err(.Invalid { why: "file is not valid UTF-8" })
     }
-    Result.Ok(CheckedCheckoutFile.from_stat(move text, st))
+    .Ok(CheckedCheckoutFile.from_stat(move text, st))
+}
+
+/// Reads a writable regular file safely through `parent` and snapshots its metadata.
+/// POSIX-only; callers on Windows/WASM use `k2_replace_regular_file` / `std.sys.Fs.write_os`.
+pub fn CheckedCheckoutWriter.read_writable_at(
+    parent: std.os.DirFd,
+    base: str,
+    max_bytes: Option<u64>,
+) -> Result<CheckedCheckoutFile, str> needs { std.os.Libc } {
+    match move checkout_read_at(parent, base, max_bytes, .Writable) {
+        .Ok(file) => .Ok(file)
+        .Err(err) => .Err((move err).message())
+    }
 }
 
 /// Replaces `base` with `replacement` via atomic rename after checking that `orig`'s metadata still matches immediately before the rename; callers needing a strict conditional update must serialize concurrent writers.
@@ -358,10 +430,13 @@ pub fn CheckedCheckoutWriter.replace_at(w: CheckedCheckoutWriter, parent: std.os
             }
             Result.Ok(fd) => move fd
         }
+        let tmp_id: Option<FileIdentity> = .None
         let io_err: Option<i32> = try {
             std.os.write_all(tmp_fd, out_bytes.view_of())?
-            if orig.mode_to_apply() is Option.Some(mode) { std.os.fchmod(tmp_fd.borrow().raw, mode)? }
+            if orig.mode_to_apply() is .Some(mode) { std.os.fchmod(tmp_fd.borrow().raw, mode)? }
             std.os.sync(tmp_fd)?
+            let tst = std.sys.stat_meta(tmp_fd.borrow().fstat()?)
+            tmp_id = .Some(FileIdentity { dev: tst.dev, inode: tst.inode, inode_hi: tst.inode_hi })
             Option<i32>.None
         } catch {
             std.os.Errno { code } => Option<i32>.Some(code)
@@ -413,9 +488,9 @@ pub fn CheckedCheckoutWriter.replace_at(w: CheckedCheckoutWriter, parent: std.os
         }
         return try {
             parent.sync()?
-            CheckoutReplaceOutcome.Published { sync_errno: Option<i32>.None }
+            .Published { sync_errno: .None, id: tmp_id }
         } catch {
-            std.os.Errno { code } => CheckoutReplaceOutcome.Published { sync_errno: Option<i32>.Some(code) }
+            std.os.Errno { code } => .Published { sync_errno: .Some(code), id: tmp_id }
         }
     }
     CheckoutReplaceOutcome.Failed { why: "could not allocate unique temp file" }
@@ -431,6 +506,25 @@ pub fn CheckedCheckoutWriter.replace_at(w: CheckedCheckoutWriter, parent: std.os
 /// Because `write_os` flushes the parent directory after renaming (`save_atomic_bytes`), `false`
 /// can still return after `text` was published; callers that roll back must account for that. No
 /// file-size limit is applied here; callers enforce their own caps.
+/// Whether every ancestor of normalized `rel` under `root` is a real directory and its leaf is
+/// a regular file (`lstat`), used on the non-`DirFd` fallback path.
+priv fn checkout_no_symlink_under(root: str, rel: str) -> bool needs { std.sys.Fs } {
+    if checkout_rel_fault(rel) is .Some(_) { return false }
+    let parts = rel.split("/")
+    let cur = if root == "" || root == "." { "" } else { root.clone() }
+    let last = parts.len()
+    for i in 0..last {
+        cur = if cur == "" { parts[i].clone() } else { "${cur}/${parts[i]}" }
+        let st = match (try std.sys.Fs.lstat(cur)) {
+            .Ok(v) => v
+            .Err(_) => return false
+        }
+        let ok = if i + 1 == last { st.kind is .File } else { st.kind is .Dir }
+        if !ok { return false }
+    }
+    true
+}
+
 priv fn k2_replace_regular_file(full: str, text: str) -> bool needs { std.sys.Fs } {
     let st = try { std.sys.Fs.stat(full)? } catch { std.sys.IoError { .. } => return false }
     if !(st.kind is std.sys.FileKind.File) { return false }

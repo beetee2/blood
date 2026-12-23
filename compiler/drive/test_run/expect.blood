@@ -638,23 +638,6 @@ pub fn expect_rewrite_source(file: str, src: str, edits: Vec<ExpectRecord>) -> E
     ExpectRewrite { text: out, updated, warnings }
 }
 
-priv fn expect_no_symlink_under(root: str, rel: str) -> bool needs { std.sys.Fs } {
-    let parts = rel.split("/")
-    let cur = if root == "" || root == "." { "" } else { root.clone() }
-    let last = parts.len()
-    if last == 0u64 { return false }
-    for i in 0u64..last {
-        cur = if cur == "" { parts[i].clone() } else { "${cur}/${parts[i]}" }
-        let st = match (try std.sys.Fs.lstat(cur)) {
-            Result.Ok(v) => v
-            Result.Err { .. } => return false
-        }
-        let ok = if i + 1u64 == last { st.kind is std.sys.FileKind.File } else { st.kind is std.sys.FileKind.Dir }
-        if !ok { return false }
-    }
-    true
-}
-
 priv fn expect_read_file_text(mut disk: blood.drive_core.Disk, root: str, rel: str) -> Result<str, str> needs { std.os.Libc } {
     let full = cli_disk_for_rel(root, rel)
     let read = try { ing_read_checkout(mut disk, root, rel, full, Option<u64>.Some(blood.drive_core.PKG_MANIFEST_MAX_BYTES))? } catch {
@@ -791,10 +774,10 @@ priv fn expect_update_file_posix(
     if rw.text == orig.text { return ExpectFileOutcome.Unchanged { warnings: rw.warnings, updated: rw.updated } }
     let writer = CheckedCheckoutWriter { temp_prefix: ".blood-expect" }
     match writer.replace_at(parent, base, orig, rw.text) {
-        CheckoutReplaceOutcome.Published { sync_errno: .None } => {
+        CheckoutReplaceOutcome.Published { sync_errno: .None, .. } => {
             ExpectFileOutcome.Published { warnings: rw.warnings, updated: rw.updated, sync_warning: "" }
         }
-        CheckoutReplaceOutcome.Published { sync_errno: .Some(code) } => {
+        CheckoutReplaceOutcome.Published { sync_errno: .Some(code), .. } => {
             ExpectFileOutcome.Published { warnings: rw.warnings, updated: rw.updated, sync_warning: "expect update warning: wrote ${rel}, but parent directory fsync failed (errno ${code})" }
         }
         CheckoutReplaceOutcome.Stale => {
@@ -828,7 +811,7 @@ priv fn expect_update_file_fallback(
     if rw.updated == 0u64 { return ExpectFileOutcome.Unchanged { warnings: rw.warnings, updated: 0u64 } }
     if rw.text == orig { return ExpectFileOutcome.Unchanged { warnings: rw.warnings, updated: rw.updated } }
     let full = cli_disk_for_rel(root, rel)
-    if !expect_no_symlink_under(root, rel) || !k2_replace_regular_file(full, rw.text) {
+    if !checkout_no_symlink_under(root, rel) || !k2_replace_regular_file(full, rw.text) {
         let warnings = rw.warnings
         warnings.push("expect update skipped ${rel}: refused to write (not a writable regular file or symlink in path)")
         return ExpectFileOutcome.Skipped { warnings }

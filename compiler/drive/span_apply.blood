@@ -1,0 +1,554 @@
+/// Confined multi-file span-edit applier shared by `blood lint --fix` and `blood rewrite`.
+/// Validates generation-tagged byte-range edits and workspace-relative `.blood` paths, verifies
+/// stale bytes and POSIX file identity (`dev`/`inode`) through `DirFd`/`O_NOFOLLOW`, writes
+/// atomically per file, and performs best-effort rollback when a batch fails mid-flight (not
+/// crash-atomic across `SIGKILL`).
+namespace blood.drive;
+
+/// One span edit tagged with the snapshot generation its byte offsets came from.
+@derive(Eq)
+priv struct TaggedSpanEdit {
+    priv gen: u64
+    priv edit: blood.rewrite.SpanEdit
+}
+
+/// Why a staged span edit could not be applied to a file snapshot.
+@derive(Eq, Copy)
+priv enum SpanEditError {
+    StaleGeneration { index: u64, expected: u64, actual: u64 }
+    Inverted { index: u64, lo: u64, hi: u64 }
+    OutOfBounds { index: u64, lo: u64, hi: u64, len: u64 }
+    InvalidBoundary { index: u64, offset: u64 }
+    Overlap { first: u64, second: u64 }
+}
+
+priv struct IndexedSpanEdit {
+    priv index: u64
+    priv edit: blood.rewrite.SpanEdit
+}
+
+/// Why a checkout-relative path is rejected before any file read or write.
+@derive(Eq)
+priv enum EditPathError {
+    UnsafePath { why: str }
+    ForbiddenDir
+    NotBloodFile
+    ManifestDenied
+    DuplicatePath
+}
+
+/// One planned whole-file replacement beneath a checkout root (replace `base` with `next` when
+/// the file on disk still matches `base` and, when set, `identity`).
+priv struct FileEditPlan {
+    priv path: str
+    priv base: str
+    priv next: str
+    priv identity: Option<FileIdentity> = .None
+}
+
+/// Why a batch commit aborted before publishing every planned file.
+@derive(Eq)
+priv enum CommitAbort {
+    PathDenied { path: str, reason: EditPathError }
+    NotAFile { path: str }
+    Stale { path: str }
+    WriteFailed { path: str }
+}
+
+/// Result of committing a batch of whole-file replacements.
+priv enum CommitOutcome {
+    Applied { committed: Vec<str> }
+    Aborted { abort: CommitAbort, unrestored: Vec<str> }
+}
+
+/// One confined regular-file snapshot read from beneath a checkout root.
+priv struct ConfinedSnapshot {
+    priv path: str
+    priv text: str
+    priv identity: Option<FileIdentity> = .None
+}
+
+/// One staged batch of generation-tagged span edits against a single file snapshot.
+priv struct FileSpanBatch {
+    priv path: str
+    priv gen: u64
+    priv base: str
+    priv identity: Option<FileIdentity> = .None
+    priv edits: Vec<TaggedSpanEdit>
+}
+
+/// Outcome of validating and applying staged span-edit batches across one or more files.
+priv enum SpanApplyOutcome {
+    Applied { committed: Vec<str> }
+    InvalidSpan { path: str, error: SpanEditError }
+    Aborted { abort: CommitAbort, unrestored: Vec<str> }
+}
+
+/// Package-private seam invoked before atomic file replacement so tests can deterministically
+/// inject pre- and post-publish failures on both the POSIX `DirFd` path and the `Fs.write_os`
+/// fallback, matching `LintExecHook` and `TestRunReadHook`.
+priv enum FileReplaceFault {
+    Pass
+    FailBefore
+    FailAfter
+    FailAfterOverwrite { text: str }
+}
+
+priv service FileReplaceHook {
+    fn on_replace(full: str) -> FileReplaceFault;
+}
+
+priv layer NoFileReplaceHook: FileReplaceHook {
+    fn on_replace(_full: str) -> FileReplaceFault { .Pass }
+}
+
+@derive(Copy)
+priv enum EditIoMode {
+    DirFd
+    FsFallback
+}
+
+@derive(Copy)
+priv enum ReplaceStatus {
+    Published { id: Option<FileIdentity> }
+    Stale
+    NotAFile
+    Failed { published: Option<FileIdentity> }
+}
+
+priv struct FileInspection {
+    priv text: str
+    priv identity: Option<FileIdentity>
+}
+
+/// Choose POSIX `DirFd`/`O_NOFOLLOW` replacement on system disks when supported.
+@inline
+priv fn edit_io_mode(disk: blood.drive_core.Disk) -> EditIoMode {
+    if disk.is_system() && !(std.os.target() is .Windows | .Wasm) { .DirFd } else { .FsFallback }
+}
+
+priv fn check_span(text: str, index: u64, lo: u64, hi: u64) fails { SpanEditError } {
+    if lo > hi { fail .Inverted { index, lo, hi } }
+    if hi > text.len() { fail .OutOfBounds { index, lo, hi, len: text.len() } }
+    if !blood.rewrite.is_edit_boundary(text, lo) { fail .InvalidBoundary { index, offset: lo } }
+    if !blood.rewrite.is_edit_boundary(text, hi) { fail .InvalidBoundary { index, offset: hi } }
+}
+
+/// Validate and splice every edit in `edits` against `text` at `current_gen`, failing atomically
+/// on stale generations, inverted or out-of-bounds spans, mid-UTF-8/mid-CRLF offsets, or overlaps.
+priv fn apply_span_edits(
+    text: str,
+    current_gen: u64,
+    edits: [TaggedSpanEdit],
+) -> str fails { SpanEditError } {
+    if edits.len() == 0 { return text.clone() }
+    let items: Vec<IndexedSpanEdit> = Vec.with_capacity(edits.len())
+    for i in 0..edits.len() {
+        let tagged = edits[i]
+        if tagged.gen != current_gen {
+            fail .StaleGeneration { index: i, expected: current_gen, actual: tagged.gen }
+        }
+        check_span(text, i, tagged.edit.lo, tagged.edit.hi)?
+        items.push(IndexedSpanEdit { index: i, edit: tagged.edit.clone() })
+    }
+    items.sort_by({ a, b =>
+        let c = blood.rewrite.compare_spans(a.edit.lo, a.edit.hi, b.edit.lo, b.edit.hi)
+        if c is .Equal { a.index.cmp(b.index) } else { c }
+    })
+    let ordered: Vec<blood.rewrite.SpanEdit> = Vec.with_capacity(items.len())
+    let prev_index: u64 = 0
+    let prev_lo: u64 = 0
+    let prev_hi: u64 = 0
+    for item in move items {
+        if ordered.len() > 0
+            && blood.rewrite.spans_overlap(prev_lo, prev_hi, item.edit.lo, item.edit.hi)
+        {
+            fail .Overlap { first: prev_index, second: item.index }
+        }
+        prev_index = item.index
+        prev_lo = item.edit.lo
+        prev_hi = item.edit.hi
+        ordered.push(item.edit)
+    }
+    blood.rewrite.splice_edits(text, ordered.view_of())
+}
+
+/// Validate that `rel` is a normalized checkout-relative `.blood` source file outside reserved
+/// directories (`.git`, `.github`, `.blood`, `target`) and manifests, returning its path segments.
+priv fn check_edit_path(rel: str) -> Result<Vec<str>, EditPathError> {
+    if checkout_rel_fault(rel) is .Some(why) {
+        return .Err(.UnsafePath { why })
+    }
+    let parts = rel.split("/")
+    let last = parts.len() - 1
+    for i in 0..last {
+        let lower = std.text.lower(parts[i])
+        if lower == ".git" || lower == ".github" || lower == ".blood" || lower == "target" {
+            return .Err(.ForbiddenDir)
+        }
+    }
+    let leaf = parts[last]
+    if !leaf.ends_with(".blood") || leaf == ".blood" {
+        return .Err(.NotBloodFile)
+    }
+    if blood.drive_core.manifest_data_file(std.text.lower(rel)) {
+        return .Err(.ManifestDenied)
+    }
+    .Ok(parts)
+}
+
+/// Read the UTF-8 text of `rel` under `root`, or `.None` when missing, refused, or non-UTF-8.
+priv fn read_checkout_text(
+    mut disk: blood.drive_core.Disk,
+    root: str,
+    rel: str,
+) -> Option<str> needs { std.os.Libc } {
+    let raw = match qv2_read(mut disk, root, rel) {
+        .Ok(value) => value
+        .Err(_) => return .None
+    }
+    match qv2_text(raw, rel) {
+        .Ok(value) => .Some(value)
+        .Err(_) => .None
+    }
+}
+
+priv fn inspect_regular_posix(
+    root: str,
+    parts: [str],
+) -> Option<FileInspection> needs { std.os.Libc } {
+    let parent = match checkout_open_parent(root, parts) {
+        .Ok(fd) => move fd
+        .Err(_) => return .None
+    }
+    defer { std.os.DirFd.close_quiet(move parent) }
+    let leaf = parts[parts.len() - 1]
+    match checkout_read_at(parent, leaf, .None, .ReadOnly) {
+        .Ok(file) => {
+            let id = file.identity()
+            .Some(FileInspection { text: file.text, identity: .Some(id) })
+        }
+        .Err(_) => .None
+    }
+}
+
+priv fn inspect_regular_file(
+    mut disk: blood.drive_core.Disk,
+    root: str,
+    rel: str,
+    parts: [str],
+    mode: EditIoMode,
+) -> Option<FileInspection> needs { std.os.Libc, std.sys.Fs } {
+    match mode {
+        .DirFd => inspect_regular_posix(root, parts)
+        .FsFallback => {
+            if !checkout_no_symlink_under(root, rel) { return .None }
+            let text = read_checkout_text(mut disk, root, rel)?
+            if !checkout_no_symlink_under(root, rel) { return .None }
+            .Some(FileInspection { text, identity: .None })
+        }
+    }
+}
+
+/// Read an editable `.blood` file beneath `root` using `DirFd`/`O_NOFOLLOW` on POSIX, returning
+/// its UTF-8 bytes and file identity for later stale-checked commits.
+priv fn read_confined_file(
+    mut disk: blood.drive_core.Disk,
+    root: str,
+    rel: str,
+) -> Result<ConfinedSnapshot, CommitAbort> needs { std.os.Libc, std.sys.Fs } {
+    let parts = match check_edit_path(rel) {
+        .Ok(p) => p
+        .Err(reason) => return .Err(.PathDenied { path: rel.clone(), reason })
+    }
+    match inspect_regular_file(mut disk, root, rel, parts.view_of(), edit_io_mode(disk)) {
+        .Some(snap) => .Ok(ConfinedSnapshot {
+            path: rel.clone(), text: snap.text, identity: snap.identity,
+        })
+        .None => .Err(.NotAFile { path: rel.clone() })
+    }
+}
+
+priv fn preflight_regular_posix(root: str, parts: [str]) -> bool needs { std.os.Libc } {
+    let parent = match checkout_open_parent(root, parts) {
+        .Ok(fd) => move fd
+        .Err(_) => return false
+    }
+    defer { std.os.DirFd.close_quiet(move parent) }
+    let leaf_bytes = std.bytes.of_str(parts[parts.len() - 1])
+    try {
+        let st = std.sys.stat_meta(
+            parent.fstatat_bytes(leaf_bytes.view_of(), std.os.AT_SYMLINK_NOFOLLOW)?,
+        )
+        st.kind is .File
+    } catch {
+        std.os.Errno { .. } => false
+    }
+}
+
+priv fn replace_one_posix(
+    root: str,
+    parts: [str],
+    plan: FileEditPlan,
+    temp_prefix: str,
+) -> ReplaceStatus needs { std.os.Libc, std.sys.Fs, FileReplaceHook } {
+    let parent = match checkout_open_parent(root, parts) {
+        .Ok(fd) => move fd
+        .Err(.NotFound | .Symlink | .SymlinkAncestor | .NotRegular | .NonDirAncestor) => {
+            return .NotAFile
+        }
+        .Err(.ReadOnly | .Changed | .Invalid { .. } | .Io { .. }) => {
+            return .Failed { published: .None }
+        }
+    }
+    defer { std.os.DirFd.close_quiet(move parent) }
+    let leaf = parts[parts.len() - 1]
+    let orig = match checkout_read_at(parent, leaf, .None, .Writable) {
+        .Ok(file) => file
+        .Err(.NotFound | .Symlink | .SymlinkAncestor | .NotRegular | .NonDirAncestor) => {
+            return .NotAFile
+        }
+        .Err(.Changed) => return .Stale
+        .Err(.ReadOnly | .Invalid { .. } | .Io { .. }) => return .Failed { published: .None }
+    }
+    if plan.identity is .Some(expected) && orig.identity() != expected { return .Stale }
+    if orig.text != plan.base { return .Stale }
+    let full = cli_disk_for_rel(root, plan.path)
+    let writer = CheckedCheckoutWriter { temp_prefix: temp_prefix.clone() }
+    match FileReplaceHook.on_replace(full) {
+        .Pass => match writer.replace_at(parent, leaf, orig, plan.next) {
+            .Published { sync_errno: .None, id } => .Published { id }
+            .Published { sync_errno: .Some(_), id } => .Failed { published: id }
+            .Stale => .Stale
+            .Failed { .. } => .Failed { published: .None }
+        }
+        .FailBefore => .Failed { published: .None }
+        .FailAfter => match writer.replace_at(parent, leaf, orig, plan.next) {
+            .Published { id, .. } => .Failed { published: id }
+            .Stale => .Stale
+            .Failed { .. } => .Failed { published: .None }
+        }
+        .FailAfterOverwrite { text } => {
+            let _ = writer.replace_at(parent, leaf, orig, text)
+            .Failed { published: .None }
+        }
+    }
+}
+
+priv fn replace_one_fallback(
+    mut disk: blood.drive_core.Disk,
+    root: str,
+    plan: FileEditPlan,
+) -> ReplaceStatus needs { std.os.Libc, std.sys.Fs, FileReplaceHook } {
+    if !checkout_no_symlink_under(root, plan.path) { return .NotAFile }
+    if read_checkout_text(mut disk, root, plan.path) != .Some(plan.base.clone()) { return .Stale }
+    if !checkout_no_symlink_under(root, plan.path) { return .NotAFile }
+    let full = cli_disk_for_rel(root, plan.path)
+    let ok = match FileReplaceHook.on_replace(full) {
+        .Pass => k2_replace_regular_file(full, plan.next)
+        .FailBefore => false
+        .FailAfter => {
+            let _ = k2_replace_regular_file(full, plan.next)
+            false
+        }
+        .FailAfterOverwrite { text } => {
+            let _ = k2_replace_regular_file(full, text)
+            false
+        }
+    }
+    if ok { .Published { id: .None } } else { .Failed { published: .None } }
+}
+
+priv fn replace_one(
+    mut disk: blood.drive_core.Disk,
+    root: str,
+    parts: [str],
+    plan: FileEditPlan,
+    temp_prefix: str,
+    mode: EditIoMode,
+) -> ReplaceStatus needs { std.os.Libc, std.sys.Fs, FileReplaceHook } {
+    match mode {
+        .DirFd => replace_one_posix(root, parts, plan, temp_prefix)
+        .FsFallback => replace_one_fallback(mut disk, root, plan)
+    }
+}
+
+priv fn snapshot_matches(
+    snap: FileInspection,
+    want_text: str,
+    want_id: Option<FileIdentity>,
+) -> bool {
+    if snap.text != want_text { return false }
+    match want_id {
+        .Some(expected) => snap.identity == .Some(expected)
+        .None => true
+    }
+}
+
+/// Best-effort rollback of inverse `restore` plans, refusing to overwrite any entry that became a
+/// symlink or FIFO or no longer matches the expected bytes and identity. Returns the paths that
+/// could not be confirmed restored.
+priv fn rollback_files_hooked(
+    mut disk: blood.drive_core.Disk,
+    root: str,
+    restore: [FileEditPlan],
+    temp_prefix: str,
+) -> Vec<str> needs { std.os.Libc, std.sys.Fs, FileReplaceHook } {
+    let mode = edit_io_mode(disk)
+    let lost: Vec<str> = []
+    for entry in restore {
+        let parts = match check_edit_path(entry.path) {
+            .Ok(p) => p
+            .Err(_) => {
+                lost.push(entry.path.clone())
+                continue
+            }
+        }
+        match replace_one(mut disk, root, parts.view_of(), entry, temp_prefix, mode) {
+            .Published { .. } => ()
+            .Stale | .NotAFile => lost.push(entry.path.clone())
+            .Failed { published } => {
+                let restored = match inspect_regular_file(
+                    mut disk, root, entry.path, parts.view_of(), mode,
+                ) {
+                    .Some(snap) => snapshot_matches(snap, entry.next, published)
+                    .None => false
+                }
+                if !restored { lost.push(entry.path.clone()) }
+            }
+        }
+    }
+    lost
+}
+
+priv fn inverse_plan(entry: FileEditPlan, id: Option<FileIdentity>) -> FileEditPlan {
+    FileEditPlan {
+        path: entry.path.clone(),
+        base: entry.next.clone(),
+        next: entry.base.clone(),
+        identity: id,
+    }
+}
+
+/// Commit `changes` with path confinement, preflight regular-file checks, stale-byte and
+/// file-identity verification, per-file atomic replace, and best-effort rollback on failure.
+priv fn commit_file_edits_hooked(
+    mut disk: blood.drive_core.Disk,
+    root: str,
+    changes: [FileEditPlan],
+    temp_prefix: str,
+) -> CommitOutcome needs { std.os.Libc, std.sys.Fs, FileReplaceHook } {
+    let mode = edit_io_mode(disk)
+    let seen = Set.new<str>()
+    let parsed: Vec<Vec<str>> = Vec.with_capacity(changes.len())
+    for entry in changes {
+        let parts = match check_edit_path(entry.path) {
+            .Ok(p) => p
+            .Err(reason) => return .Aborted {
+                abort: .PathDenied { path: entry.path.clone(), reason },
+                unrestored: [],
+            }
+        }
+        if !seen.insert(entry.path.clone()) {
+            return .Aborted {
+                abort: .PathDenied { path: entry.path.clone(), reason: .DuplicatePath },
+                unrestored: [],
+            }
+        }
+        parsed.push(parts)
+    }
+    for i in 0..changes.len() {
+        let ok = match mode {
+            .DirFd => preflight_regular_posix(root, parsed[i].view_of())
+            .FsFallback => checkout_no_symlink_under(root, changes[i].path)
+        }
+        if !ok {
+            return .Aborted {
+                abort: .NotAFile { path: changes[i].path.clone() },
+                unrestored: [],
+            }
+        }
+    }
+    let undo: Vec<FileEditPlan> = []
+    let names: Vec<str> = []
+    for i in 0..changes.len() {
+        let entry = changes[i]
+        let parts = parsed[i].view_of()
+        match replace_one(mut disk, root, parts, entry, temp_prefix, mode) {
+            .Published { id } => {
+                undo.push(inverse_plan(entry, id))
+                names.push(entry.path.clone())
+            }
+            .NotAFile => {
+                let unrestored = rollback_files_hooked(mut disk, root, undo.view_of(), temp_prefix)
+                return .Aborted { abort: .NotAFile { path: entry.path.clone() }, unrestored }
+            }
+            .Stale => {
+                let unrestored = rollback_files_hooked(mut disk, root, undo.view_of(), temp_prefix)
+                return .Aborted { abort: .Stale { path: entry.path.clone() }, unrestored }
+            }
+            .Failed { published } => {
+                // `replace_at` (trailing dir sync) and `Fs.write_os` can fail after rename already
+                // published `next`. Roll back this file only when it holds `next` (matching `id`);
+                // report it unverified if an external edit or symlink stands there instead.
+                let unverified: Option<str> = .None
+                match inspect_regular_file(mut disk, root, entry.path, parts, mode) {
+                    .None => { unverified = .Some(entry.path.clone()) }
+                    .Some(snap) => {
+                        if !snapshot_matches(snap, entry.base, entry.identity) {
+                            if snapshot_matches(snap, entry.next, published) {
+                                undo.push(inverse_plan(entry, published))
+                            } else {
+                                unverified = .Some(entry.path.clone())
+                            }
+                        }
+                    }
+                }
+                let unrestored = rollback_files_hooked(mut disk, root, undo.view_of(), temp_prefix)
+                if unverified is .Some(p) { unrestored.push(p) }
+                return .Aborted { abort: .WriteFailed { path: entry.path.clone() }, unrestored }
+            }
+        }
+    }
+    .Applied { committed: names }
+}
+
+/// Commit `changes` under the default no-fault `FileReplaceHook`.
+priv fn commit_file_edits(
+    mut disk: blood.drive_core.Disk,
+    root: str,
+    changes: [FileEditPlan],
+    temp_prefix: str,
+) -> CommitOutcome needs { std.os.Libc, std.sys.Fs } {
+    provide { NoFileReplaceHook } {
+        commit_file_edits_hooked(mut disk, root, changes, temp_prefix)
+    }
+}
+
+/// Validate and splice every staged span-edit batch in memory, then commit all resulting files
+/// atomically per file with best-effort rollback.
+priv fn apply_span_batches(
+    mut disk: blood.drive_core.Disk,
+    root: str,
+    batches: [FileSpanBatch],
+    temp_prefix: str,
+) -> SpanApplyOutcome needs { std.os.Libc, std.sys.Fs } {
+    let plans: Vec<FileEditPlan> = Vec.with_capacity(batches.len())
+    for batch in batches {
+        let next = try {
+            apply_span_edits(batch.base, batch.gen, batch.edits.view_of())?
+        } catch {
+            err => return .InvalidSpan { path: batch.path.clone(), error: err }
+        }
+        plans.push(FileEditPlan {
+            path: batch.path.clone(),
+            base: batch.base.clone(),
+            next,
+            identity: batch.identity,
+        })
+    }
+    match commit_file_edits(mut disk, root, plans.view_of(), temp_prefix) {
+        .Applied { committed } => .Applied { committed }
+        .Aborted { abort, unrestored } => .Aborted { abort, unrestored }
+    }
+}
