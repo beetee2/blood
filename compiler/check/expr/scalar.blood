@@ -21,16 +21,21 @@ priv fn bare_float_fits_f32(bits: u64) -> bool {
 }
 priv const UNTYPED_CHAR_MSG: str = "the character literal has no type from its slot: annotate the binding (`let c: u32 = 'a'`), or type the field or parameter it fills"
 
-priv fn literal_hint_msg(types: blood.Types, hint: Option<blood.TyId>, msg: str, at: blood.Site) -> blood.TyId fails { blood.Rejected, blood.Unsupported } {
+priv fn literal_hint_msg(
+    types: blood.Types,
+    hint: Option<blood.TyId>,
+    move msg: Option<str>,
+    at: blood.Site,
+) -> blood.TyId fails { blood.Rejected, blood.Unsupported } {
     match hint {
-        Option.Some(value) if blood.Ordinal.index(value) < types.nodes.len() => value
-        Option.None => fail reject(at, blood.Code.UntypedLiteral, if msg.len == 0 { [] } else { [blood.DiagArg.Word { text: msg.clone() }] })
-        _ => fail missing(at, blood.Construct.Malformed)
+        .Some(value) if blood.Ordinal.index(value) < types.nodes.len() => value
+        .None => fail reject(at, .UntypedLiteral, match move msg { .Some(text) => [.Word { text }], .None => [] })
+        _ => fail missing(at, .Malformed)
     }
 }
 
 pub fn literal_hint(types: blood.Types, hint: Option<blood.TyId>, at: blood.Site) -> blood.TyId fails { blood.Rejected, blood.Unsupported } {
-    literal_hint_msg(types, hint, "", at)?
+    literal_hint_msg(types, hint, .None, at)?
 }
 
 pub fn scalar_arg(types: blood.Types, t: blood.TyId) -> blood.DiagArg { blood.DiagArg.Ty { ty: blood.detach_ty(types, t) } }
@@ -50,10 +55,33 @@ priv fn literal_is_refined(env: Env, s: State, t: blood.TyId, at: blood.Site) ->
     nominal_sig_view(env, slot, at)?.node is blood.SigNode.Refined
 }
 
+/// Base `Code.UntypedLiteral` hint text for bare literal `v` (`.None` for the default
+/// non-negative integer hint). Shared by `literal` and deferred open-literal refusal.
+priv fn scalar_untyped_lit_msg(v: std.meta.Literal) -> Option<str> {
+    match v {
+        .Int { high, .. } => if high < 0 { .Some(blood.UNTYPED_SIGNED_INT_MSG) } else { .None }
+        .Float { bits } => .Some(if bare_float_fits_f32(bits) { UNTYPED_FLOAT_MSG } else { UNTYPED_FLOAT_F64_ONLY_MSG })
+        .Char { code } => .Some(if code < 128 { blood.UNTYPED_CHAR_ASCII_MSG } else { UNTYPED_CHAR_MSG })
+        _ => .None
+    }
+}
+
+priv fn scalar_literal_hint(
+    types: blood.Types,
+    hint: Option<blood.TyId>,
+    v: std.meta.Literal,
+    at: blood.Site,
+) -> blood.TyId fails { blood.Rejected, blood.Unsupported } {
+    match scalar_untyped_lit_msg(v) {
+        .Some(msg) => literal_hint_msg(types, hint, .Some(msg), at)?
+        .None => literal_hint(types, hint, at)?
+    }
+}
+
 pub fn literal(env: Env, mut s: State, v: std.meta.Literal, hint: Option<blood.TyId>, at: blood.Site) -> blood.TyId fails { blood.Rejected, blood.Unsupported } {
     let n: blood.TyNode = match v {
         std.meta.Literal.Int { high, low } => {
-            let t = if high < 0 { literal_hint_msg(s.b.g.types, hint, blood.UNTYPED_SIGNED_INT_MSG, at)? } else { literal_hint(s.b.g.types, hint, at)? }
+            let t = scalar_literal_hint(s.b.g.types, hint, v, at)?
             match s.b.g.types.nodes[blood.Ordinal.index(t)] {
                 blood.TyNode.Int { signed, bits } => {
                     if !fits_integer(high, low, if signed { IntSign.Signed } else { IntSign.Unsigned }, bits, at)? { fail reject(at, blood.Code.LiteralOutOfRange, [scalar_arg(s.b.g.types, t), blood.DiagArg.Num { n: high.to_u64() }, blood.DiagArg.Num { n: low }]) }
@@ -67,8 +95,7 @@ pub fn literal(env: Env, mut s: State, v: std.meta.Literal, hint: Option<blood.T
             }
         }
         std.meta.Literal.Float { bits } => {
-            let fmsg = if bare_float_fits_f32(bits) { UNTYPED_FLOAT_MSG } else { UNTYPED_FLOAT_F64_ONLY_MSG }
-            let t = literal_hint_msg(s.b.g.types, hint, fmsg, at)?
+            let t = scalar_literal_hint(s.b.g.types, hint, v, at)?
             match s.b.g.types.nodes[blood.Ordinal.index(t)] {
                 blood.TyNode.Float { bits: width } if width == 16 || width == 32 || width == 64 => {
                     if width < 64 {
@@ -88,8 +115,7 @@ pub fn literal(env: Env, mut s: State, v: std.meta.Literal, hint: Option<blood.T
         }
         std.meta.Literal.Char { code } => {
             if code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff) { fail missing(at, blood.Construct.Malformed) }
-            let msg = if code < 128u32 { blood.UNTYPED_CHAR_ASCII_MSG } else { UNTYPED_CHAR_MSG }
-            let t = literal_hint_msg(s.b.g.types, hint, msg, at)?
+            let t = scalar_literal_hint(s.b.g.types, hint, v, at)?
             match s.b.g.types.nodes[blood.Ordinal.index(t)] {
                 blood.TyNode.Int { signed, bits } => {
                     if (!signed && bits == 8 && code >= 128) || !fits_integer(0, code.to_u64(), if signed { IntSign.Signed } else { IntSign.Unsigned }, bits, at)? { fail reject(at, blood.Code.LiteralOutOfRange, [scalar_arg(s.b.g.types, t), blood.DiagArg.Num { n: code.to_u64() }]) }
@@ -360,7 +386,9 @@ pub fn scalar_binary(env: Env, mut s: State, r: Request, op: std.meta.BinOp, lhs
     let same_peer = scalar_same_ty_binop(op) || compares
     let op_ctx = ScalarCtx { need_int: f is OpFamily.Integer }
     let first_peer: Option<std.meta.Expr> = if same_peer { Option.Some(two) } else { Option.None }
-    let first = scalar_expr_in_ctx(env, mut s, r, one, hint, first_peer, op_ctx)?
+    let open_check = !compares && hint is .None && scalar_open_slot_check(mut s, r.ctx.elab)
+    let one_mode = if open_check { r.ctx.elab } else { Mode.from_hint(hint, .Slot { site: site(one) }) }
+    let first = scalar_expr_in_ctx_mode(env, mut s, r, one, hint, one_mode, first_peer, op_ctx)?
     let first_ty = node_ty(mut s, first)?
     let first_open = ty_open(mut s, first_ty)
     if !first_open { first = refine_operand(env, mut s, first, one)?; first_ty = node_ty(mut s, first)? }
@@ -372,6 +400,7 @@ pub fn scalar_binary(env: Env, mut s: State, r: Request, op: std.meta.BinOp, lhs
         let byte = ty(mut s, blood.TyNode.Int { signed: false, bits: 8 }, site(r.expr))?
         Option.Some(ty(mut s, blood.TyNode.Slice { elem: byte }, site(r.expr))?)
     } else { Option.Some(first_ty) }
+    let two_mode = if first_open && open_check { r.ctx.elab } else { Mode.from_hint(two_hint, .Slot { site: site(two) }) }
     let a1 = v_operand(mut s, m1, if compares { unview_str(s, first) } else { first })?
     let m2 = v_mark(s)
     let second_peer: Option<std.meta.Expr> = if same_peer { Option.Some(one) } else { Option.None }
@@ -380,13 +409,13 @@ pub fn scalar_binary(env: Env, mut s: State, r: Request, op: std.meta.BinOp, lhs
             let saved_at = s.b.at
             let saved_span = s.b.span
             s.b.enter(entry)?
-            let out = scalar_expr_in_ctx(env, mut s, r, two, two_hint, second_peer, op_ctx)?
+            let out = scalar_expr_in_ctx_mode(env, mut s, r, two, two_hint, two_mode, second_peer, op_ctx)?
             if !s.b.is_dead() { s.b.end(blood.cfg.Term.Goto { to: cont })? }
             s.b.at = saved_at
             s.b.span = saved_span
             out
         }
-        Option.None => scalar_expr_in_ctx(env, mut s, r, two, two_hint, second_peer, op_ctx)?
+        .None => scalar_expr_in_ctx_mode(env, mut s, r, two, two_hint, two_mode, second_peer, op_ctx)?
     }
     v_settle_args(env, mut s, [a1, v_carg_at(m2, second, blood.Binder.View)])?
     if !node_open(mut s, second)? { second = refine_operand(env, mut s, second, two)? }
@@ -724,7 +753,11 @@ pub fn scalar_bare_lit(env: Env, mut s: State, v: std.meta.Literal, r: Request) 
     let expected_wire = Mode.closed(mut s, r.ctx.elab)?
     let hint = refine_hint(env, mut s, expected_wire, site(r.expr))?
     let bare = v is std.meta.Literal.Int || v is std.meta.Literal.Float || v is std.meta.Literal.Char
-    if hint is Option.None && bare && (s.elab.in_open_let > 0 || r.ctx.elab is Mode.Check) {
+    let open_scalar_check = match r.ctx.elab {
+        .Check { expected, .. } => elab_open_head_var(mut s, expected) is .Some(_)
+        .Synth => false
+    }
+    if hint is .None && bare && (s.elab.in_open_let > 0 || open_scalar_check) {
         let node = elab_defer_lit(mut s, v, r.expr)?
         let t = node_ty(mut s, node)?
         if ty_open(mut s, t) { elab_defer_pending(env, mut s, r.ctx.elab, site(r.expr), t)? }
@@ -831,159 +864,181 @@ priv fn push_loop_break_item(it: std.meta.ListItem, mut work: Vec<std.meta.Expr>
     }
 }
 
+/// Push child expressions scanned for `Break` inside one loop body without crossing into inner
+/// loops, closures, isolated concurrency bodies, or `defer`/`errdefer` actions. Returns
+/// `.Some(value)` when `node` itself is `.Break { value }`.
+priv fn loop_break_scan_children(node: std.meta.ExprNode, mut out: Vec<std.meta.Expr>) -> Option<std.meta.Expr> {
+    match node {
+        .Break { value } => { out.push(value); .Some(value) }
+        .TailLoop { inits, .. } => {
+            // `inits` evaluate before `with_loop` installs the inner loop frame.
+            let i = inits.len()
+            while i > 0 { i -= 1; out.push(inits[i].value) }
+            .None
+        }
+        .For { each } => {
+            // `source` and `else_body` run outside `for_body`'s inner loop frame.
+            if each.else_body is .Some(eb) { out.push(eb) }
+            match each.source {
+                .Range { start, end } => { out.push(end); out.push(start) }
+                .Seq { seq, .. } => out.push(seq)
+            }
+            .None
+        }
+        .Closure { .. } | .All { .. } | .Race { .. } | .Fork { .. } => .None
+        .WithTimeout { duration: a, .. }
+        | .Defer { body: a, .. }
+        | .Errdefer { body: a, .. }
+        | .Unary { operand: a, .. }
+        | .Fail { value: a }
+        | .Propagate { value: a }
+        | .Return { value: a }
+        | .Region { body: a }
+        | .Scope { body: a, .. }
+        | .Provide { body: a, .. }
+        | .ArrayRepeat { value: a, .. }
+        | .Field { base: a, .. }
+        | .Is { base: a, .. }
+        | .Assert { cond: a, .. }
+        | .Move { value: a } => { out.push(a); .None }
+        .Binary { lhs: a, rhs: b, .. }
+        | .Let { value: a, body: b, .. }
+        | .Assign { place: a, value: b }
+        | .Index { base: a, index: b } => {
+            out.push(b)
+            out.push(a)
+            .None
+        }
+        .If { cond: a, then_branch: b, else_branch: c }
+        | .ByteSlice { base: a, start: b, end: c } => {
+            out.push(c)
+            out.push(b)
+            out.push(a)
+            .None
+        }
+        .Block { stmts, has_tail, tail } => {
+            if has_tail { out.push(tail) }
+            let i = stmts.len()
+            while i > 0 { i -= 1; out.push(stmts[i]) }
+            .None
+        }
+        .Match { scrutinee, arms } => {
+            let i = arms.len()
+            while i > 0 {
+                i -= 1
+                out.push(arms[i].body)
+                if arms[i].has_guard { out.push(arms[i].guard) }
+            }
+            out.push(scrutinee)
+            .None
+        }
+        .Try { body, arms, .. } => {
+            let i = arms.len()
+            while i > 0 {
+                i -= 1
+                out.push(arms[i].body)
+                if arms[i].has_guard { out.push(arms[i].guard) }
+            }
+            out.push(body)
+            .None
+        }
+        .Call { args, .. } | .CallClosure { args, .. } => {
+            let i = args.len()
+            while i > 0 { i -= 1; out.push(args[i].value) }
+            .None
+        }
+        .Recur { args } | .Buffer { args, .. } | .Tuple { items: args } => {
+            let i = args.len()
+            while i > 0 { i -= 1; out.push(args[i]) }
+            .None
+        }
+        .StructInit { fields, .. } | .EnumInit { fields, .. } => {
+            let i = fields.len()
+            while i > 0 { i -= 1; out.push(fields[i].value) }
+            .None
+        }
+        .StructUpdate { fields, base, .. } => {
+            out.push(base)
+            let i = fields.len()
+            while i > 0 { i -= 1; out.push(fields[i].value) }
+            .None
+        }
+        .Destructure { value, else_body, body, .. } => {
+            out.push(body)
+            if else_body is .Some(eb) { out.push(eb) }
+            out.push(value)
+            .None
+        }
+        .ProvideItems { items, body } => {
+            out.push(body)
+            let i = items.len()
+            while i > 0 {
+                i -= 1
+                match items[i] {
+                    .Wiring { item } => out.push(item.value)
+                    .Service { layer, .. } => out.push(layer)
+                }
+            }
+            .None
+        }
+        .FailValue { value, on_fail } => {
+            match on_fail {
+                .Default { fallback } => out.push(fallback)
+                .Result { .. } => ()
+            }
+            out.push(value)
+            .None
+        }
+        .List { items, clause } => {
+            if clause is .Some(cl) {
+                push_loop_break_item(cl.body, mut out)
+                if cl.filter is .Some(flt) { out.push(flt) }
+                match cl.source {
+                    .Range { start, end } => { out.push(end); out.push(start) }
+                    .Seq { seq, .. } => out.push(seq)
+                }
+            }
+            let i = items.len()
+            while i > 0 { i -= 1; push_loop_break_item(items[i], mut out) }
+            .None
+        }
+        .Lit { .. }
+        | .Local { .. }
+        | .Def { .. }
+        | .Hole { .. }
+        | .Quote { .. }
+        | .Quoted { .. }
+        | .QuoteRead { .. }
+        | .QuoteLet { .. }
+        | .Unit
+        | .Bool { .. }
+        | .Int { .. }
+        | .Uint { .. }
+        | .LitU64 { .. }
+        | .LitI64 { .. }
+        | .Str { .. }
+        | .Param { .. } => .None
+    }
+}
+
 /// Collect `Break.value` expressions reachable within one loop body without crossing into inner
 /// loops, closures, isolated concurrency bodies, or `defer`/`errdefer` actions.
 priv fn collect_loop_breaks(env: Env, root: std.meta.Expr) -> Vec<std.meta.Expr> {
     let out: Vec<std.meta.Expr> = []
-    if root.id >= env.d.exprs.len() { return out }
-    let seen: Vec<bool> = Vec.filled(env.d.exprs.len(), false)
+    let n = env.d.exprs.len()
+    if root.id >= n { return out }
+    let seen = OpenLitTable { limit: n }
     let work: Vec<std.meta.Expr> = [root]
-    while work.len() > 0u64 {
+    let kids: Vec<std.meta.Expr> = []
+    while work.len() > 0 {
         let cur = work.pop() ?? break
-        if cur.id >= env.d.exprs.len() || seen[cur.id] { continue }
-        seen[cur.id] = true
-        match env.d.exprs[cur.id] {
-            std.meta.ExprNode.Break { value } => {
-                out.push(value)
-                work.push(value)
-            }
-            std.meta.ExprNode.TailLoop { inits, .. } => {
-                // `inits` evaluate before `with_loop` installs the inner loop frame.
-                let i = inits.len()
-                while i > 0u64 { i -= 1u64; work.push(inits[i].value) }
-            }
-            std.meta.ExprNode.For { each } => {
-                // `source` and `else_body` run outside `for_body`'s inner loop frame.
-                if each.else_body is Option.Some(eb) { work.push(eb) }
-                match each.source {
-                    std.meta.ForSource.Range { start, end } => { work.push(end); work.push(start) }
-                    std.meta.ForSource.Seq { seq, .. } => work.push(seq)
-                }
-            }
-            std.meta.ExprNode.Closure { .. }
-            | std.meta.ExprNode.All { .. }
-            | std.meta.ExprNode.Race { .. }
-            | std.meta.ExprNode.Fork { .. } => ()
-            std.meta.ExprNode.WithTimeout { duration: a, .. }
-            | std.meta.ExprNode.Defer { body: a, .. }
-            | std.meta.ExprNode.Errdefer { body: a, .. }
-            | std.meta.ExprNode.Unary { operand: a, .. }
-            | std.meta.ExprNode.Fail { value: a }
-            | std.meta.ExprNode.Propagate { value: a }
-            | std.meta.ExprNode.Return { value: a }
-            | std.meta.ExprNode.Region { body: a }
-            | std.meta.ExprNode.Scope { body: a, .. }
-            | std.meta.ExprNode.Provide { body: a, .. }
-            | std.meta.ExprNode.ArrayRepeat { value: a, .. }
-            | std.meta.ExprNode.Field { base: a, .. }
-            | std.meta.ExprNode.Is { base: a, .. }
-            | std.meta.ExprNode.Assert { cond: a, .. }
-            | std.meta.ExprNode.Move { value: a } => work.push(a)
-            std.meta.ExprNode.Binary { lhs: a, rhs: b, .. }
-            | std.meta.ExprNode.Let { value: a, body: b, .. }
-            | std.meta.ExprNode.Assign { place: a, value: b }
-            | std.meta.ExprNode.Index { base: a, index: b } => {
-                work.push(b)
-                work.push(a)
-            }
-            std.meta.ExprNode.If { cond: a, then_branch: b, else_branch: c }
-            | std.meta.ExprNode.ByteSlice { base: a, start: b, end: c } => {
-                work.push(c)
-                work.push(b)
-                work.push(a)
-            }
-            std.meta.ExprNode.Block { stmts, has_tail, tail } => {
-                if has_tail { work.push(tail) }
-                let i = stmts.len()
-                while i > 0u64 { i -= 1u64; work.push(stmts[i]) }
-            }
-            std.meta.ExprNode.Match { scrutinee, arms } => {
-                let i = arms.len()
-                while i > 0u64 {
-                    i -= 1u64
-                    work.push(arms[i].body)
-                    if arms[i].has_guard { work.push(arms[i].guard) }
-                }
-                work.push(scrutinee)
-            }
-            std.meta.ExprNode.Try { body, arms, .. } => {
-                let i = arms.len()
-                while i > 0u64 {
-                    i -= 1u64
-                    work.push(arms[i].body)
-                    if arms[i].has_guard { work.push(arms[i].guard) }
-                }
-                work.push(body)
-            }
-            std.meta.ExprNode.Call { args, .. } | std.meta.ExprNode.CallClosure { args, .. } => {
-                let i = args.len()
-                while i > 0u64 { i -= 1u64; work.push(args[i].value) }
-            }
-            std.meta.ExprNode.Recur { args } | std.meta.ExprNode.Buffer { args, .. } | std.meta.ExprNode.Tuple { items: args } => {
-                let i = args.len()
-                while i > 0u64 { i -= 1u64; work.push(args[i]) }
-            }
-            std.meta.ExprNode.StructInit { fields, .. } | std.meta.ExprNode.EnumInit { fields, .. } => {
-                let i = fields.len()
-                while i > 0u64 { i -= 1u64; work.push(fields[i].value) }
-            }
-            std.meta.ExprNode.StructUpdate { fields, base, .. } => {
-                work.push(base)
-                let i = fields.len()
-                while i > 0u64 { i -= 1u64; work.push(fields[i].value) }
-            }
-            std.meta.ExprNode.Destructure { value, else_body, body, .. } => {
-                work.push(body)
-                if else_body is Option.Some(eb) { work.push(eb) }
-                work.push(value)
-            }
-            std.meta.ExprNode.ProvideItems { items, body } => {
-                work.push(body)
-                let i = items.len()
-                while i > 0u64 {
-                    i -= 1u64
-                    match items[i] {
-                        std.meta.ProvideItem.Wiring { item } => work.push(item.value)
-                        std.meta.ProvideItem.Service { layer, .. } => work.push(layer)
-                    }
-                }
-            }
-            std.meta.ExprNode.FailValue { value, on_fail } => {
-                match on_fail {
-                    std.meta.OnFail.Default { fallback } => work.push(fallback)
-                    std.meta.OnFail.Result { .. } => ()
-                }
-                work.push(value)
-            }
-            std.meta.ExprNode.List { items, clause } => {
-                if clause is Option.Some(cl) {
-                    push_loop_break_item(cl.body, mut work)
-                    if cl.filter is Option.Some(flt) { work.push(flt) }
-                    match cl.source {
-                        std.meta.ForSource.Range { start, end } => { work.push(end); work.push(start) }
-                        std.meta.ForSource.Seq { seq, .. } => work.push(seq)
-                    }
-                }
-                let i = items.len()
-                while i > 0u64 { i -= 1u64; push_loop_break_item(items[i], mut work) }
-            }
-            std.meta.ExprNode.Lit { .. }
-            | std.meta.ExprNode.Local { .. }
-            | std.meta.ExprNode.Def { .. }
-            | std.meta.ExprNode.Hole { .. }
-            | std.meta.ExprNode.Quote { .. }
-            | std.meta.ExprNode.Quoted { .. }
-            | std.meta.ExprNode.QuoteRead { .. }
-            | std.meta.ExprNode.QuoteLet { .. }
-            | std.meta.ExprNode.Unit
-            | std.meta.ExprNode.Bool { .. }
-            | std.meta.ExprNode.Int { .. }
-            | std.meta.ExprNode.Uint { .. }
-            | std.meta.ExprNode.LitU64 { .. }
-            | std.meta.ExprNode.LitI64 { .. }
-            | std.meta.ExprNode.Str { .. }
-            | std.meta.ExprNode.Param { .. } => ()
+        if cur.id >= n || open_lit_table_get(seen, cur.id) is .Done { continue }
+        open_lit_table_set(mut seen, cur.id, .Done)
+        kids.truncate(0)
+        if loop_break_scan_children(env.d.exprs[cur.id], mut kids) is .Some(bval) {
+            out.push(bval)
         }
+        for ch in kids { work.push(ch) }
     }
     out
 }
@@ -992,71 +1047,11 @@ priv fn collect_loop_breaks(env: Env, root: std.meta.Expr) -> Vec<std.meta.Expr>
 /// returning `()`, which repeats a stateless loop instead of yielding a value).
 priv fn loop_body_can_fallthrough(env: Env, body: std.meta.Expr) -> bool {
     let n = env.d.exprs.len()
-    let seen: Vec<bool> = Vec.filled(n, false)
-    let work: Vec<std.meta.Expr> = [body]
-    let hops = n
-    while work.len() > 0u64 {
-        let cur = work.pop() ?? break
-        if cur.id >= n { return true }
-        if seen[cur.id] { continue }
-        if hops == 0u64 { return true }
-        seen[cur.id] = true
-        hops -= 1u64
-        match env.d.exprs[cur.id] {
-            std.meta.ExprNode.Block { has_tail: true, tail: next, .. }
-            | std.meta.ExprNode.Move { value: next }
-            | std.meta.ExprNode.Let { body: next, .. }
-            | std.meta.ExprNode.Destructure { body: next, .. }
-            | std.meta.ExprNode.Defer { body: next, .. }
-            | std.meta.ExprNode.Errdefer { body: next, .. }
-            | std.meta.ExprNode.Region { body: next }
-            | std.meta.ExprNode.Scope { body: next, .. }
-            | std.meta.ExprNode.WithTimeout { body: next, .. }
-            | std.meta.ExprNode.ProvideItems { body: next, .. }
-            | std.meta.ExprNode.Provide { body: next, .. } => work.push(next)
-            std.meta.ExprNode.If { then_branch, else_branch, .. } => {
-                work.push(else_branch)
-                work.push(then_branch)
-            }
-            std.meta.ExprNode.Match { arms, .. } => {
-                let i = arms.len()
-                while i > 0u64 { i -= 1u64; work.push(arms[i].body) }
-            }
-            std.meta.ExprNode.Try { body: inner, arms, .. } => {
-                let i = arms.len()
-                while i > 0u64 { i -= 1u64; work.push(arms[i].body) }
-                work.push(inner)
-            }
-            std.meta.ExprNode.Race { arms, .. } => {
-                if arms.len() == 0u64 { return true }
-                let i = arms.len()
-                while i > 0u64 { i -= 1u64; work.push(arms[i]) }
-            }
-            std.meta.ExprNode.TailLoop { body: inner, .. } => {
-                for b in collect_loop_breaks(env, inner) { work.push(b) }
-                work.push(inner)
-            }
-            std.meta.ExprNode.For { each } => match each.else_body {
-                Option.Some(eb) => {
-                    for b in collect_loop_breaks(env, each.body) { work.push(b) }
-                    work.push(eb)
-                }
-                Option.None => ()
-            }
-            std.meta.ExprNode.Block { has_tail: false, .. }
-            | std.meta.ExprNode.Assign { .. }
-            | std.meta.ExprNode.Assert { .. }
-            | std.meta.ExprNode.Break { .. }
-            | std.meta.ExprNode.Recur { .. }
-            | std.meta.ExprNode.Return { .. }
-            | std.meta.ExprNode.Fail { .. }
-            | std.meta.ExprNode.Unit
-            | std.meta.ExprNode.Lit { lit: std.meta.Literal.Unit } => ()
-            _ => return true
-        }
-    }
-    false
+    let ft = BoolMemoTable { limit: n }
+    let bft = BoolMemoTable { limit: n }
+    expr_pred_eval(env, .Fallthrough, body, mut ft, mut bft)
 }
+
 /// Whether `target` names a literal or subexpression inside `root` whose type contributes directly
 /// to `root`'s own type. Exhaustive over `std.meta.ExprNode`, iterative, bounded by
 /// `env.d.exprs.len()` pops (with a visited set for empty-projection states), and carrying a
@@ -1408,15 +1403,770 @@ priv fn scalar_rewrite_from_facts(env: Env, facts: ScalarPeerFacts, d: blood.Dia
     Option.Some(blood.Diag { code: d.code, site: d.site, args: [blood.DiagArg.Word { text }] })
 }
 
+/// Whether `elab` is an open `Mode.Check` expectation originating from a generic call parameter or
+/// nominal field slot whose expected type still has an unresolved head inference variable (so
+/// nominal expectations like `Box<?0>` never leak into scalar literal deferral, while keeping
+/// `let` and `loop` open-local binary parity untouched).
+priv fn scalar_open_slot_check(mut s: State, elab: Mode) -> bool {
+    match elab {
+        .Check { expected, origin: .Param { .. } | .Field { .. } } => elab_open_head_var(mut s, expected) is .Some(_)
+        _ => false
+    }
+}
+
+@derive(Copy)
+priv enum OpenLitVisit { Unseen, Visiting, Done }
+
+priv struct OpenLitTable {
+    priv limit: u64
+    priv small: Vec<(u64, OpenLitVisit)> = []
+    priv sparse: Map<u64, OpenLitVisit> = Map.new()
+}
+
+priv fn open_lit_table_get(t: OpenLitTable, id: u64) -> OpenLitVisit {
+    if id >= t.limit { return .Unseen }
+    if t.sparse.len() == 0 {
+        for pair in t.small {
+            if pair.0 == id { return pair.1 }
+        }
+        return .Unseen
+    }
+    t.sparse.get(id) ?? .Unseen
+}
+
+priv fn open_lit_table_set(mut t: OpenLitTable, id: u64, st: OpenLitVisit) {
+    if id >= t.limit { return }
+    if t.sparse.len() == 0 {
+        for i in 0..t.small.len() {
+            if t.small[i].0 == id {
+                t.small[i] = (id, st)
+                return
+            }
+        }
+        if t.small.len() < 16 {
+            t.small.push((id, st))
+            return
+        }
+        for pair in t.small { t.sparse.insert(pair.0, pair.1) }
+        t.small = []
+    }
+    t.sparse.insert(id, st)
+}
+
+/// Explicit tri-state boolean memo entry (`True` always means `true`, `False` always means `false`).
+@derive(Copy)
+priv enum BoolMemo { Unknown, False, True }
+
+priv struct BoolMemoTable {
+    priv limit: u64
+    priv small: Vec<(u64, BoolMemo)> = []
+    priv sparse: Map<u64, BoolMemo> = Map.new()
+}
+
+priv fn bool_memo_get(t: BoolMemoTable, id: u64) -> BoolMemo {
+    if id >= t.limit { return .Unknown }
+    if t.sparse.len() == 0 {
+        for pair in t.small {
+            if pair.0 == id { return pair.1 }
+        }
+        return .Unknown
+    }
+    t.sparse.get(id) ?? .Unknown
+}
+
+priv fn bool_memo_set(mut t: BoolMemoTable, id: u64, val: BoolMemo) {
+    if id >= t.limit { return }
+    if t.sparse.len() == 0 {
+        for i in 0..t.small.len() {
+            if t.small[i].0 == id {
+                t.small[i] = (id, val)
+                return
+            }
+        }
+        if t.small.len() < 16 {
+            t.small.push((id, val))
+            return
+        }
+        for pair in t.small { t.sparse.insert(pair.0, pair.1) }
+        t.small = []
+    }
+    t.sparse.insert(id, val)
+}
+
+/// Shared per-traversal loop-body memoization for `scalar_open_lit_expr_in`:
+/// - `ft`: whether a loop body can fall through
+/// - `bft`: whether any reachable `Break.value` in a loop body can fall through
+/// - `hb`: whether a loop body reaches at least one `Break`
+priv struct LoopBodyMemo {
+    priv ft: BoolMemoTable
+    priv bft: BoolMemoTable
+    priv hb: BoolMemoTable
+    priv hb_unused: BoolMemoTable
+}
+
+/// Push fallthrough-relevant child expressions for `node`. Returns `true` if `node` itself falls
+/// through immediately; pushes `ft_out` for direct fallthrough children and `bft_out` for inner
+/// loop bodies whose reachable `Break.value`s can fall through into this node.
+priv fn loop_fallthrough_edges(
+    node: std.meta.ExprNode,
+    mut ft_out: Vec<std.meta.Expr>,
+    mut bft_out: Vec<std.meta.Expr>,
+) -> bool {
+    match node {
+        .Block { has_tail: true, tail: next, .. }
+        | .Move { value: next }
+        | .Let { body: next, .. }
+        | .Destructure { body: next, .. }
+        | .Defer { body: next, .. }
+        | .Errdefer { body: next, .. }
+        | .Region { body: next }
+        | .Scope { body: next, .. }
+        | .WithTimeout { body: next, .. }
+        | .ProvideItems { body: next, .. }
+        | .Provide { body: next, .. } => { ft_out.push(next); false }
+        .If { then_branch, else_branch, .. } => {
+            ft_out.push(else_branch)
+            ft_out.push(then_branch)
+            false
+        }
+        .Match { arms, .. } => {
+            let i = arms.len()
+            while i > 0 { i -= 1; ft_out.push(arms[i].body) }
+            false
+        }
+        .Try { body: inner, arms, .. } => {
+            let i = arms.len()
+            while i > 0 { i -= 1; ft_out.push(arms[i].body) }
+            ft_out.push(inner)
+            false
+        }
+        .Race { arms, .. } => {
+            if arms.len() == 0 { return true }
+            let i = arms.len()
+            while i > 0 { i -= 1; ft_out.push(arms[i]) }
+            false
+        }
+        .TailLoop { body: inner, .. } => {
+            ft_out.push(inner)
+            bft_out.push(inner)
+            false
+        }
+        .For { each } => match each.else_body {
+            .Some(eb) => {
+                ft_out.push(eb)
+                bft_out.push(each.body)
+                false
+            }
+            .None => false
+        }
+        .Block { has_tail: false, .. }
+        | .Assign { .. }
+        | .Assert { .. }
+        | .Break { .. }
+        | .Recur { .. }
+        | .Return { .. }
+        | .Fail { .. }
+        | .Unit
+        | .Lit { lit: .Unit } => false
+        _ => true
+    }
+}
+
+@derive(Copy)
+priv enum ExprPred {
+    /// Whether an expression can exit via fallthrough (`main` = expr, `sub` = inner loop break scan).
+    Fallthrough
+    /// Whether a loop body reaches at least one `Break` (`main` = loop body scan; `sub` unused).
+    HasBreak
+    /// Whether an expression reaches any non-scalar/opaque node (`main` = result, `sub` = loop body).
+    FactsOpaque
+}
+
+@derive(Copy)
+priv enum OpenLitWalkStep {
+    Enter { id: u64 }
+    Leave { id: u64 }
+    EnterBody { id: u64 }
+    LeaveBody { id: u64 }
+}
+
+/// Expand one `Main` node for `expr_pred_eval`, returning `.Some(val)` when decided immediately,
+/// else `.None` after pushing child dependencies into `main_out` and `sub_out`.
+priv fn expr_pred_main_edges(
+    env: Env,
+    kind: ExprPred,
+    id: u64,
+    mut main_out: Vec<std.meta.Expr>,
+    mut sub_out: Vec<std.meta.Expr>,
+) -> Option<bool> {
+    let node = env.d.exprs[id]
+    match kind {
+        .Fallthrough => {
+            if loop_fallthrough_edges(node, mut main_out, mut sub_out) { .Some(true) }
+            else if main_out.len() == 0 && sub_out.len() == 0 { .Some(false) }
+            else { .None }
+        }
+        .HasBreak => {
+            if loop_break_scan_children(node, mut main_out) is .Some(_) { .Some(true) }
+            else if main_out.len() == 0 { .Some(false) }
+            else { .None }
+        }
+        .FactsOpaque => {
+            if scalar_bare(env, std.meta.Expr { id }) { return .Some(false) }
+            match node {
+                .TailLoop { body, .. } => { sub_out.push(body); .None }
+                .For { each } => match each.else_body {
+                    .Some(eb) => { main_out.push(eb); sub_out.push(each.body); .None }
+                    .None => .Some(true)
+                }
+                _ => {
+                    if !scalar_open_lit_non_loop_children(env, node, mut main_out) { .Some(true) }
+                    else if main_out.len() == 0 { .Some(false) }
+                    else { .None }
+                }
+            }
+        }
+    }
+}
+
+/// Evaluate a disjunctive 2-namespace boolean predicate (`ExprPred`) over `env.d.exprs` in one
+/// post-order memoized pass (O(V + E) over its visited subgraph). Never caches `.False` for any
+/// node whose evaluation depended on an unfinished active back-edge, preventing cycle cache taint.
+priv fn expr_pred_eval(
+    env: Env,
+    kind: ExprPred,
+    root: std.meta.Expr,
+    mut main_memo: BoolMemoTable,
+    mut sub_memo: BoolMemoTable,
+) -> bool {
+    let n = env.d.exprs.len()
+    let cycle_default = match kind {
+        .Fallthrough | .FactsOpaque => true
+        .HasBreak => false
+    }
+    if root.id >= n { return cycle_default }
+    match bool_memo_get(main_memo, root.id) {
+        .True => return true
+        .False => return false
+        .Unknown => ()
+    }
+    let active_main = OpenLitTable { limit: n }
+    let active_sub = OpenLitTable { limit: n }
+    let stack: Vec<OpenLitWalkStep> = [.Enter { id: root.id }]
+    let main_kids: Vec<std.meta.Expr> = []
+    let sub_kids: Vec<std.meta.Expr> = []
+    while stack.len() > 0 {
+        let step = stack.pop() ?? break
+        match step {
+            .Leave { id } => {
+                open_lit_table_set(mut active_main, id, .Done)
+                if !(bool_memo_get(main_memo, id) is .Unknown) { continue }
+                main_kids.truncate(0)
+                sub_kids.truncate(0)
+                let imm = expr_pred_main_edges(env, kind, id, mut main_kids, mut sub_kids)
+                if imm is .Some(val) {
+                    bool_memo_set(mut main_memo, id, if val { .True } else { .False })
+                    continue
+                }
+                let any_true = false
+                let any_unknown = false
+                for ch in main_kids {
+                    if ch.id >= n {
+                        if cycle_default { any_true = true; break }
+                    } else {
+                        match bool_memo_get(main_memo, ch.id) {
+                            .True => { any_true = true; break }
+                            .Unknown => { any_unknown = true }
+                            .False => ()
+                        }
+                    }
+                }
+                if !any_true {
+                    for ch in sub_kids {
+                        if ch.id >= n {
+                            if cycle_default { any_true = true; break }
+                        } else {
+                            match bool_memo_get(sub_memo, ch.id) {
+                                .True => { any_true = true; break }
+                                .Unknown => { any_unknown = true }
+                                .False => ()
+                            }
+                        }
+                    }
+                }
+                if any_true {
+                    bool_memo_set(mut main_memo, id, .True)
+                } else if !any_unknown {
+                    bool_memo_set(mut main_memo, id, .False)
+                }
+            }
+            .Enter { id } => {
+                if id >= n || !(bool_memo_get(main_memo, id) is .Unknown) { continue }
+                if !(open_lit_table_get(active_main, id) is .Unseen) { continue }
+                main_kids.truncate(0)
+                sub_kids.truncate(0)
+                if expr_pred_main_edges(env, kind, id, mut main_kids, mut sub_kids) is .Some(val) {
+                    bool_memo_set(mut main_memo, id, if val { .True } else { .False })
+                    continue
+                }
+                open_lit_table_set(mut active_main, id, .Visiting)
+                stack.push(.Leave { id })
+                for ch in main_kids {
+                    if ch.id < n && bool_memo_get(main_memo, ch.id) is .Unknown {
+                        stack.push(.Enter { id: ch.id })
+                    }
+                }
+                for ch in sub_kids {
+                    if ch.id < n && bool_memo_get(sub_memo, ch.id) is .Unknown {
+                        stack.push(.EnterBody { id: ch.id })
+                    }
+                }
+            }
+            .LeaveBody { id } => {
+                open_lit_table_set(mut active_sub, id, .Done)
+                if !(bool_memo_get(sub_memo, id) is .Unknown) { continue }
+                sub_kids.truncate(0)
+                let br_val = loop_break_scan_children(env.d.exprs[id], mut sub_kids)
+                let any_true = false
+                let any_unknown = false
+                if br_val is .Some(v) {
+                    if v.id >= n {
+                        if cycle_default { any_true = true }
+                    } else {
+                        match bool_memo_get(main_memo, v.id) {
+                            .True => { any_true = true }
+                            .Unknown => { any_unknown = true }
+                            .False => ()
+                        }
+                    }
+                }
+                if !any_true {
+                    for ch in sub_kids {
+                        if ch.id >= n {
+                            if cycle_default { any_true = true; break }
+                        } else {
+                            match bool_memo_get(sub_memo, ch.id) {
+                                .True => { any_true = true; break }
+                                .Unknown => { any_unknown = true }
+                                .False => ()
+                            }
+                        }
+                    }
+                }
+                if any_true {
+                    bool_memo_set(mut sub_memo, id, .True)
+                } else if !any_unknown {
+                    bool_memo_set(mut sub_memo, id, .False)
+                }
+            }
+            .EnterBody { id } => {
+                if id >= n || !(bool_memo_get(sub_memo, id) is .Unknown) { continue }
+                if !(open_lit_table_get(active_sub, id) is .Unseen) { continue }
+                sub_kids.truncate(0)
+                let br_val = loop_break_scan_children(env.d.exprs[id], mut sub_kids)
+                if br_val is .None && sub_kids.len() == 0 {
+                    bool_memo_set(mut sub_memo, id, .False)
+                    continue
+                }
+                open_lit_table_set(mut active_sub, id, .Visiting)
+                stack.push(.LeaveBody { id })
+                if br_val is .Some(v) && v.id < n && bool_memo_get(main_memo, v.id) is .Unknown {
+                    stack.push(.Enter { id: v.id })
+                }
+                for ch in sub_kids {
+                    if ch.id < n && bool_memo_get(sub_memo, ch.id) is .Unknown {
+                        stack.push(.EnterBody { id: ch.id })
+                    }
+                }
+            }
+        }
+    }
+    match bool_memo_get(main_memo, root.id) {
+        .True => true
+        .False => false
+        .Unknown => cycle_default
+    }
+}
+
+/// Return the parameter indices (within `0..arg_count`) of generic `Fn` signature `sig` whose peeled
+/// parameter type matches `sig`'s peeled bare generic parameter return type `T`. Returns `.None` if
+/// `sig` is not such a function, `arg_count > params.len()`, any matching parameter is `mut`, or no
+/// matching parameter exists. Shared by `scalar_sig_result_lit_args` and `sig_value_is_open_lit`.
+priv fn scalar_sig_result_param_indices(sig: blood.Sig, arg_count: u64) -> Option<Vec<u64>> {
+    if sig.generics.len() == 0 { return .None }
+    let .Fn { params, ret, .. } = sig.node else { return .None }
+    if arg_count > params.len() { return .None }
+    let ret_base = infer_strip_view(sig.types, ret, .Read)
+    let ret_i = blood.Ordinal.index(ret_base)
+    if ret_i >= sig.types.nodes.len() { return .None }
+    let .Param { index: ret_idx } = sig.types.nodes[ret_i] else { return .None }
+    let out: Vec<u64> = []
+    for k in 0..arg_count {
+        let p_base = infer_strip_view(sig.types, params[k].ty, .Read)
+        let pi = blood.Ordinal.index(p_base)
+        if pi < sig.types.nodes.len() && sig.types.nodes[pi] is .Param { index } && index == ret_idx {
+            if params[k].binder is .Mut { return .None }
+            out.push(k)
+        }
+    }
+    if out.len() == 0 { .None } else { .Some(out) }
+}
+
+priv fn scalar_sig_result_lit_args(
+    sig: blood.Sig,
+    args: Vec<std.meta.CallArg>,
+    mut out: Vec<std.meta.Expr>,
+) -> bool {
+    let .Some(indices) = scalar_sig_result_param_indices(sig, args.len()) else { return false }
+    for k in indices {
+        if args[k].convention is .Inout { return false }
+        out.push(args[k].value)
+    }
+    true
+}
+
+priv fn scalar_call_result_lit_args(
+    env: Env,
+    callee: std.meta.Def,
+    args: Vec<std.meta.CallArg>,
+    mut out: Vec<std.meta.Expr>,
+) -> bool {
+    if callee.id >= env.d.refs.len() || env.d.refs[callee.id] is .Open { return false }
+    try {
+        let path = target_path_only(env, callee, .Whole)?
+        let sig = nominal_sig_view(env, path, .Whole)?
+        scalar_sig_result_lit_args(sig, args, mut out)
+    } catch {
+        blood.Unsupported { .. } => false
+    }
+}
+
+/// Push the non-loop result-bearing subexpressions of `node` that must all be open untyped scalar
+/// literal expressions for `node` itself to defer under an open generic or `Self` slot. Reuses
+/// `scalar_same_ty_binop` and the same transparent wrapper rules as `expr_shares_result_site`.
+priv fn scalar_open_lit_non_loop_children(
+    env: Env,
+    node: std.meta.ExprNode,
+    mut out: Vec<std.meta.Expr>,
+) -> bool {
+    match node {
+        .Unary { op: .Neg | .BitNot, operand } => { out.push(operand); true }
+        .Binary { op, lhs, rhs } if scalar_same_ty_binop(op) => {
+            out.push(rhs)
+            out.push(lhs)
+            true
+        }
+        .Move { value: next }
+        | .Let { body: next, .. }
+        | .Destructure { body: next, .. }
+        | .Defer { body: next, .. }
+        | .Errdefer { body: next, .. }
+        | .Region { body: next }
+        | .Scope { body: next, .. }
+        | .ProvideItems { body: next, .. }
+        | .Provide { body: next, .. } => {
+            out.push(next)
+            true
+        }
+        .Block { has_tail: true, tail, .. } => { out.push(tail); true }
+        .If { then_branch, else_branch, .. } => {
+            out.push(else_branch)
+            out.push(then_branch)
+            true
+        }
+        .Match { arms, .. } => {
+            if arms.len() == 0 { return false }
+            let i = arms.len()
+            while i > 0 {
+                i -= 1
+                out.push(arms[i].body)
+            }
+            true
+        }
+        .Try { body, arms, .. } => {
+            let i = arms.len()
+            while i > 0 {
+                i -= 1
+                out.push(arms[i].body)
+            }
+            out.push(body)
+            true
+        }
+        .Call { callee, type_args, has_member: false, args, .. } if type_args.len() == 0 => {
+            scalar_call_result_lit_args(env, callee, args, mut out)
+        }
+        _ => false
+    }
+}
+
+/// Whether local `name` in `scope` currently holds an unbound scalar literal inference variable
+/// (`IntLit` or `FloatLit`), so mixed calls like `min(min(2, move x), n)` defer cleanly.
+priv fn scalar_local_is_open_lit(mut s: State, scope: [Binding], name: str) -> bool {
+    let i = scope.len()
+    while i > 0 {
+        i -= 1
+        if scope[i].name == name {
+            let lid = scope[i].local.to_u64()
+            if lid >= s.b.g.locals.rows.len() { return false }
+            let lt = s.b.g.locals.rows[lid].ty
+            let .Some(root) = elab_open_head_var(mut s, lt) else { return false }
+            let ri = blood.Ordinal.index(root)
+            return ri < s.elab.inf.slots.len()
+                && s.elab.inf.slots[ri] is .Unbound { kind: .IntLit { .. } | .FloatLit { .. }, .. }
+        }
+    }
+    false
+}
+
+/// Whether `root` is a bare/open-local or result-linked compound untyped scalar literal expression
+/// that should defer to an open generic or `Self` slot so later arguments or fields can fix its
+/// type. Iterative and memoized over its visited subgraph (O(V + E) per call), and returns `false`
+/// on cyclic graphs.
+priv fn scalar_open_lit_expr_in(env: Env, mut s: State, scope: [Binding], root: std.meta.Expr) -> bool {
+    let n = env.d.exprs.len()
+    if root.id >= n { return false }
+    if scalar_bare(env, root) { return true }
+    if env.d.exprs[root.id] is .Local { name } {
+        return scope.len() > 0 && scalar_local_is_open_lit(mut s, scope, name)
+    }
+    let first: Vec<std.meta.Expr> = []
+    let is_loop_root = match env.d.exprs[root.id] {
+        .TailLoop { .. } => true
+        .For { each } if each.else_body is .Some(_) => true
+        _ => false
+    }
+    if !is_loop_root && !scalar_open_lit_non_loop_children(env, env.d.exprs[root.id], mut first) {
+        return false
+    }
+    let state = OpenLitTable { limit: n }
+    let body_state = OpenLitTable { limit: n }
+    let lbm = LoopBodyMemo {
+        ft: BoolMemoTable { limit: n },
+        bft: BoolMemoTable { limit: n },
+        hb: BoolMemoTable { limit: n },
+        hb_unused: BoolMemoTable { limit: n },
+    }
+    let stack: Vec<OpenLitWalkStep> = []
+    if is_loop_root {
+        stack.push(.Enter { id: root.id })
+    } else {
+        open_lit_table_set(mut state, root.id, .Visiting)
+        stack.push(.Leave { id: root.id })
+        for ch in first { stack.push(.Enter { id: ch.id }) }
+    }
+    let kids: Vec<std.meta.Expr> = []
+    while stack.len() > 0 {
+        let step = stack.pop() ?? break
+        match step {
+            .Leave { id } => open_lit_table_set(mut state, id, .Done)
+            .LeaveBody { id } => open_lit_table_set(mut body_state, id, .Done)
+            .Enter { id } => {
+                if id >= n { return false }
+                match open_lit_table_get(state, id) {
+                    .Done => continue
+                    .Visiting => return false
+                    .Unseen => ()
+                }
+                if scalar_bare(env, std.meta.Expr { id }) {
+                    open_lit_table_set(mut state, id, .Done)
+                    continue
+                }
+                if env.d.exprs[id] is .Local { name } {
+                    if scope.len() > 0 && scalar_local_is_open_lit(mut s, scope, name) {
+                        open_lit_table_set(mut state, id, .Done)
+                        continue
+                    }
+                    return false
+                }
+                match env.d.exprs[id] {
+                    .TailLoop { body, .. } => {
+                        if !expr_pred_eval(env, .HasBreak, body, mut lbm.hb, mut lbm.hb_unused)
+                            || expr_pred_eval(env, .Fallthrough, body, mut lbm.ft, mut lbm.bft)
+                        {
+                            return false
+                        }
+                        open_lit_table_set(mut state, id, .Visiting)
+                        stack.push(.Leave { id })
+                        stack.push(.EnterBody { id: body.id })
+                    }
+                    .For { each } => match each.else_body {
+                        .Some(eb) => {
+                            open_lit_table_set(mut state, id, .Visiting)
+                            stack.push(.Leave { id })
+                            stack.push(.Enter { id: eb.id })
+                            stack.push(.EnterBody { id: each.body.id })
+                        }
+                        .None => return false
+                    }
+                    _ => {
+                        kids.truncate(0)
+                        if !scalar_open_lit_non_loop_children(env, env.d.exprs[id], mut kids) { return false }
+                        open_lit_table_set(mut state, id, .Visiting)
+                        stack.push(.Leave { id })
+                        for ch in kids { stack.push(.Enter { id: ch.id }) }
+                    }
+                }
+            }
+            .EnterBody { id } => {
+                if id >= n { return false }
+                match open_lit_table_get(body_state, id) {
+                    .Done => continue
+                    .Visiting => return false
+                    .Unseen => ()
+                }
+                open_lit_table_set(mut body_state, id, .Visiting)
+                stack.push(.LeaveBody { id })
+                kids.truncate(0)
+                if loop_break_scan_children(env.d.exprs[id], mut kids) is .Some(bval) {
+                    stack.push(.Enter { id: bval.id })
+                }
+                for ch in kids { stack.push(.EnterBody { id: ch.id }) }
+            }
+        }
+    }
+    true
+}
+
+@derive(Copy)
+priv enum FactWalkStep {
+    Result { id: u64 }
+    LoopBody { id: u64 }
+}
+
+/// Accumulate scalar peer facts across `root`, unwrapping result-linked calls, blocks, branches,
+/// and loop bodies in O(V + E) time over its visited subgraph (sharing `seen` and `body_seen`
+/// across peer roots) so nested wrappers like `min(id(-(1 + 2)), 3)` retain enclosing unary/binary
+/// constraints without double-visiting shared DAG nodes.
+priv fn scalar_accum_open_lit_facts(
+    env: Env,
+    root: std.meta.Expr,
+    mut seen: OpenLitTable,
+    mut body_seen: OpenLitTable,
+    mut facts: ScalarPeerFacts,
+) {
+    let n = env.d.exprs.len()
+    let stack: Vec<FactWalkStep> = [.Result { id: root.id }]
+    let kids: Vec<std.meta.Expr> = []
+    while stack.len() > 0 {
+        let step = stack.pop() ?? break
+        match step {
+            .LoopBody { id } => {
+                if id >= n || open_lit_table_get(body_seen, id) is .Done { continue }
+                open_lit_table_set(mut body_seen, id, .Done)
+                kids.truncate(0)
+                if loop_break_scan_children(env.d.exprs[id], mut kids) is .Some(bval) {
+                    stack.push(.Result { id: bval.id })
+                }
+                for ch in kids { stack.push(.LoopBody { id: ch.id }) }
+            }
+            .Result { id } => {
+                if id >= n || open_lit_table_get(seen, id) is .Done { continue }
+                open_lit_table_set(mut seen, id, .Done)
+                match env.d.exprs[id] {
+                    .Unary { op: .Neg, operand } => {
+                        facts.need_signed = true
+                        stack.push(.Result { id: operand.id })
+                    }
+                    .Unary { op: .BitNot, operand } => {
+                        facts.need_int = true
+                        stack.push(.Result { id: operand.id })
+                    }
+                    .Binary { op, lhs, rhs } if scalar_same_ty_binop(op) => {
+                        if scalar_family(op) is .Integer { facts.need_int = true }
+                        stack.push(.Result { id: rhs.id })
+                        stack.push(.Result { id: lhs.id })
+                    }
+                    .Lit { lit } => match lit {
+                        .Int { high, low } => scalar_note_bare_int(high, low, mut facts)
+                        .Char { code } => {
+                            facts.has_int = true
+                            if code >= 128 { facts.exceeds_u8 = true }
+                        }
+                        .Float { bits } => {
+                            facts.has_float = true
+                            if !bare_float_fits_f32(bits) { facts.exceeds_f32 = true }
+                        }
+                        _ => { facts.has_opaque = true }
+                    }
+                    .Int { value } => scalar_note_bare_int(if value < 0 { -1 } else { 0 }, value.to_u64(), mut facts)
+                    .Uint { value } => scalar_note_bare_int(0, value, mut facts)
+                    .TailLoop { body, .. } => {
+                        stack.push(.LoopBody { id: body.id })
+                    }
+                    .For { each } => match each.else_body {
+                        .Some(eb) => {
+                            stack.push(.Result { id: eb.id })
+                            stack.push(.LoopBody { id: each.body.id })
+                        }
+                        .None => { facts.has_opaque = true }
+                    }
+                    _ => {
+                        kids.truncate(0)
+                        if scalar_open_lit_non_loop_children(env, env.d.exprs[id], mut kids) {
+                            for ch in kids { stack.push(.Result { id: ch.id }) }
+                        } else {
+                            facts.has_opaque = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Build the `Code.UntypedLiteral` diagnostic for an unconstrained deferred literal at `at`,
+/// enriching its hint from `peers` (`(arg_expr, lit_origin)` pairs sharing the same inference root)
+/// via `scalar_accum_open_lit_facts` and `scalar_rewrite_from_facts`.
+priv fn scalar_open_lit_diag(
+    env: Env,
+    v: std.meta.Literal,
+    at: blood.Site,
+    peers: [(std.meta.Expr, std.meta.Expr)],
+    op_ctx: ScalarCtx,
+) -> blood.Diag {
+    let args: Vec<blood.DiagArg> = match scalar_untyped_lit_msg(v) {
+        .Some(text) => [.Word { text }]
+        .None => []
+    }
+    let base = blood.Diag { code: .UntypedLiteral, site: at, args }
+    if peers.len() == 0 && !op_ctx.need_signed && !op_ctx.need_int { return base }
+    let n = env.d.exprs.len()
+    let facts = ScalarPeerFacts { need_signed: op_ctx.need_signed, need_int: op_ctx.need_int }
+    let seen = OpenLitTable { limit: n }
+    let body_seen = OpenLitTable { limit: n }
+    let op_res = BoolMemoTable { limit: n }
+    let op_body = BoolMemoTable { limit: n }
+    for pair in peers {
+        let (arg_expr, fallback) = pair
+        let target = if expr_pred_eval(env, .FactsOpaque, arg_expr, mut op_res, mut op_body) {
+            fallback
+        } else {
+            arg_expr
+        }
+        scalar_accum_open_lit_facts(env, target, mut seen, mut body_seen, mut facts)
+    }
+    if facts.has_opaque { return base }
+    scalar_rewrite_from_facts(env, facts, base) ?? base
+}
+
 /// Check `target` with `hint`; only on a single non-neutral `Code.UntypedLiteral` rejection whose
 /// site shares `target`'s result type, collect facts across `target` (plus optional `peer` and
 /// `ctx` constraints) and pick the unified hint. Zero allocation on the happy path.
-priv fn scalar_expr_in_ctx(env: Env, mut s: State, r: Request, target: std.meta.Expr, hint: Option<blood.TyId>, peer: Option<std.meta.Expr>, ctx: ScalarCtx) -> u32 fails { blood.Rejected, blood.Unsupported } {
+priv fn scalar_expr_in_ctx_mode(
+    env: Env,
+    mut s: State,
+    r: Request,
+    target: std.meta.Expr,
+    hint: Option<blood.TyId>,
+    mode: Mode,
+    peer: Option<std.meta.Expr>,
+    ctx: ScalarCtx,
+) -> u32 fails { blood.Rejected, blood.Unsupported } {
     if hint is Option.None && !ctx.need_signed && !ctx.need_int && !ctx.need_bool && peer is Option.None {
-        return expr(env, mut s, child(r, target, hint))?
+        return expr(env, mut s, child_mode(r, target, mode))?
     }
     let rec_from = s.recovered_diags.len()
-    let out = try { expr(env, mut s, child(r, target, hint))? } catch {
+    let out = try { expr(env, mut s, child_mode(r, target, mode))? } catch {
         blood.Rejected { diags } => {
             if s.recovered_diags.len() > rec_from {
                 downgrade_untyped_at(env, target, mut s.recovered_diags, rec_from, DowngradeWhen.Always)
@@ -1478,7 +2228,17 @@ pub fn scalar(env: Env, mut s: State, r: Request) -> u32 fails { blood.Rejected,
         std.meta.ExprNode.Unary { op, operand } => {
             let expected = Mode.closed(mut s, r.ctx.elab)?
             let hint = refine_hint(env, mut s, expected, at)?
-            let x = scalar_expr_in_ctx(env, mut s, r, operand, hint, Option.None, ScalarCtx { need_signed: op is std.meta.UnOp.Neg, need_int: op is std.meta.UnOp.BitNot, need_bool: op is std.meta.UnOp.Not })?
+            let op_mode = if hint is .None && !(op is .Not) && scalar_open_slot_check(mut s, r.ctx.elab) {
+                r.ctx.elab
+            } else {
+                Mode.from_hint(hint, .Slot { site: site(operand) })
+            }
+            let op_ctx = ScalarCtx {
+                need_signed: op is .Neg,
+                need_int: op is .BitNot,
+                need_bool: op is .Not,
+            }
+            let x = scalar_expr_in_ctx_mode(env, mut s, r, operand, hint, op_mode, .None, op_ctx)?
             let xt = node_ty(mut s, x)?
             if ty_open(mut s, xt) {
                 let (n, gap) = v_pending_gap(mut s, xt, r.expr)?
