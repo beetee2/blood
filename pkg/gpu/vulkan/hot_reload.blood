@@ -1,0 +1,451 @@
+/// Atomic PSO hot-reload manager (`HotRenderPipeline` and `HotComputePipeline`) for live shader
+/// iteration with zero dropped frames and `schema_version: 1` JSON reload diagnostics.
+///
+/// On a successful reload, new SPIR-V modules and a replacement PSO are built off to the side and
+/// swapped into `active` via `std.mem.replace`, destroying the retired pipeline immediately after
+/// swap and incrementing `generation`. On any compilation, SPIR-V validation, or pipeline-creation
+/// error, the previous known-good PSO and SPIR-V snapshots remain completely intact so rendering
+/// continues uninterrupted while a structured `ReloadEvent` JSON diagnostic is returned.
+namespace gpu.vulkan
+
+/// Structured outcome of a hot-reload attempt or recorded compiler error.
+@derive(Eq, Show)
+pub struct ReloadEvent {
+    pub generation: u64 = 0u64
+    pub ok: bool = false
+    pub compile_us: u64 = 0u64
+    pub pso_swap_us: u64 = 0u64
+    pub error_message: str = ""
+}
+
+priv fn hot_push_kv_u64(mut out: std.bytes.Bytes, key: str, val: u64, comma: bool) {
+    if comma { out.push_byte(',') }
+    out.push_byte('"')
+    out.push_str(key)
+    out.push_str("\":")
+    out.push_u64(val)
+}
+
+priv fn hot_push_kv_bool(mut out: std.bytes.Bytes, key: str, val: bool, comma: bool) {
+    if comma { out.push_byte(',') }
+    out.push_byte('"')
+    out.push_str(key)
+    out.push_str("\":")
+    out.push_str(if val { "true" } else { "false" })
+}
+
+priv fn hot_push_kv_str(mut out: std.bytes.Bytes, key: str, val: str, comma: bool) {
+    if comma { out.push_byte(',') }
+    out.push_byte('"')
+    out.push_str(key)
+    out.push_str("\":")
+    std.json.push_str(mut out, val)
+}
+
+/// Emits deterministic `schema_version: 1` JSON describing this hot-reload event.
+pub fn ReloadEvent.to_json(ev: ReloadEvent) -> str {
+    let out = std.bytes.Bytes.with_capacity(192u64)
+    out.push_byte('{')
+    hot_push_kv_u64(mut out, "schema_version", gpu.DIAGNOSTIC_SCHEMA_VERSION.to_u64(), false)
+    hot_push_kv_u64(mut out, "generation", ev.generation, true)
+    hot_push_kv_bool(mut out, "ok", ev.ok, true)
+    hot_push_kv_u64(mut out, "compile_us", ev.compile_us, true)
+    hot_push_kv_u64(mut out, "pso_swap_us", ev.pso_swap_us, true)
+    hot_push_kv_str(mut out, "error_message", ev.error_message, true)
+    out.push_byte('}')
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn hot_gpu_error_message(e: gpu.Error) -> str {
+    match e {
+        .NoDevice => "no_device"
+        .DeviceLost => "device_lost"
+        .OutOfMemory => "out_of_memory"
+        .InvalidDesc => "invalid_desc"
+        .InvalidUsage => "invalid_usage"
+        .OutOfBounds => "out_of_bounds"
+        .Unaligned => "unaligned"
+        .InvalidShader => "invalid_shader"
+        .InvalidPipeline => "invalid_pipeline"
+        .InvalidHandle => "invalid_handle"
+        .EncoderFailed => "encoder_failed"
+        .SubmitFailed => "submit_failed"
+        .PushTooLarge => "push_too_large"
+        .CapabilityUnsupported => "capability_unsupported"
+    }
+}
+
+priv fn hot_clone_bytes(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(src.len())
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+priv fn build_render_pso(
+    vs_spv: [u8],
+    vs_entry: str,
+    fs_spv: [u8],
+    fs_entry: str,
+    desc: gpu.RenderPipelineDesc,
+) -> gpu.Pipeline needs { gpu.Gpu } fails { gpu.Error } {
+    let vs_sh = gpu.Gpu.compile_shader(.Spirv, vs_spv)?
+    defer gpu.Gpu.destroy_shader(move vs_sh)
+    let fs_sh = gpu.Gpu.compile_shader(.Spirv, fs_spv)?
+    defer gpu.Gpu.destroy_shader(move fs_sh)
+    gpu.Gpu.create_render_pipeline(vs_sh, vs_entry, fs_sh, fs_entry, desc)?
+}
+
+priv fn build_compute_pso(
+    spv: [u8],
+    entry: str,
+    push_bytes: u32,
+) -> gpu.ComputePipeline needs { gpu.Gpu } fails { gpu.Error } {
+    let sh = gpu.Gpu.compile_shader(.Spirv, spv)?
+    defer gpu.Gpu.destroy_shader(move sh)
+    gpu.Gpu.create_compute_pipeline(sh, entry, push_bytes)?
+}
+
+/// Linear hot-reloadable graphics pipeline preserving its last known-good PSO across failed reloads.
+pub linear struct HotRenderPipeline {
+    priv active: gpu.Pipeline
+    priv desc: gpu.RenderPipelineDesc
+    priv vs_entry: str
+    priv fs_entry: str
+    priv generation: u64
+    priv last_good_vs_spv: Vec<u8>
+    priv last_good_fs_spv: Vec<u8>
+    priv last_event: ReloadEvent
+}
+
+/// Compiles initial vertex/fragment SPIR-V modules and constructs a `HotRenderPipeline` at generation 1.
+pub fn HotRenderPipeline.new(
+    vs_spv: [u8],
+    vs_entry: str,
+    fs_spv: [u8],
+    fs_entry: str,
+    desc: gpu.RenderPipelineDesc,
+) -> HotRenderPipeline needs { gpu.Gpu } fails { gpu.Error } {
+    let active = build_render_pso(vs_spv, vs_entry, fs_spv, fs_entry, desc)?
+    HotRenderPipeline {
+        active
+        desc
+        vs_entry: vs_entry.clone()
+        fs_entry: fs_entry.clone()
+        generation: 1u64
+        last_good_vs_spv: hot_clone_bytes(vs_spv)
+        last_good_fs_spv: hot_clone_bytes(fs_spv)
+        last_event: ReloadEvent {
+            generation: 1u64
+            ok: true
+            compile_us: 0u64
+            pso_swap_us: 0u64
+            error_message: ""
+        }
+    }
+}
+
+/// Binds the currently active graphics PSO onto `pass`.
+pub fn HotRenderPipeline.bind(h: HotRenderPipeline, mut pass: gpu.RenderPass) needs { gpu.Gpu } fails { gpu.Error } {
+    gpu.Gpu.set_render_pipeline(mut pass, h.active)?
+}
+
+/// Current monotonic PSO generation (starts at 1; increments only on successful swaps).
+@inline
+pub fn HotRenderPipeline.generation(h: HotRenderPipeline) -> u64 { h.generation }
+
+/// Immutable `RenderPipelineDesc` used when rebuilding this pipeline.
+@inline
+pub fn HotRenderPipeline.desc(h: HotRenderPipeline) -> gpu.RenderPipelineDesc { h.desc }
+
+/// Most recent `ReloadEvent` recorded by `new`, `try_reload`, `try_reload_timed`, or `record_compile_error`.
+pub fn HotRenderPipeline.last_event(h: HotRenderPipeline) -> ReloadEvent {
+    ReloadEvent {
+        generation: h.last_event.generation
+        ok: h.last_event.ok
+        compile_us: h.last_event.compile_us
+        pso_swap_us: h.last_event.pso_swap_us
+        error_message: h.last_event.error_message.clone()
+    }
+}
+
+/// View of the last known-good vertex SPIR-V bytes.
+pub fn HotRenderPipeline.last_good_vs_spv(h: HotRenderPipeline) -> [u8] { h.last_good_vs_spv.view_of() }
+
+/// View of the last known-good fragment SPIR-V bytes.
+pub fn HotRenderPipeline.last_good_fs_spv(h: HotRenderPipeline) -> [u8] { h.last_good_fs_spv.view_of() }
+
+priv fn hot_render_commit_or_fail(
+    mut h: HotRenderPipeline,
+    new_vs_spv: [u8],
+    new_fs_spv: [u8],
+    compile_us: u64,
+    pso_swap_us: u64,
+    move built: Result<gpu.Pipeline, gpu.Error>,
+) -> ReloadEvent needs { gpu.Gpu } {
+    match move built {
+        .Ok(new_pipe) => {
+            let old_pipe = std.mem.replace<gpu.Pipeline>(mut h.active, move new_pipe)
+            gpu.Gpu.destroy_render_pipeline(move old_pipe)
+            h.generation += 1u64
+            h.last_good_vs_spv = hot_clone_bytes(new_vs_spv)
+            h.last_good_fs_spv = hot_clone_bytes(new_fs_spv)
+            let ev = ReloadEvent {
+                generation: h.generation
+                ok: true
+                compile_us
+                pso_swap_us
+                error_message: ""
+            }
+            h.last_event = ReloadEvent {
+                generation: ev.generation
+                ok: ev.ok
+                compile_us: ev.compile_us
+                pso_swap_us: ev.pso_swap_us
+                error_message: ""
+            }
+            ev
+        }
+        .Err(e) => {
+            let msg = hot_gpu_error_message(e)
+            let ev = ReloadEvent {
+                generation: h.generation
+                ok: false
+                compile_us
+                pso_swap_us
+                error_message: msg
+            }
+            h.last_event = ReloadEvent {
+                generation: ev.generation
+                ok: ev.ok
+                compile_us: ev.compile_us
+                pso_swap_us: ev.pso_swap_us
+                error_message: ev.error_message.clone()
+            }
+            ev
+        }
+    }
+}
+
+/// Attempts to build a replacement graphics PSO from `new_vs_spv` / `new_fs_spv` and atomically swap
+/// it into `h`. Preserves the active PSO and `generation` completely intact on any error.
+pub fn HotRenderPipeline.try_reload(
+    mut h: HotRenderPipeline,
+    new_vs_spv: [u8],
+    new_fs_spv: [u8],
+    compile_us: u64,
+) -> ReloadEvent needs { gpu.Gpu } {
+    let built: Result<gpu.Pipeline, gpu.Error> = try {
+        .Ok(build_render_pso(new_vs_spv, h.vs_entry, new_fs_spv, h.fs_entry, h.desc)?)
+    } catch { e => .Err(e) }
+    hot_render_commit_or_fail(mut h, new_vs_spv, new_fs_spv, compile_us, 0u64, move built)
+}
+
+/// Like `HotRenderPipeline.try_reload`, additionally measuring wall-monotonic `pso_swap_us` via `std.sys.Clock`.
+pub fn HotRenderPipeline.try_reload_timed(
+    mut h: HotRenderPipeline,
+    new_vs_spv: [u8],
+    new_fs_spv: [u8],
+    compile_us: u64,
+) -> ReloadEvent needs { gpu.Gpu, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let built: Result<gpu.Pipeline, gpu.Error> = try {
+        .Ok(build_render_pso(new_vs_spv, h.vs_entry, new_fs_spv, h.fs_entry, h.desc)?)
+    } catch { e => .Err(e) }
+    let t1 = std.sys.Clock.now()
+    let swap_us = if t1 >= t0 { (t1 - t0) / 1000u64 } else { 0u64 }
+    hot_render_commit_or_fail(mut h, new_vs_spv, new_fs_spv, compile_us, swap_us, move built)
+}
+
+/// Records an upstream shader compilation failure without touching the active PSO or `generation`.
+pub fn HotRenderPipeline.record_compile_error(
+    mut h: HotRenderPipeline,
+    compile_us: u64,
+    error_message: str,
+) -> ReloadEvent {
+    let ev = ReloadEvent {
+        generation: h.generation
+        ok: false
+        compile_us
+        pso_swap_us: 0u64
+        error_message: error_message.clone()
+    }
+    h.last_event = ReloadEvent {
+        generation: ev.generation
+        ok: ev.ok
+        compile_us: ev.compile_us
+        pso_swap_us: ev.pso_swap_us
+        error_message: error_message.clone()
+    }
+    ev
+}
+
+/// Consumes `h` and destroys its currently active `gpu.Pipeline`.
+pub fn HotRenderPipeline.destroy(move h: HotRenderPipeline) needs { gpu.Gpu } {
+    let HotRenderPipeline { active, .. } = move h
+    gpu.Gpu.destroy_render_pipeline(move active)
+}
+
+/// Linear hot-reloadable compute pipeline preserving its last known-good PSO across failed reloads.
+pub linear struct HotComputePipeline {
+    priv active: gpu.ComputePipeline
+    priv entry: str
+    priv push_bytes: u32
+    priv generation: u64
+    priv last_good_spv: Vec<u8>
+    priv last_event: ReloadEvent
+}
+
+/// Compiles initial compute SPIR-V and constructs a `HotComputePipeline` at generation 1.
+pub fn HotComputePipeline.new(
+    spv: [u8],
+    entry: str,
+    push_bytes: u32,
+) -> HotComputePipeline needs { gpu.Gpu } fails { gpu.Error } {
+    let active = build_compute_pso(spv, entry, push_bytes)?
+    HotComputePipeline {
+        active
+        entry: entry.clone()
+        push_bytes
+        generation: 1u64
+        last_good_spv: hot_clone_bytes(spv)
+        last_event: ReloadEvent {
+            generation: 1u64
+            ok: true
+            compile_us: 0u64
+            pso_swap_us: 0u64
+            error_message: ""
+        }
+    }
+}
+
+/// Binds the currently active compute PSO onto `pass`.
+pub fn HotComputePipeline.bind(h: HotComputePipeline, mut pass: gpu.ComputePass) needs { gpu.Gpu } fails { gpu.Error } {
+    gpu.Gpu.set_compute_pipeline(mut pass, h.active)?
+}
+
+/// Current monotonic PSO generation (starts at 1; increments only on successful swaps).
+@inline
+pub fn HotComputePipeline.generation(h: HotComputePipeline) -> u64 { h.generation }
+
+/// Most recent `ReloadEvent` recorded by `new`, `try_reload`, `try_reload_timed`, or `record_compile_error`.
+pub fn HotComputePipeline.last_event(h: HotComputePipeline) -> ReloadEvent {
+    ReloadEvent {
+        generation: h.last_event.generation
+        ok: h.last_event.ok
+        compile_us: h.last_event.compile_us
+        pso_swap_us: h.last_event.pso_swap_us
+        error_message: h.last_event.error_message.clone()
+    }
+}
+
+/// View of the last known-good compute SPIR-V bytes.
+pub fn HotComputePipeline.last_good_spv(h: HotComputePipeline) -> [u8] { h.last_good_spv.view_of() }
+
+priv fn hot_compute_commit_or_fail(
+    mut h: HotComputePipeline,
+    new_spv: [u8],
+    compile_us: u64,
+    pso_swap_us: u64,
+    move built: Result<gpu.ComputePipeline, gpu.Error>,
+) -> ReloadEvent needs { gpu.Gpu } {
+    match move built {
+        .Ok(new_pipe) => {
+            let old_pipe = std.mem.replace<gpu.ComputePipeline>(mut h.active, move new_pipe)
+            gpu.Gpu.destroy_compute_pipeline(move old_pipe)
+            h.generation += 1u64
+            h.last_good_spv = hot_clone_bytes(new_spv)
+            let ev = ReloadEvent {
+                generation: h.generation
+                ok: true
+                compile_us
+                pso_swap_us
+                error_message: ""
+            }
+            h.last_event = ReloadEvent {
+                generation: ev.generation
+                ok: ev.ok
+                compile_us: ev.compile_us
+                pso_swap_us: ev.pso_swap_us
+                error_message: ""
+            }
+            ev
+        }
+        .Err(e) => {
+            let msg = hot_gpu_error_message(e)
+            let ev = ReloadEvent {
+                generation: h.generation
+                ok: false
+                compile_us
+                pso_swap_us
+                error_message: msg
+            }
+            h.last_event = ReloadEvent {
+                generation: ev.generation
+                ok: ev.ok
+                compile_us: ev.compile_us
+                pso_swap_us: ev.pso_swap_us
+                error_message: ev.error_message.clone()
+            }
+            ev
+        }
+    }
+}
+
+/// Attempts to build a replacement compute PSO from `new_spv` and atomically swap it into `h`.
+/// Preserves the active PSO and `generation` completely intact on any error.
+pub fn HotComputePipeline.try_reload(
+    mut h: HotComputePipeline,
+    new_spv: [u8],
+    compile_us: u64,
+) -> ReloadEvent needs { gpu.Gpu } {
+    let built: Result<gpu.ComputePipeline, gpu.Error> = try {
+        .Ok(build_compute_pso(new_spv, h.entry, h.push_bytes)?)
+    } catch { e => .Err(e) }
+    hot_compute_commit_or_fail(mut h, new_spv, compile_us, 0u64, move built)
+}
+
+/// Like `HotComputePipeline.try_reload`, additionally measuring wall-monotonic `pso_swap_us` via `std.sys.Clock`.
+pub fn HotComputePipeline.try_reload_timed(
+    mut h: HotComputePipeline,
+    new_spv: [u8],
+    compile_us: u64,
+) -> ReloadEvent needs { gpu.Gpu, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let built: Result<gpu.ComputePipeline, gpu.Error> = try {
+        .Ok(build_compute_pso(new_spv, h.entry, h.push_bytes)?)
+    } catch { e => .Err(e) }
+    let t1 = std.sys.Clock.now()
+    let swap_us = if t1 >= t0 { (t1 - t0) / 1000u64 } else { 0u64 }
+    hot_compute_commit_or_fail(mut h, new_spv, compile_us, swap_us, move built)
+}
+
+/// Records an upstream compute shader compilation failure without touching the active PSO or `generation`.
+pub fn HotComputePipeline.record_compile_error(
+    mut h: HotComputePipeline,
+    compile_us: u64,
+    error_message: str,
+) -> ReloadEvent {
+    let ev = ReloadEvent {
+        generation: h.generation
+        ok: false
+        compile_us
+        pso_swap_us: 0u64
+        error_message: error_message.clone()
+    }
+    h.last_event = ReloadEvent {
+        generation: ev.generation
+        ok: ev.ok
+        compile_us: ev.compile_us
+        pso_swap_us: ev.pso_swap_us
+        error_message: error_message.clone()
+    }
+    ev
+}
+
+/// Consumes `h` and destroys its currently active `gpu.ComputePipeline`.
+pub fn HotComputePipeline.destroy(move h: HotComputePipeline) needs { gpu.Gpu } {
+    let HotComputePipeline { active, .. } = move h
+    gpu.Gpu.destroy_compute_pipeline(move active)
+}

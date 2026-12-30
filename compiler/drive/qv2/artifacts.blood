@@ -1109,16 +1109,73 @@ fn qv2_artifacts(
                 shader_id: 1u32,
                 source_file: env.shape.shader_file.clone(),
             }
+            let trace_spec = blood.drive_core.env_text("BLOOD_SPIRV_TRACE").trim()
+            let trace_json: Option<str> = Option.None
             let spv_t0 = std.rt.monotonic_ns()
-            let compiled = match compiler.spirv.compile_shader_from_bir(linked.wire.module, linked.wire.module.entry, opts) {
-                Result.Ok(c) => c
-                Result.Err(errs) => fail HostRefusal { text: "SPIR-V compilation failed for `${root.name}`:\n${std.text.join(errs, "\n")}" }
+            let compiled = if trace_spec == "" {
+                match compiler.spirv.compile_shader_from_bir(linked.wire.module, linked.wire.module.entry, opts) {
+                    Result.Ok(c) => c
+                    Result.Err(errs) => fail HostRefusal { text: "SPIR-V compilation failed for `${root.name}`:\n${std.text.join(errs, "\n")}" }
+                }
+            } else {
+                let spv_ir = match compiler.spirv.lower_bir_to_spirv_ssa(linked.wire.module, linked.wire.module.entry, opts) {
+                    Result.Ok(s) => s
+                    Result.Err(errs) => fail HostRefusal { text: "SPIR-V lowering failed for `${root.name}`:\n${std.text.join(errs, "\n")}" }
+                }
+                let coords: Vec<u32> = []
+                let colon_at: Option<u64> = for ci in 0u64..trace_spec.len() {
+                    if trace_spec.byte(ci) == ':' { break Option.Some(ci) }
+                } else { Option.None }
+                let (mode_str, rest_str) = match colon_at {
+                    Option.Some(pos) => (trace_spec[0u64..pos].clone(), trace_spec[pos + 1u64..trace_spec.len()].clone())
+                    Option.None => (trace_spec.clone(), "")
+                }
+                let cur_num: u32 = 0u32
+                let has_dig = false
+                for ri in 0u64..rest_str.len() {
+                    let ch = rest_str.byte(ri)
+                    if ch >= '0' && ch <= '9' {
+                        cur_num = cur_num * 10u32 + (ch - '0').to_u32()
+                        has_dig = true
+                    } else if has_dig {
+                        coords.push(cur_num)
+                        cur_num = 0u32
+                        has_dig = false
+                    }
+                }
+                if has_dig { coords.push(cur_num) }
+                let c0 = if coords.len() > 0u64 { coords[0] } else { 0u32 }
+                let c1 = if coords.len() > 1u64 { coords[1] } else { 0u32 }
+                let c2 = if coords.len() > 2u64 { coords[2] } else { 0u32 }
+                let c3 = if coords.len() > 3u64 { coords[3] } else { 0u32 }
+                if mode_str == "pixel" {
+                    let w = if coords.len() > 2u64 && c2 > 0u32 { c2 } else { 64u32 }
+                    let h = if coords.len() > 3u64 && c3 > 0u32 { c3 } else { 64u32 }
+                    match compiler.spirv.trace_pixel(spv_ir, "main", c0, c1, w, h, []) {
+                        Result.Ok(tr) => { trace_json = Option.Some(tr.to_json()) }
+                        Result.Err(msg) => fail HostRefusal { text: "SPIR-V pixel trace failed for `${root.name}`: ${msg}" }
+                    }
+                } else if mode_str == "workgroup" {
+                    match compiler.spirv.trace_workgroup(spv_ir, "main", c0, c1, c2, [], Map.new<u64, Vec<u8>>()) {
+                        Result.Ok(tr) => { trace_json = Option.Some(tr.to_json()) }
+                        Result.Err(msg) => fail HostRefusal { text: "SPIR-V workgroup trace failed for `${root.name}`: ${msg}" }
+                    }
+                } else {
+                    fail HostRefusal { text: "unknown BLOOD_SPIRV_TRACE mode `${mode_str}` (expected `pixel:X,Y[,W,H]` or `workgroup:X,Y,Z`)" }
+                }
+                match compiler.spirv.compile_spirv_module(spv_ir, opts.instrument_faults, opts.shader_id) {
+                    Result.Ok(c) => c
+                    Result.Err(errs) => fail HostRefusal { text: "SPIR-V encoding failed for `${root.name}`:\n${std.text.join(errs, "\n")}" }
+                }
             }
             let spv_us = (std.rt.monotonic_ns() - spv_t0) / 1000u64
             try {
                 blood.drive_core.disk_replace(mut disk, out.clone(), compiled.spv_bytes)?
                 blood.drive_core.disk_replace(mut disk, "${out}.access.json", std.bytes.of_str(compiled.access_json))?
                 blood.drive_core.disk_replace(mut disk, "${out}.faults.json", std.bytes.of_str(compiled.fault_sites_json))?
+                if trace_json is Option.Some(tj) {
+                    blood.drive_core.disk_replace(mut disk, "${out}.trace.json", std.bytes.of_str(tj))?
+                }
             } catch {
                 blood.drive_core.IoFailed { path, code } => fail HostRefusal { text: "cannot write SPIR-V artifact: ${blood.drive_core.io_code_text(path, code)}" }
             }

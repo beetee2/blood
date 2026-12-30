@@ -1,0 +1,1140 @@
+/// `twin_04_tools`: Unified Slice 4 GPU tooling showcase & verification CLI.
+///
+/// Usage:
+///   blood-gpu-tools --hot-reload-test [--validation] [--software] [--json <path>]
+///   blood-gpu-tools --watch <shader.blood> --window [--entry <sym>] [--validation] [--software]
+///   blood-gpu-tools --trace-pixel x,y[,w,h] [--entry <sym>] [--json <path>]
+///   blood-gpu-tools --trace-workgroup x,y,z [--entry <sym>] [--json <path>]
+///   blood-gpu-tools --extensions-check [--validation] [--software] [--json <path>]
+namespace twin_04_tools
+
+@derive(Copy, Eq)
+priv enum RunMode {
+    HotReloadTest
+    WatchWindow
+    TracePixel
+    TraceWorkgroup
+    ExtensionsCheck
+}
+
+priv struct CliArgs {
+    pub mode: Option<RunMode> = .None
+    pub watch_path: str = ""
+    pub trace_spec: str = ""
+    pub entry_sym: str = ""
+    pub blood_bin: str = "/tmp/blood-release"
+    pub spv_dir: str = "/tmp/twin04-spv"
+    pub json_path: str = ""
+    pub width: u32 = 640u32
+    pub height: u32 = 480u32
+    pub width_set: bool = false
+    pub height_set: bool = false
+    pub window: bool = false
+    pub software: bool = false
+    pub validation: bool = false
+}
+
+priv fn out_line(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.of_str("${s}\n")
+    let _ = try { std.sys.Stdio.write_out(b.view_of())?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn parse_u64_str(s: str) -> Option<u64> {
+    let b = std.bytes.of_str(s)
+    if b.len() == 0u64 { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..b.len() {
+        let ch = b[i]
+        if ch < '0' || ch > '9' { return .None }
+        let d = (ch - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+priv fn parse_args() -> Result<CliArgs, str> needs { std.sys.Env } {
+    let out = CliArgs {}
+    let i: u64 = 0u64
+    while std.sys.Env.arg(i) is .Some(arg) {
+        if arg == "--help" || arg == "-h" {
+            return .Err("usage: blood-gpu-tools (--hot-reload-test | --watch <shader.blood> --window | --trace-pixel x,y[,w,h] | --trace-workgroup x,y,z | --extensions-check) [--entry <sym>] [--blood-bin <path>] [--spv-dir <dir>] [--json <path>] [--width N] [--height N] [--software] [--validation]")
+        } else if arg == "--hot-reload-test" {
+            out.mode = .Some(.HotReloadTest)
+        } else if arg == "--watch" {
+            i += 1u64
+            let .Some(v) = std.sys.Env.arg(i) else { return .Err("--watch requires a .blood file path") }
+            out.watch_path = v
+            out.mode = .Some(.WatchWindow)
+        } else if arg == "--window" {
+            out.window = true
+        } else if arg == "--trace-pixel" {
+            i += 1u64
+            let .Some(v) = std.sys.Env.arg(i) else { return .Err("--trace-pixel requires x,y[,w,h]") }
+            out.trace_spec = v
+            out.mode = .Some(.TracePixel)
+        } else if arg == "--trace-workgroup" {
+            i += 1u64
+            let .Some(v) = std.sys.Env.arg(i) else { return .Err("--trace-workgroup requires x,y,z") }
+            out.trace_spec = v
+            out.mode = .Some(.TraceWorkgroup)
+        } else if arg == "--extensions-check" {
+            out.mode = .Some(.ExtensionsCheck)
+        } else if arg == "--entry" {
+            i += 1u64
+            let .Some(v) = std.sys.Env.arg(i) else { return .Err("--entry requires a shader symbol") }
+            out.entry_sym = v
+        } else if arg == "--blood-bin" {
+            i += 1u64
+            let .Some(v) = std.sys.Env.arg(i) else { return .Err("--blood-bin requires a path") }
+            out.blood_bin = v
+        } else if arg == "--spv-dir" {
+            i += 1u64
+            let .Some(v) = std.sys.Env.arg(i) else { return .Err("--spv-dir requires a directory path") }
+            out.spv_dir = v
+        } else if arg == "--json" {
+            i += 1u64
+            let .Some(v) = std.sys.Env.arg(i) else { return .Err("--json requires a path") }
+            out.json_path = v
+        } else if arg == "--width" {
+            i += 1u64
+            let .Some(raw) = std.sys.Env.arg(i) else { return .Err("--width requires an integer") }
+            let .Some(v) = parse_u64_str(raw) else { return .Err("invalid --width: ${raw}") }
+            if v == 0u64 || v > 4096u64 { return .Err("--width out of range") }
+            out.width = v.to_u32()
+            out.width_set = true
+        } else if arg == "--height" {
+            i += 1u64
+            let .Some(raw) = std.sys.Env.arg(i) else { return .Err("--height requires an integer") }
+            let .Some(v) = parse_u64_str(raw) else { return .Err("invalid --height: ${raw}") }
+            if v == 0u64 || v > 4096u64 { return .Err("--height out of range") }
+            out.height = v.to_u32()
+            out.height_set = true
+        } else if arg == "--software" {
+            out.software = true
+        } else if arg == "--validation" {
+            out.validation = true
+        } else {
+            return .Err("unknown argument: ${arg}")
+        }
+        i += 1u64
+    }
+    if out.mode is .None {
+        return .Err("missing mode: specify one of --hot-reload-test, --watch <file> --window, --trace-pixel, --trace-workgroup, or --extensions-check")
+    }
+    .Ok(out)
+}
+
+priv fn write_optional_json(path: str, text: str) -> Result<(), str> needs { std.sys.Fs } {
+    if path.is_empty() { return .Ok(()) }
+    let ok = try {
+        std.sys.Fs.write(path, std.bytes.of_str(text))?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("failed to write ${path}: ${kind}")
+    }
+    if !ok { return .Err("failed to write ${path}") }
+    .Ok(())
+}
+
+/// Parses the integer `<N>` from `bir->spv <N> us` in `blood build --emit spirv` output.
+priv fn parse_bir_to_spv_us(text: str) -> u64 {
+    let b = std.bytes.of_str(text)
+    let needle = std.bytes.of_str("bir->spv ")
+    if b.len() < needle.len() { return 0u64 }
+    let lim = b.len() - needle.len()
+    let i: u64 = 0u64
+    while i <= lim {
+        let matched = true
+        let k: u64 = 0u64
+        while k < needle.len() {
+            if b[i + k] != needle[k] {
+                matched = false
+                break
+            }
+            k += 1u64
+        }
+        if matched {
+            let p = i + needle.len()
+            let acc: u64 = 0u64
+            let any = false
+            while p < b.len() && b[p] >= '0' && b[p] <= '9' {
+                acc = acc * 10u64 + (b[p] - '0').to_u64()
+                any = true
+                p += 1u64
+            }
+            if any { return acc }
+        }
+        i += 1u64
+    }
+    0u64
+}
+
+priv fn sanitize_error_line(raw: str) -> str {
+    let trimmed = raw.trim()
+    let b = std.bytes.of_str(trimmed)
+    let out = std.bytes.Bytes.with_capacity(160u64)
+    let i: u64 = 0u64
+    while i < b.len() && out.len() < 160u64 {
+        let ch = b[i]
+        if ch == '\n' || ch == '\r' {
+            if out.len() > 0u64 { break }
+        } else {
+            out.push_byte(ch)
+        }
+        i += 1u64
+    }
+    if out.len() == 0u64 { "shader compile failed" } else { std.text.from_utf8_lossy(out.view_of()) }
+}
+
+priv struct SpirvCompileReceipt {
+    pub bytes: Vec<u8>
+    pub cli_us: u64
+    pub bir_to_spv_us: u64
+}
+
+priv struct SpirvCompileSpec {
+    pub blood_bin: str
+    pub cwd: str
+    pub entry_sym: str
+    pub out_spv: str
+    pub trace_env: str
+}
+
+priv fn compile_spirv_in_cwd(spec: SpirvCompileSpec) -> Result<SpirvCompileReceipt, (u64, str)> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let t0 = std.sys.Clock.now()
+    let cmd = if spec.trace_env.is_empty() {
+        let c = std.sys.command(spec.blood_bin)
+        std.sys.arg(mut c, "build")
+        std.sys.arg(mut c, "--emit")
+        std.sys.arg(mut c, "spirv")
+        std.sys.arg(mut c, spec.entry_sym)
+        std.sys.arg(mut c, "-o")
+        std.sys.arg(mut c, spec.out_spv)
+        c
+    } else {
+        let c = std.sys.command("/usr/bin/env")
+        std.sys.arg(mut c, "BLOOD_SPIRV_TRACE=${spec.trace_env}")
+        std.sys.arg(mut c, spec.blood_bin)
+        std.sys.arg(mut c, "build")
+        std.sys.arg(mut c, "--emit")
+        std.sys.arg(mut c, "spirv")
+        std.sys.arg(mut c, spec.entry_sym)
+        std.sys.arg(mut c, "-o")
+        std.sys.arg(mut c, spec.out_spv)
+        c
+    }
+    if !spec.cwd.is_empty() {
+        cmd.cwd = spec.cwd.clone()
+    }
+    let res = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let dt = (std.sys.Clock.now() - t0) / 1000u64
+            return .Err((dt, "failed to spawn ${spec.blood_bin}: ${kind}"))
+        }
+    }
+    let cli_us = (std.sys.Clock.now() - t0) / 1000u64
+    if !(res.status is .Code { code: 0u8 }) {
+        let msg = if !res.stderr.trim().is_empty() {
+            sanitize_error_line(res.stderr)
+        } else {
+            sanitize_error_line(res.stdout)
+        }
+        return .Err((cli_us, msg))
+    }
+    let bir_us = parse_bir_to_spv_us(res.stdout)
+    let bytes = try {
+        std.sys.Fs.read(spec.out_spv)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err((cli_us, "failed to read ${spec.out_spv}: ${kind}"))
+    }
+    .Ok(SpirvCompileReceipt { bytes, cli_us, bir_to_spv_us: bir_us })
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn encode_hot_push(width: u32, height: u32, time: f32, mode: f32, mut dst: [u8; 16]) {
+    std.bytes.store_u32_le_slice(mut dst, 0u64, width.to_f32().to_bits())
+    std.bytes.store_u32_le_slice(mut dst, 4u64, height.to_f32().to_bits())
+    std.bytes.store_u32_le_slice(mut dst, 8u64, time.to_bits())
+    std.bytes.store_u32_le_slice(mut dst, 12u64, mode.to_bits())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn submit_hot_frame(
+    hot: gpu.vulkan.HotRenderPipeline,
+    tex: gpu.Texture,
+    width: u32,
+    height: u32,
+    time: f32,
+) -> gpu.Fence needs { gpu.Gpu } fails { gpu.Error } {
+    let push_bytes: [u8; 16] = [0u8; 16]
+    encode_hot_push(width, height, time, 0.0f32, mut push_bytes)
+    let enc = gpu.Gpu.begin_encoder(.Graphics)?
+    let pass = gpu.Gpu.begin_render(move enc, tex, gpu.RenderPassDesc {
+        load: .Clear
+        store: .Store
+        clear: gpu.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+    })?
+    let res: Result<(), gpu.Error> = try {
+        hot.bind(mut pass)?
+        gpu.Gpu.push_render_constants(mut pass, push_bytes)?
+        gpu.Gpu.draw(mut pass, 3u32, 1u32, 0u32, 0u32)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    let enc2 = gpu.Gpu.end_render(move pass)?
+    match res {
+        .Ok(()) => ()
+        .Err(e) => { gpu.Gpu.discard_encoder(move enc2); fail e }
+    }
+    let cmd = gpu.Gpu.finish(move enc2)?
+    gpu.Gpu.submit(move cmd, [])?
+}
+
+priv fn wait_for_file_event(
+    mut w: watch.Watch,
+    leaf_name: str,
+    timeout_ms: u64,
+) -> Result<str, str> needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    let t_end = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let batch: Vec<watch.Event> = []
+    let over: Vec<watch.Overflow> = []
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= t_end {
+            return .Err("pkg/watch timed out waiting for change on ${leaf_name}")
+        }
+        let rem_ms = (t_end - now) / 1_000_000u64 + 1u64
+        let step_ms = if rem_ms > 200u64 { 200u64 } else { rem_ms }
+        let _n = try {
+            w.next_batch(mut batch, step_ms)?
+        } catch {
+            std.sys.IoError { kind, .. } => return .Err("pkg/watch next_batch failed: ${kind}")
+        }
+        let _ = w.take_overflow(mut over)
+        for ev in batch {
+            if ev.path.ends_with(leaf_name) {
+                return .Ok(ev.path.clone())
+            }
+        }
+        batch.clear()
+        over.clear()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Standalone watched-shader templates for `--hot-reload-test`
+// ---------------------------------------------------------------------------
+
+priv fn build_live_shader_source(is_v2: bool) -> str {
+    let b = std.bytes.Bytes.with_capacity(1024u64)
+    b.push_str("namespace live_shader\n\n")
+    b.push_str("@repr(C)\n@derive(Copy)\npub struct LivePush {\n")
+    b.push_str("    pub width: f32\n    pub height: f32\n    pub time: f32\n    pub mode: f32\n}\n\n")
+    b.push_str("@repr(C)\n@derive(Copy)\npub struct VsOut {\n")
+    b.push_str("    @builtin(clip_pos) pub pos: [f32; 4]\n    @location(0) pub uv: [f32; 2]\n}\n\n")
+    b.push_str("@inline priv fn gpu_sqrt(x: f32) -> f32 { if x <= 0.0f32 { 0.0f32 } else { x } }\n")
+    b.push_str("@inline priv fn gpu_max(a: f32, b: f32) -> f32 { if a > b { a } else { b } }\n")
+    b.push_str("@inline priv fn gpu_clamp(x: f32, lo: f32, hi: f32) -> f32 { if x < lo { lo } else if x > hi { hi } else { x } }\n")
+    b.push_str("@inline priv fn gpu_dpdx(_x: f32) -> f32 { 0.0f32 }\n")
+    b.push_str("@inline priv fn gpu_dpdy(_x: f32) -> f32 { 0.0f32 }\n")
+    b.push_str("@inline priv fn gpu_fwidth(_x: f32) -> f32 { 0.0f32 }\n\n")
+    b.push_str("@vertex\npub fn vs_live(@builtin(vertex_id) vid: u32) -> VsOut {\n")
+    b.push_str("    let x = if vid == 1u32 { 3.0f32 } else { -1.0f32 }\n")
+    b.push_str("    let y = if vid == 2u32 { 3.0f32 } else { -1.0f32 }\n")
+    b.push_str("    VsOut { pos: [x, y, 0.0f32, 1.0f32], uv: [0.0f32, 0.0f32] }\n}\n\n")
+    b.push_str("@fragment\npub fn fs_live(push: LivePush, @builtin(frag_coord) fc: [f32; 4]) -> [f32; 4] {\n")
+    b.push_str("    let w = if push.width > 0.0f32 { push.width } else { 64.0f32 }\n")
+    b.push_str("    let h = if push.height > 0.0f32 { push.height } else { 64.0f32 }\n")
+    b.push_str("    let u = fc[0] / w\n    let v = fc[1] / h\n")
+    b.push_str("    let fw = gpu_max(gpu_fwidth(u * 8.0f32), 0.01f32)\n")
+    b.push_str("    let gx = gpu_dpdx(u * 8.0f32)\n    let gy = gpu_dpdy(v * 8.0f32)\n")
+    b.push_str("    let g = gpu_clamp(gpu_sqrt(gx * gx + gy * gy) + fw * 0.1f32, 0.0f32, 0.08f32)\n")
+    if is_v2 {
+        b.push_str("    [0.10f32, 0.84f32 + g, 0.34f32, 1.0f32]\n}\n")
+    } else {
+        b.push_str("    [0.86f32 + g, 0.36f32, 0.14f32, 1.0f32]\n}\n")
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn build_live_shader_broken_source() -> str {
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    b.push_str("namespace live_shader\n\n")
+    b.push_str("@repr(C)\n@derive(Copy)\npub struct OversizedPush {\n")
+    b.push_str("    pub a0: [f32; 4]\n    pub a1: [f32; 4]\n    pub a2: [f32; 4]\n")
+    b.push_str("    pub a3: [f32; 4]\n    pub a4: [f32; 4]\n    pub a5: [f32; 4]\n")
+    b.push_str("    pub a6: [f32; 4]\n    pub a7: [f32; 4]\n    pub a8: [f32; 4]\n}\n\n")
+    b.push_str("@fragment\npub fn fs_live(push: OversizedPush, @builtin(frag_coord) _fc: [f32; 4]) -> [f32; 4] {\n")
+    b.push_str("    [push.a0[0], push.a8[0], 0.0f32, 1.0f32]\n}\n")
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Mode 1: `--hot-reload-test` (real `pkg/watch` + atomic PSO swap + fail-safe)
+// ---------------------------------------------------------------------------
+
+priv fn run_hot_reload_test(args: CliArgs) -> u8 needs { gpu.Gpu, gpu.vulkan.Control, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let tmp_dir = if args.software { "/tmp/blood-gpu-hot-reload-sw" } else { "/tmp/blood-gpu-hot-reload-hw" }
+    let _ = try { std.sys.Fs.remove_tree(tmp_dir)?; true } catch { std.sys.IoError { .. } => false }
+    let mk_ok = try { std.sys.Fs.make_dir_all(tmp_dir)?; true } catch {
+        std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("hot-reload-test: mkdir ${tmp_dir} failed: ${kind}"); false }
+    }
+    if !mk_ok { return 1u8 }
+
+    let ws_path = std.path.join(tmp_dir, "workspace.blood")
+    let pkg_path = std.path.join(tmp_dir, "package.blood")
+    let shader_path = std.path.join(tmp_dir, "live_shader.blood")
+    let vs_spv_path = std.path.join(tmp_dir, "vs_live.spv")
+    let fs_spv_path = std.path.join(tmp_dir, "fs_live.spv")
+
+    let ws_src = "Workspace {\n    members: [\".\"]\n}\n"
+    let pkg_src = "Package {\n    name: \"live_shader\"\n    src: \".\"\n}\n"
+    let init_write_ok = try {
+        std.sys.Fs.write(ws_path, std.bytes.of_str(ws_src))?
+        std.sys.Fs.write(pkg_path, std.bytes.of_str(pkg_src))?
+        std.sys.Fs.write(shader_path, std.bytes.of_str(build_live_shader_source(false)))?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("hot-reload-test: write temp workspace failed: ${kind}"); false }
+    }
+    if !init_write_ok { return 1u8 }
+
+    // Load the temp workspace once so incremental shader builds run hot against `.blood/store`
+    let load_cmd = std.sys.command(args.blood_bin)
+    std.sys.arg(mut load_cmd, "load")
+    std.sys.arg(mut load_cmd, ".")
+    load_cmd.cwd = tmp_dir.clone()
+    let load_out = try {
+        std.sys.Process.run_status(load_cmd)?
+    } catch {
+        std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("hot-reload-test: blood load failed: ${kind}"); return 1u8 }
+    }
+    if !(load_out.status is .Code { code: 0u8 }) {
+        std.sys.Stdio.eprintln("hot-reload-test: blood load error: ${load_out.stderr}")
+        return 1u8
+    }
+
+    // Initial SPIR-V compilation (V1 warm copper)
+    let vs_rec = match compile_spirv_in_cwd(SpirvCompileSpec { blood_bin: args.blood_bin.clone(), cwd: tmp_dir.clone(), entry_sym: "live_shader.vs_live", out_spv: vs_spv_path.clone(), trace_env: "" }) {
+        .Ok(r) => r
+        .Err((_, msg)) => { std.sys.Stdio.eprintln("hot-reload-test: vs compile failed: ${msg}"); return 1u8 }
+    }
+    let fs_v1_rec = match compile_spirv_in_cwd(SpirvCompileSpec { blood_bin: args.blood_bin.clone(), cwd: tmp_dir.clone(), entry_sym: "live_shader.fs_live", out_spv: fs_spv_path.clone(), trace_env: "" }) {
+        .Ok(r) => r
+        .Err((_, msg)) => { std.sys.Stdio.eprintln("hot-reload-test: fs v1 compile failed: ${msg}"); return 1u8 }
+    }
+
+    // Start real `pkg/watch` watcher on `tmp_dir` (ignoring `.blood`, `.spv`, `.json`)
+    let wcfg = watch.Config {
+        ignore: [".blood", "*.spv", "*.json"]
+        coalesce_ms: 15u64
+        gitignore: false
+    }
+    let watcher_res = try watch.Watch.open(move wcfg)
+    let watcher = match move watcher_res {
+        .Ok(w) => move w
+        .Err(std.sys.IoError { kind, .. }) => {
+            std.sys.Stdio.eprintln("hot-reload-test: watch.Watch.open failed: ${kind}")
+            return 1u8
+        }
+    }
+    defer watch.Watch.close(move watcher)
+    let root_opt = watcher.attach(tmp_dir)
+    if root_opt is .None {
+        std.sys.Stdio.eprintln("hot-reload-test: watch.Watch.attach failed for ${tmp_dir}")
+        return 1u8
+    }
+
+    let rc: Result<u8, gpu.Error> = try {
+        let dev_name = gpu.vulkan.Control.device_name()
+        let w: u32 = if args.width_set { args.width } else { 64u32 }
+        let h: u32 = if args.height_set { args.height } else { 64u32 }
+
+        let target = gpu.Gpu.create_texture(gpu.TextureDesc {
+            width: w
+            height: h
+            format: .Rgba8Unorm
+            usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC)
+            memory: .DeviceLocal
+        })?
+        defer gpu.Gpu.destroy_texture(move target)
+
+        let hot = gpu.vulkan.HotRenderPipeline.new(
+            vs_rec.bytes.view_of(), "main",
+            fs_v1_rec.bytes.view_of(), "main",
+            gpu.RenderPipelineDesc { color_format: .Rgba8Unorm, push_bytes: 16u32, cull: .None },
+        )?
+        defer gpu.vulkan.HotRenderPipeline.destroy(move hot)
+
+        // Frame 1: V1 (warm copper)
+        let f1 = submit_hot_frame(hot, target, w, h, 0.0f32)?
+        gpu.Gpu.wait_fence(f1)?
+        let px1 = gpu.vulkan.read_texture_rgba8(target)?
+        let mid_off = ((h / 2u32).to_u64() * w.to_u64() + (w / 2u32).to_u64()) * 4u64
+        let f1_r = px1[mid_off]
+        let f1_g = px1[mid_off + 1u64]
+        let f1_b = px1[mid_off + 2u64]
+        if !(f1_r > 180u8 && f1_r > f1_g + 60u8 && f1_g > f1_b) {
+            std.sys.Stdio.eprintln("hot-reload-test: Frame 1 expected copper, got rgb=(${f1_r},${f1_g},${f1_b})")
+            return 1u8
+        }
+
+        // Step 2: Modify `live_shader.blood` to V2 (emerald green) -> `pkg/watch` detects edit
+        let wrote_v2 = try {
+            std.sys.Fs.write(shader_path, std.bytes.of_str(build_live_shader_source(true)))?
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("hot-reload-test: write v2 failed: ${kind}"); false }
+        }
+        if !wrote_v2 { return 1u8 }
+
+        let ev_path_v2 = match wait_for_file_event(mut watcher, "live_shader.blood", 3000u64) {
+            .Ok(p) => p
+            .Err(msg) => { std.sys.Stdio.eprintln("hot-reload-test: v2 watch failed: ${msg}"); return 1u8 }
+        }
+
+        let fs_v2_rec = match compile_spirv_in_cwd(SpirvCompileSpec { blood_bin: args.blood_bin.clone(), cwd: tmp_dir.clone(), entry_sym: "live_shader.fs_live", out_spv: fs_spv_path.clone(), trace_env: "" }) {
+            .Ok(r) => r
+            .Err((_, msg)) => { std.sys.Stdio.eprintln("hot-reload-test: fs v2 compile failed: ${msg}"); return 1u8 }
+        }
+        if fs_v2_rec.bir_to_spv_us >= 1000u64 {
+            std.sys.Stdio.eprintln("hot-reload-test: incremental bir->spv latency ${fs_v2_rec.bir_to_spv_us} us exceeded 1000 us budget")
+            return 1u8
+        }
+
+        let ev_v2 = hot.try_reload_timed(vs_rec.bytes.view_of(), fs_v2_rec.bytes.view_of(), fs_v2_rec.bir_to_spv_us)
+        if !ev_v2.ok || ev_v2.generation != 2u64 || hot.generation() != 2u64 {
+            std.sys.Stdio.eprintln("hot-reload-test: v2 PSO swap failed: ${ev_v2.to_json()}")
+            return 1u8
+        }
+
+        // Frame 2: V2 (emerald green)
+        let f2 = submit_hot_frame(hot, target, w, h, 0.25f32)?
+        gpu.Gpu.wait_fence(f2)?
+        let px2 = gpu.vulkan.read_texture_rgba8(target)?
+        let f2_r = px2[mid_off]
+        let f2_g = px2[mid_off + 1u64]
+        let f2_b = px2[mid_off + 2u64]
+        if !(f2_g > 180u8 && f2_g > f2_r + 100u8 && f2_g > f2_b + 60u8) {
+            std.sys.Stdio.eprintln("hot-reload-test: Frame 2 expected emerald green, got rgb=(${f2_r},${f2_g},${f2_b})")
+            return 1u8
+        }
+
+        // Step 3: Write intentionally broken edit (> 128 B push struct) -> `pkg/watch` detects edit
+        let wrote_bad = try {
+            std.sys.Fs.write(shader_path, std.bytes.of_str(build_live_shader_broken_source()))?
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("hot-reload-test: write broken shader failed: ${kind}"); false }
+        }
+        if !wrote_bad { return 1u8 }
+
+        let ev_path_bad = match wait_for_file_event(mut watcher, "live_shader.blood", 3000u64) {
+            .Ok(p) => p
+            .Err(msg) => { std.sys.Stdio.eprintln("hot-reload-test: broken watch failed: ${msg}"); return 1u8 }
+        }
+
+        let ev_err = match compile_spirv_in_cwd(SpirvCompileSpec { blood_bin: args.blood_bin.clone(), cwd: tmp_dir.clone(), entry_sym: "live_shader.fs_live", out_spv: fs_spv_path.clone(), trace_env: "" }) {
+            .Ok(_) => {
+                std.sys.Stdio.eprintln("hot-reload-test: broken >128B shader unexpectedly compiled!")
+                return 1u8
+            }
+            .Err((err_us, err_msg)) => hot.record_compile_error(err_us, err_msg)
+        }
+        if ev_err.ok || ev_err.generation != 2u64 || hot.generation() != 2u64 {
+            std.sys.Stdio.eprintln("hot-reload-test: broken edit corrupted active pipeline state: ${ev_err.to_json()}")
+            return 1u8
+        }
+
+        // Frame 3: STILL renders emerald green with generation == 2 and zero dropped frames!
+        let f3 = submit_hot_frame(hot, target, w, h, 0.5f32)?
+        gpu.Gpu.wait_fence(f3)?
+        let px3 = gpu.vulkan.read_texture_rgba8(target)?
+        let f3_r = px3[mid_off]
+        let f3_g = px3[mid_off + 1u64]
+        let f3_b = px3[mid_off + 2u64]
+        if !(f3_g > 180u8 && f3_g > f3_r + 100u8 && f3_g > f3_b + 60u8) {
+            std.sys.Stdio.eprintln("hot-reload-test: Frame 3 expected preserved emerald green, got rgb=(${f3_r},${f3_g},${f3_b})")
+            return 1u8
+        }
+
+        let val_errs = gpu.vulkan.Control.validation_errors()
+        let val_warns = gpu.vulkan.Control.validation_warnings()
+        if args.validation && (val_errs > 0u64 || val_warns > 0u64) {
+            std.sys.Stdio.eprintln("hot-reload-test: Vulkan validation failed (errors=${val_errs}, warnings=${val_warns})")
+            return 4u8
+        }
+
+        let out = std.bytes.Bytes.with_capacity(1024u64)
+        out.push_str("{\n")
+        out.push_str("  \"schema_version\": 1,\n")
+        out.push_str("  \"device\": ")
+        std.json.push_str(mut out, dev_name)
+        out.push_str(",\n  \"software\": ")
+        out.push_str(if args.software { "true" } else { "false" })
+        out.push_str(",\n  \"dropped_frames\": 0,\n")
+        out.push_str("  \"bir_to_spv_v1_us\": ")
+        out.push_u64(fs_v1_rec.bir_to_spv_us)
+        out.push_str(",\n  \"bir_to_spv_v2_us\": ")
+        out.push_u64(fs_v2_rec.bir_to_spv_us)
+        out.push_str(",\n  \"cli_compile_v2_us\": ")
+        out.push_u64(fs_v2_rec.cli_us)
+        out.push_str(",\n  \"pso_swap_us\": ")
+        out.push_u64(ev_v2.pso_swap_us)
+        out.push_str(",\n  \"watch_v2_path\": ")
+        std.json.push_str(mut out, ev_path_v2)
+        out.push_str(",\n  \"watch_broken_path\": ")
+        std.json.push_str(mut out, ev_path_bad)
+        out.push_str(",\n  \"frame1_rgb\": [${f1_r},${f1_g},${f1_b}],\n")
+        out.push_str("  \"frame2_rgb\": [${f2_r},${f2_g},${f2_b}],\n")
+        out.push_str("  \"frame3_rgb\": [${f3_r},${f3_g},${f3_b}],\n")
+        out.push_str("  \"validation_errors\": ")
+        out.push_u64(val_errs)
+        out.push_str(",\n  \"validation_warnings\": ")
+        out.push_u64(val_warns)
+        out.push_str(",\n  \"reload_v2_event\": ")
+        out.push_str(ev_v2.to_json())
+        out.push_str(",\n  \"reload_error_event\": ")
+        out.push_str(ev_err.to_json())
+        out.push_str("\n}\n")
+        let json_text = std.text.from_utf8_lossy(out.view_of())
+        out_line(json_text)
+        match write_optional_json(args.json_path, json_text) {
+            .Ok(()) => ()
+            .Err(msg) => { std.sys.Stdio.eprintln("hot-reload-test: ${msg}"); return 1u8 }
+        }
+        .Ok(0u8)
+    } catch { e => .Err(e) }
+    match rc {
+        .Ok(code) => code
+        .Err(e) => { std.sys.Stdio.eprintln("hot-reload-test: Vulkan error: ${e}"); 1u8 }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mode 2: `--watch <shader.blood> --window` (interactive live-reload window)
+// ---------------------------------------------------------------------------
+
+priv fn path_parent_and_leaf(path: str) -> (str, str) {
+    let b = std.bytes.of_str(path)
+    let slash: Option<u64> = .None
+    for i in 0u64..b.len() {
+        if b[i] == '/' { slash = .Some(i) }
+    }
+    match slash {
+        .Some(pos) => {
+            let dir = if pos == 0u64 { "/" } else { path[0u64..pos].clone() }
+            let leaf = path[pos + 1u64..b.len()].clone()
+            (dir, leaf)
+        }
+        .None => (".", path.clone())
+    }
+}
+
+priv fn run_watch_window(args: CliArgs) -> u8 needs { gpu.Gpu, gpu.vulkan.Control, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    if !args.window {
+        std.sys.Stdio.eprintln("blood-gpu-tools: --watch requires --window (or use --hot-reload-test for automated headless testing)")
+        return 2u8
+    }
+    let _ = try { std.sys.Fs.make_dir_all(args.spv_dir)?; true } catch { std.sys.IoError { .. } => false }
+    let fs_entry = if args.entry_sym.is_empty() { "twin_04_tools.fs_hot_v1" } else { args.entry_sym.clone() }
+    let vs_spv = std.path.join(args.spv_dir, "vs_quad.spv")
+    let fs_spv = std.path.join(args.spv_dir, "fs_watch.spv")
+
+    let vs_rec = match compile_spirv_in_cwd(SpirvCompileSpec { blood_bin: args.blood_bin.clone(), cwd: "", entry_sym: "twin_04_tools.vs_quad", out_spv: vs_spv.clone(), trace_env: "" }) {
+        .Ok(r) => r
+        .Err((_, msg)) => { std.sys.Stdio.eprintln("watch-window: vs compile failed: ${msg}"); return 1u8 }
+    }
+    let fs_rec = match compile_spirv_in_cwd(SpirvCompileSpec { blood_bin: args.blood_bin.clone(), cwd: "", entry_sym: fs_entry.clone(), out_spv: fs_spv.clone(), trace_env: "" }) {
+        .Ok(r) => r
+        .Err((_, msg)) => { std.sys.Stdio.eprintln("watch-window: fs compile failed: ${msg}"); return 1u8 }
+    }
+
+    let (watch_dir, watch_leaf) = path_parent_and_leaf(args.watch_path)
+    let wcfg = watch.Config {
+        ignore: [".blood", "*.spv", "*.json"]
+        coalesce_ms: 25u64
+        gitignore: false
+    }
+    let watcher_res = try watch.Watch.open(move wcfg)
+    let watcher = match move watcher_res {
+        .Ok(w) => move w
+        .Err(std.sys.IoError { kind, .. }) => {
+            std.sys.Stdio.eprintln("watch-window: watch.Watch.open failed: ${kind}")
+            return 1u8
+        }
+    }
+    defer watch.Watch.close(move watcher)
+    if watcher.attach(watch_dir) is .None {
+        std.sys.Stdio.eprintln("watch-window: failed to watch directory ${watch_dir}")
+        return 1u8
+    }
+
+    let rc: Result<u8, gpu.Error> = try {
+        let win = gpu.vulkan.Control.create_window("Blood + Vulkan 1.3 — Live Shader Hot-Reload", args.width, args.height)?
+        defer gpu.vulkan.Control.destroy_window(move win)
+
+        let target = gpu.Gpu.create_texture(gpu.TextureDesc {
+            width: args.width
+            height: args.height
+            format: .Rgba8Unorm
+            usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC)
+            memory: .DeviceLocal
+        })?
+        defer gpu.Gpu.destroy_texture(move target)
+
+        let hot = gpu.vulkan.HotRenderPipeline.new(
+            vs_rec.bytes.view_of(), "main",
+            fs_rec.bytes.view_of(), "main",
+            gpu.RenderPipelineDesc { color_format: .Rgba8Unorm, push_bytes: 16u32, cull: .None },
+        )?
+        defer gpu.vulkan.HotRenderPipeline.destroy(move hot)
+
+        out_line("watching ${args.watch_path} (${fs_entry}) — save to hot-swap PSO live")
+        let batch: Vec<watch.Event> = []
+        let over: Vec<watch.Overflow> = []
+        let t_start = std.sys.Clock.now()
+
+        while gpu.vulkan.Control.poll_window(win) {
+            let _ = try { watcher.next_batch(mut batch, 0u64)?; true } catch { std.sys.IoError { .. } => false }
+            let _ = watcher.take_overflow(mut over)
+            let changed = false
+            for ev in batch {
+                if ev.path.ends_with(watch_leaf) { changed = true }
+            }
+            batch.clear()
+            over.clear()
+            if changed {
+                let ev = match compile_spirv_in_cwd(SpirvCompileSpec { blood_bin: args.blood_bin.clone(), cwd: "", entry_sym: fs_entry.clone(), out_spv: fs_spv.clone(), trace_env: "" }) {
+                    .Ok(r) => hot.try_reload_timed(vs_rec.bytes.view_of(), r.bytes.view_of(), r.bir_to_spv_us)
+                    .Err((err_us, msg)) => hot.record_compile_error(err_us, msg)
+                }
+                out_line(ev.to_json())
+            }
+            let elapsed_s = (std.sys.Clock.now() - t_start).to_f64() * 1.0e-9
+            let f = submit_hot_frame(hot, target, args.width, args.height, elapsed_s.to_f32())?
+            gpu.Gpu.wait_fence(f)?
+            gpu.vulkan.Control.present_texture(win, target)?
+        }
+        .Ok(0u8)
+    } catch { e => .Err(e) }
+    match rc {
+        .Ok(code) => code
+        .Err(e) => { std.sys.Stdio.eprintln("watch-window: Vulkan error: ${e}"); 1u8 }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Modes 3 & 4: `--trace-pixel` and `--trace-workgroup`
+// ---------------------------------------------------------------------------
+
+priv fn run_trace_mode(args: CliArgs, is_pixel: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let _ = try { std.sys.Fs.make_dir_all(args.spv_dir)?; true } catch { std.sys.IoError { .. } => false }
+    let entry = if !args.entry_sym.is_empty() {
+        args.entry_sym.clone()
+    } else if is_pixel {
+        "twin_04_tools.fs_hot_v1"
+    } else {
+        "twin_04_tools.cs_wg_reduce"
+    }
+    let trace_env = if is_pixel {
+        "pixel:${args.trace_spec}"
+    } else {
+        "workgroup:${args.trace_spec}"
+    }
+    let spv_name = if is_pixel { "trace_pixel.spv" } else { "trace_workgroup.spv" }
+    let out_spv = std.path.join(args.spv_dir, spv_name)
+    let trace_path = "${out_spv}.trace.json"
+
+    let _rec = match compile_spirv_in_cwd(SpirvCompileSpec { blood_bin: args.blood_bin.clone(), cwd: "", entry_sym: entry.clone(), out_spv: out_spv.clone(), trace_env: trace_env.clone() }) {
+        .Ok(r) => r
+        .Err((_, msg)) => { std.sys.Stdio.eprintln("trace failed for ${entry}: ${msg}"); return 1u8 }
+    }
+    let raw_bytes = try {
+        std.sys.Fs.read(trace_path)?
+    } catch {
+        std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("failed to read ${trace_path}: ${kind}"); return 1u8 }
+    }
+    let trace_json = std.text.from_utf8_lossy(raw_bytes.view_of())
+    if !std.text.contains(trace_json, "\"schema_version\":1") {
+        std.sys.Stdio.eprintln("trace JSON missing schema_version:1")
+        return 1u8
+    }
+    if args.json_path.is_empty() {
+        out_line(trace_json)
+    } else {
+        match write_optional_json(args.json_path, "${trace_json}\n") {
+            .Ok(()) => ()
+            .Err(msg) => { std.sys.Stdio.eprintln(msg); return 1u8 }
+        }
+        out_line("wrote ${trace_env} trace for ${entry} (${raw_bytes.len()} bytes) -> ${args.json_path}")
+    }
+    0u8
+}
+
+// ---------------------------------------------------------------------------
+// Mode 5: `--extensions-check` (Subgroups + VK_EXT_mesh_shader + VK_KHR_ray_query)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_compute_sync(pipe: gpu.ComputePipeline, pc: [u8]) needs { gpu.Gpu } fails { gpu.Error } {
+    let enc = gpu.Gpu.begin_encoder(.Graphics)?
+    let pass = gpu.Gpu.begin_compute(move enc, gpu.ComputePassDesc {})?
+    let res: Result<(), gpu.Error> = try {
+        gpu.Gpu.set_compute_pipeline(mut pass, pipe)?
+        gpu.Gpu.push_compute_constants(mut pass, pc)?
+        gpu.Gpu.dispatch(mut pass, 1u32, 1u32, 1u32)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    let enc2 = gpu.Gpu.end_compute(move pass)?
+    match res {
+        .Ok(()) => ()
+        .Err(e) => { gpu.Gpu.discard_encoder(move enc2); fail e }
+    }
+    let cmd = gpu.Gpu.finish(move enc2)?
+    let fence = gpu.Gpu.submit(move cmd, [])?
+    gpu.Gpu.wait_fence(fence)?
+}
+
+priv fn make_reduce_push24(addr: u64, len: u32, scale: f32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(24u64)
+    b.push_u64_le(addr)
+    b.push_u32_le(len)
+    b.push_u32_le(0u32)
+    b.push_u32_le(len)
+    b.push_u32_le(scale.to_bits())
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn make_bda_push16(addr: u64, count: u32, extra: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(16u64)
+    b.push_u64_le(addr)
+    b.push_u32_le(count)
+    b.push_u32_le(extra)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv struct ExtCheckReport {
+    pub dev_name: str = ""
+    pub sg_size: u32 = 0u32
+    pub sg_ops: u32 = 0u32
+    pub wg_total_f: f32 = 0.0f32
+    pub sg_sum_f: f32 = 0.0f32
+    pub subgroups_ok: bool = false
+    pub mesh_ok: bool = false
+    pub ray_query_ok: bool = false
+    pub fail_closed_ok: bool = false
+    pub val_errs: u64 = 0u64
+    pub val_warns: u64 = 0u64
+}
+
+priv fn run_extensions_enabled_pass(
+    cs_spv: [u8],
+    mesh_spv: [u8],
+    task_spv: [u8],
+    frag_spv: [u8],
+    rq_spv: [u8],
+    mut rep: ExtCheckReport,
+) needs { gpu.Gpu, gpu.vulkan.Control } fails { gpu.Error } {
+    rep.dev_name = gpu.vulkan.Control.device_name()
+    let caps = gpu.Gpu.caps()
+
+    // 1. Subgroups via compiled Blood compute shader `cs_wg_reduce`
+    if caps.subgroups && gpu.Gpu.supports(.Subgroups) {
+        rep.sg_size = gpu.vulkan.Control.subgroup_size()
+        rep.sg_ops = gpu.vulkan.Control.subgroup_ops_mask()
+        let out_buf = gpu.Gpu.create_buffer(gpu.BufferDesc {
+            size: 64u64
+            usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_MAP_READ | gpu.BUF_COPY_SRC | gpu.BUF_DEVICE_ADDR)
+            memory: .HostReadback
+        })?
+        defer gpu.Gpu.destroy_buffer(move out_buf)
+
+        let cs_sh = gpu.Gpu.compile_shader(.Spirv, cs_spv)?
+        defer gpu.Gpu.destroy_shader(move cs_sh)
+        let cs_pipe = gpu.vulkan.Control.create_subgroup_compute_pipeline(cs_sh, "main", 24u32)?
+        defer gpu.Gpu.destroy_compute_pipeline(move cs_pipe)
+
+        let pc = make_reduce_push24(out_buf.device_addr(), 16u32, 2.0f32)
+        dispatch_compute_sync(cs_pipe, pc.view_of())?
+
+        let dst: Vec<u8> = Vec.filled<u8>(16u64, 0u8)
+        let _ = gpu.Gpu.read_buffer(out_buf, 0u64, mut dst.view_of_mut())?
+        rep.wg_total_f = std.f32.from_bits(std.bytes.load_u32_le(dst.view_of(), 0u64))
+        rep.sg_sum_f = std.f32.from_bits(std.bytes.load_u32_le(dst.view_of(), 4u64))
+        let active_m = if rep.sg_size < 8u32 { rep.sg_size } else { 8u32 }
+        let expected_sg = (active_m * (active_m + 1u32)).to_f32()
+        let wg_diff = if rep.wg_total_f > 72.0f32 { rep.wg_total_f - 72.0f32 } else { 72.0f32 - rep.wg_total_f }
+        let sg_diff = if rep.sg_sum_f > expected_sg { rep.sg_sum_f - expected_sg } else { expected_sg - rep.sg_sum_f }
+        rep.subgroups_ok = wg_diff < 0.01f32 && sg_diff < 0.01f32
+    }
+
+    // 2. VK_EXT_mesh_shader (TaskEXT + MeshEXT + Fragment draw)
+    if caps.mesh_shader && gpu.Gpu.supports(.MeshShader) {
+        let mesh_sh = gpu.Gpu.compile_shader(.Spirv, mesh_spv)?
+        defer gpu.Gpu.destroy_shader(move mesh_sh)
+        let task_sh = gpu.Gpu.compile_shader(.Spirv, task_spv)?
+        defer gpu.Gpu.destroy_shader(move task_sh)
+        let frag_sh = gpu.Gpu.compile_shader(.Spirv, frag_spv)?
+        defer gpu.Gpu.destroy_shader(move frag_sh)
+
+        let tex = gpu.Gpu.create_texture(gpu.TextureDesc {
+            width: 16u32
+            height: 16u32
+            format: .Rgba8Unorm
+            usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC)
+            memory: .DeviceLocal
+        })?
+        defer gpu.Gpu.destroy_texture(move tex)
+
+        let pipe = gpu.vulkan.Control.create_task_mesh_pipeline(
+            task_sh, "main", mesh_sh, "main", frag_sh, "main",
+            gpu.RenderPipelineDesc { color_format: .Rgba8Unorm },
+        )?
+        defer gpu.Gpu.destroy_render_pipeline(move pipe)
+
+        let enc = gpu.Gpu.begin_encoder(.Graphics)?
+        let pass = gpu.Gpu.begin_render(move enc, tex, gpu.RenderPassDesc {
+            load: .Clear
+            store: .Store
+            clear: gpu.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+        })?
+        let draw_res: Result<(), gpu.Error> = try {
+            gpu.Gpu.set_render_pipeline(mut pass, pipe)?
+            gpu.vulkan.Control.draw_mesh_tasks(mut pass, 1u32, 1u32, 1u32)?
+            .Ok(())
+        } catch { e => .Err(e) }
+        let enc2 = gpu.Gpu.end_render(move pass)?
+        match draw_res {
+            .Ok(()) => ()
+            .Err(e) => { gpu.Gpu.discard_encoder(move enc2); fail e }
+        }
+        let cmd = gpu.Gpu.finish(move enc2)?
+        let f = gpu.Gpu.submit(move cmd, [])?
+        gpu.Gpu.wait_fence(f)?
+
+        let px = gpu.vulkan.read_texture_rgba8(tex)?
+        rep.mesh_ok = px.len() == 16u64 * 16u64 * 4u64
+            && px[0u64] == 0u8 && px[1u64] == 255u8 && px[2u64] == 255u8 && px[3u64] == 255u8
+    }
+
+    // 3. VK_KHR_ray_query compute pipeline dispatch
+    if caps.ray_query && gpu.Gpu.supports(.RayQuery) {
+        let rq_buf = gpu.Gpu.create_buffer(gpu.BufferDesc {
+            size: 64u64
+            usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_MAP_READ | gpu.BUF_COPY_SRC | gpu.BUF_DEVICE_ADDR)
+            memory: .HostReadback
+        })?
+        defer gpu.Gpu.destroy_buffer(move rq_buf)
+
+        let rq_sh = gpu.Gpu.compile_shader(.Spirv, rq_spv)?
+        defer gpu.Gpu.destroy_shader(move rq_sh)
+        let rq_pipe = gpu.vulkan.Control.create_ray_query_compute_pipeline(rq_sh, "main", 16u32)?
+        defer gpu.Gpu.destroy_compute_pipeline(move rq_pipe)
+
+        let pc = make_bda_push16(rq_buf.device_addr(), 16u32, 0u32)
+        dispatch_compute_sync(rq_pipe, pc.view_of())?
+
+        let dst: Vec<u8> = Vec.filled<u8>(64u64, 0u8)
+        let _ = gpu.Gpu.read_buffer(rq_buf, 0u64, mut dst.view_of_mut())?
+        let all_match = true
+        for gid in 0u32..16u32 {
+            if std.bytes.load_u32_le(dst.view_of(), gid.to_u64() * 4u64) != 0x52510000u32 + gid {
+                all_match = false
+            }
+        }
+        rep.ray_query_ok = all_match
+    }
+
+    rep.val_errs += gpu.vulkan.Control.validation_errors()
+    rep.val_warns += gpu.vulkan.Control.validation_warnings()
+}
+
+priv fn run_extensions_disabled_pass(
+    cs_spv: [u8],
+    mesh_spv: [u8],
+    rq_spv: [u8],
+    mut rep: ExtCheckReport,
+) needs { gpu.Gpu, gpu.vulkan.Control } fails { gpu.Error } {
+    let caps = gpu.Gpu.caps()
+    let caps_disabled = !caps.subgroups && !caps.mesh_shader && !caps.ray_query
+
+    let cs_sh = gpu.Gpu.compile_shader(.Spirv, cs_spv)?
+    defer gpu.Gpu.destroy_shader(move cs_sh)
+    let sg_rej = match try gpu.vulkan.Control.create_subgroup_compute_pipeline(cs_sh, "main", 24u32) {
+        .Ok(p) => { gpu.Gpu.destroy_compute_pipeline(move p); false }
+        .Err(e) => e == .CapabilityUnsupported
+    }
+    let mesh_rej = match try gpu.Gpu.compile_shader(.Spirv, mesh_spv) {
+        .Ok(s) => { gpu.Gpu.destroy_shader(move s); false }
+        .Err(e) => e == .CapabilityUnsupported
+    }
+    let rq_rej = match try gpu.Gpu.compile_shader(.Spirv, rq_spv) {
+        .Ok(s) => { gpu.Gpu.destroy_shader(move s); false }
+        .Err(e) => e == .CapabilityUnsupported
+    }
+    rep.fail_closed_ok = caps_disabled && sg_rej && mesh_rej && rq_rej
+    rep.val_errs += gpu.vulkan.Control.validation_errors()
+    rep.val_warns += gpu.vulkan.Control.validation_warnings()
+}
+
+priv fn emit_extensions_report(args: CliArgs, rep: ExtCheckReport) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(640u64)
+    out.push_str("{\n")
+    out.push_str("  \"schema_version\": 1,\n")
+    out.push_str("  \"device\": ")
+    std.json.push_str(mut out, rep.dev_name)
+    out.push_str(",\n  \"software\": ")
+    out.push_str(if args.software { "true" } else { "false" })
+    out.push_str(",\n  \"subgroup_size\": ")
+    out.push_u64(rep.sg_size.to_u64())
+    out.push_str(",\n  \"subgroup_ops_mask\": ")
+    out.push_u64(rep.sg_ops.to_u64())
+    out.push_str(",\n  \"cs_wg_reduce_total\": ")
+    out.push_u64(rep.wg_total_f.to_u64())
+    out.push_str(",\n  \"cs_wg_reduce_subgroup_sum\": ")
+    out.push_u64(rep.sg_sum_f.to_u64())
+    out.push_str(",\n  \"subgroups_ok\": ")
+    out.push_str(if rep.subgroups_ok { "true" } else { "false" })
+    out.push_str(",\n  \"mesh_shader_ok\": ")
+    out.push_str(if rep.mesh_ok { "true" } else { "false" })
+    out.push_str(",\n  \"ray_query_ok\": ")
+    out.push_str(if rep.ray_query_ok { "true" } else { "false" })
+    out.push_str(",\n  \"fail_closed_ok\": ")
+    out.push_str(if rep.fail_closed_ok { "true" } else { "false" })
+    out.push_str(",\n  \"validation_errors\": ")
+    out.push_u64(rep.val_errs)
+    out.push_str(",\n  \"validation_warnings\": ")
+    out.push_u64(rep.val_warns)
+    out.push_str("\n}\n")
+    let json_text = std.text.from_utf8_lossy(out.view_of())
+    out_line(json_text)
+    match write_optional_json(args.json_path, json_text) {
+        .Ok(()) => ()
+        .Err(msg) => { std.sys.Stdio.eprintln("extensions-check: ${msg}"); return 1u8 }
+    }
+    if !rep.subgroups_ok || !rep.mesh_ok || !rep.ray_query_ok || !rep.fail_closed_ok {
+        std.sys.Stdio.eprintln("extensions-check: FAILED (subgroups=${rep.subgroups_ok} mesh=${rep.mesh_ok} ray_query=${rep.ray_query_ok} fail_closed=${rep.fail_closed_ok})")
+        return 1u8
+    }
+    if args.validation && (rep.val_errs > 0u64 || rep.val_warns > 0u64) {
+        std.sys.Stdio.eprintln("extensions-check: Vulkan validation failed (errors=${rep.val_errs}, warnings=${rep.val_warns})")
+        return 4u8
+    }
+    0u8
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+
+pub fn main() -> u8 {
+    provide {
+        std.os.Libc,
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.SystemStdio,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+    } {
+        let args = match parse_args() {
+            .Ok(a) => a
+            .Err(msg) => {
+                std.sys.Stdio.eprintln(msg)
+                return 2u8
+            }
+        }
+        match args.mode {
+            .Some(.HotReloadTest) => {
+                let vk_cfg = gpu.vulkan.Config {
+                    enable_validation: args.validation
+                    prefer_software: args.software
+                    enable_fault_buffer: true
+                }
+                let rc: Result<u8, gpu.Error> = try {
+                    provide { gpu.vulkan.Sys, gpu.vulkan.Gpu.Vulkan(vk_cfg) } {
+                        .Ok(run_hot_reload_test(args))
+                    }
+                } catch { e => .Err(e) }
+                match rc {
+                    .Ok(code) => code
+                    .Err(e) => { std.sys.Stdio.eprintln("hot-reload-test: Vulkan init failed: ${e}"); 1u8 }
+                }
+            }
+            .Some(.WatchWindow) => {
+                let vk_cfg = gpu.vulkan.Config {
+                    enable_validation: args.validation
+                    prefer_software: args.software
+                    enable_fault_buffer: true
+                }
+                let rc: Result<u8, gpu.Error> = try {
+                    provide { gpu.vulkan.Sys, gpu.vulkan.Gpu.Vulkan(vk_cfg) } {
+                        .Ok(run_watch_window(args))
+                    }
+                } catch { e => .Err(e) }
+                match rc {
+                    .Ok(code) => code
+                    .Err(e) => { std.sys.Stdio.eprintln("watch-window: Vulkan init failed: ${e}"); 1u8 }
+                }
+            }
+            .Some(.TracePixel) => run_trace_mode(args, true)
+            .Some(.TraceWorkgroup) => run_trace_mode(args, false)
+            .Some(.ExtensionsCheck) => {
+                let _ = try { std.sys.Fs.make_dir_all(args.spv_dir)?; true } catch { std.sys.IoError { .. } => false }
+                let cs_spv_path = std.path.join(args.spv_dir, "cs_wg_reduce.spv")
+                let cs_rec = match compile_spirv_in_cwd(SpirvCompileSpec { blood_bin: args.blood_bin.clone(), cwd: "", entry_sym: "twin_04_tools.cs_wg_reduce", out_spv: cs_spv_path.clone(), trace_env: "" }) {
+                    .Ok(r) => r
+                    .Err((_, msg)) => { std.sys.Stdio.eprintln("extensions-check: compile cs_wg_reduce failed: ${msg}"); return 1u8 }
+                }
+                let mesh_spv = ext_spv_le_bytes(EXT_MESH_TRI_SPV)
+                let task_spv = ext_spv_le_bytes(EXT_TASK_TRI_SPV)
+                let frag_spv = ext_spv_le_bytes(EXT_MESH_FRAG_SPV)
+                let rq_spv = ext_spv_le_bytes(EXT_RAY_QUERY_COMP_SPV)
+
+                let rep = ExtCheckReport {}
+                let cfg_on = gpu.vulkan.Config {
+                    enable_validation: args.validation
+                    prefer_software: args.software
+                    enable_fault_buffer: true
+                    enable_mesh_shader: true
+                    enable_subgroups: true
+                    enable_ray_query: true
+                }
+                let on_rc: Result<(), gpu.Error> = try {
+                    provide { gpu.vulkan.Sys, gpu.vulkan.Gpu.Vulkan(cfg_on) } {
+                        run_extensions_enabled_pass(cs_rec.bytes.view_of(), mesh_spv.view_of(), task_spv.view_of(), frag_spv.view_of(), rq_spv.view_of(), mut rep)?
+                        .Ok(())
+                    }
+                } catch { e => .Err(e) }
+                if on_rc is .Err(e) {
+                    std.sys.Stdio.eprintln("extensions-check (enabled pass) failed: ${e}")
+                    return 1u8
+                }
+
+                let cfg_off = gpu.vulkan.Config {
+                    enable_validation: args.validation
+                    prefer_software: args.software
+                    enable_fault_buffer: true
+                    enable_mesh_shader: false
+                    enable_subgroups: false
+                    enable_ray_query: false
+                }
+                let off_rc: Result<(), gpu.Error> = try {
+                    provide { gpu.vulkan.Sys, gpu.vulkan.Gpu.Vulkan(cfg_off) } {
+                        run_extensions_disabled_pass(cs_rec.bytes.view_of(), mesh_spv.view_of(), rq_spv.view_of(), mut rep)?
+                        .Ok(())
+                    }
+                } catch { e => .Err(e) }
+                if off_rc is .Err(e) {
+                    std.sys.Stdio.eprintln("extensions-check (fail-closed pass) failed: ${e}")
+                    return 1u8
+                }
+
+                emit_extensions_report(args, rep)
+            }
+            .None => 2u8
+        }
+    }
+}

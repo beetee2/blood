@@ -32,7 +32,7 @@
 #include <vulkan/vulkan.h>
 
 // Verify C ABI sizes shared with `vulkan.blood` and `pkg/gpu/tape.blood`.
-static_assert(sizeof(BloodVkConfig) == 16u, "BloodVkConfig size");
+static_assert(sizeof(BloodVkConfig) == 24u, "BloodVkConfig size");
 static_assert(sizeof(BloodVkCaps) == 64u, "BloodVkCaps size");
 static_assert(sizeof(BloodVkVramStats) == 32u, "BloodVkVramStats size");
 static_assert(sizeof(BloodVkPassStats) == 64u, "BloodVkPassStats size");
@@ -320,6 +320,7 @@ typedef struct BloodVkDispatch {
     PFN_vkGetSwapchainImagesKHR         GetSwapchainImagesKHR;
     PFN_vkAcquireNextImageKHR           AcquireNextImageKHR;
     PFN_vkQueuePresentKHR               QueuePresentKHR;
+    PFN_vkCmdDrawMeshTasksEXT           CmdDrawMeshTasksEXT;
 } BloodVkDispatch;
 
 // ---------------------------------------------------------------------------
@@ -392,6 +393,7 @@ typedef struct BloodVkPipeline {
     uint32_t   gen;
     bool       alive;
     bool       is_compute;
+    bool       is_mesh;
     VkPipeline pipeline;
     uint32_t   push_bytes;
     uint32_t   color_format;
@@ -421,6 +423,7 @@ typedef struct BloodVkEncoder {
     uint32_t        stats_count; // 0, 1 (compute-only), or 7 (graphics+compute)
     bool            ts_written;
     bool            stats_written;
+    bool            stats_active;
     bool            has_pipe;
     uint32_t        render_width;
     uint32_t        render_height;
@@ -460,6 +463,10 @@ typedef struct BloodVkDevice {
     bool             has_swapchain_ext;
     bool             has_xcb_surface_ext;
     bool             has_wayland_surface_ext;
+    uint32_t         subgroup_size;
+    uint32_t         subgroup_ops_mask;
+    uint32_t         subgroup_stages_mask;
+    bool             has_task_shader;
 
     uint32_t gfx_family;
     uint32_t compute_family;
@@ -1420,6 +1427,14 @@ int32_t blood_vk_create_device(const BloodVkConfig *cfg, uint64_t *out_dev) {
     bool best_vk_mem_model = false;
     bool best_vk_mem_model_dev_scope = false;
     bool best_int64_atomics = false;
+    bool best_maintenance4 = false;
+    uint32_t best_subgroup_size = 0u;
+    uint32_t best_subgroup_ops = 0u;
+    uint32_t best_subgroup_stages = 0u;
+    bool best_enable_mesh = false;
+    bool best_task_shader = false;
+    bool best_mesh_queries = false;
+    bool best_enable_ray_query = false;
     BloodVkCaps best_caps = {0};
     char best_name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE] = {0};
 
@@ -1511,6 +1526,7 @@ int32_t blood_vk_create_device(const BloodVkConfig *cfg, uint64_t *out_dev) {
             best_vk_mem_model = (f12.vulkanMemoryModel == VK_TRUE);
             best_vk_mem_model_dev_scope = (f12.vulkanMemoryModelDeviceScope == VK_TRUE);
             best_int64_atomics = (f12.shaderBufferInt64Atomics == VK_TRUE);
+            best_maintenance4 = (f13.maintenance4 == VK_TRUE);
             memcpy(best_name, p->deviceName, sizeof(best_name));
 
             // Query device extensions for optional capabilities
@@ -1521,10 +1537,60 @@ int32_t blood_vk_create_device(const BloodVkConfig *cfg, uint64_t *out_dev) {
                 dev->vk.EnumerateDeviceExtensionProperties(pd, nullptr, &de_count, dexts);
             }
             bool has_desc_buf = dexts && has_extension(dexts, de_count, "VK_EXT_descriptor_buffer");
-            bool has_mesh = dexts && has_extension(dexts, de_count, "VK_EXT_mesh_shader");
-            bool has_ray_q = dexts && has_extension(dexts, de_count, "VK_KHR_ray_query");
+            bool has_mesh_ext = dexts && has_extension(dexts, de_count, VK_EXT_MESH_SHADER_EXTENSION_NAME);
+            bool has_ray_q_exts = dexts &&
+                has_extension(dexts, de_count, VK_KHR_RAY_QUERY_EXTENSION_NAME) &&
+                has_extension(dexts, de_count, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) &&
+                has_extension(dexts, de_count, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
             best_swapchain = dexts && has_extension(dexts, de_count, VK_KHR_SWAPCHAIN_EXTENSION_NAME);
             free(dexts);
+
+            // Query optional extension feature structs only when advertised by the physical device
+            VkPhysicalDeviceMeshShaderFeaturesEXT mesh_feat = {
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT,
+            };
+            VkPhysicalDeviceAccelerationStructureFeaturesKHR as_feat = {
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR,
+            };
+            VkPhysicalDeviceRayQueryFeaturesKHR rq_feat = {
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR,
+            };
+            if (has_mesh_ext || has_ray_q_exts) {
+                VkPhysicalDeviceFeatures2 ext_f2 = {
+                    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+                };
+                void **tail = &ext_f2.pNext;
+                if (has_mesh_ext) {
+                    *tail = &mesh_feat;
+                    tail = &mesh_feat.pNext;
+                }
+                if (has_ray_q_exts) {
+                    *tail = &as_feat;
+                    tail = &as_feat.pNext;
+                    *tail = &rq_feat;
+                    tail = &rq_feat.pNext;
+                }
+                dev->vk.GetPhysicalDeviceFeatures2(pd, &ext_f2);
+            }
+
+            const VkSubgroupFeatureFlags req_sub_ops =
+                VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+            bool sub_hw_ok = (sub_props.subgroupSize > 0u) &&
+                ((sub_props.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0u) &&
+                ((sub_props.supportedOperations & req_sub_ops) == req_sub_ops);
+            bool sub_enabled = (cfg->enable_subgroups != 0u) && sub_hw_ok;
+            bool mesh_enabled = (cfg->enable_mesh_shader != 0u) && has_mesh_ext &&
+                (mesh_feat.meshShader == VK_TRUE);
+            bool rq_enabled = (cfg->enable_ray_query != 0u) && has_ray_q_exts &&
+                (rq_feat.rayQuery == VK_TRUE) && (as_feat.accelerationStructure == VK_TRUE);
+
+            best_subgroup_size = sub_props.subgroupSize;
+            best_subgroup_ops = (uint32_t)sub_props.supportedOperations;
+            best_subgroup_stages = (uint32_t)sub_props.supportedStages;
+            best_enable_mesh = mesh_enabled;
+            best_task_shader = mesh_enabled && (mesh_feat.taskShader == VK_TRUE);
+            best_mesh_queries = mesh_enabled && (mesh_feat.meshShaderQueries == VK_TRUE);
+            best_enable_ray_query = rq_enabled;
 
             // Check ReBAR / UMA host-visible device-local memory
             VkPhysicalDeviceMemoryProperties mp = {0};
@@ -1552,10 +1618,9 @@ int32_t blood_vk_create_device(const BloodVkConfig *cfg, uint64_t *out_dev) {
                 .synchronization2 = 1u,
                 .timeline_semaphore = 1u,
                 .draw_indirect_count = 1u,
-                .mesh_shader = has_mesh ? 1u : 0u,
-                .subgroups = (sub_props.subgroupSize > 0u &&
-                              (sub_props.supportedOperations & VK_SUBGROUP_FEATURE_BASIC_BIT) != 0u) ? 1u : 0u,
-                .ray_query = has_ray_q ? 1u : 0u,
+                .mesh_shader = mesh_enabled ? 1u : 0u,
+                .subgroups = sub_enabled ? 1u : 0u,
+                .ray_query = rq_enabled ? 1u : 0u,
                 .rebar_host_visible_device_local = has_rebar ? 1u : 0u,
                 .timestamp_period_ns = p->limits.timestampPeriod,
                 .max_push_bytes = (p->limits.maxPushConstantsSize < BLOOD_VK_MAX_PUSH_BYTES)
@@ -1578,6 +1643,10 @@ int32_t blood_vk_create_device(const BloodVkConfig *cfg, uint64_t *out_dev) {
     dev->has_anisotropy = best_anisotropy;
     dev->max_sampler_anisotropy = best_max_anisotropy;
     dev->has_swapchain_ext = best_swapchain;
+    dev->subgroup_size = best_subgroup_size;
+    dev->subgroup_ops_mask = best_subgroup_ops;
+    dev->subgroup_stages_mask = best_subgroup_stages;
+    dev->has_task_shader = best_task_shader;
     memcpy(dev->device_name, best_name, sizeof(dev->device_name));
     dev->vk.GetPhysicalDeviceMemoryProperties(best_pd, &dev->mem_props);
 
@@ -1654,6 +1723,7 @@ int32_t blood_vk_create_device(const BloodVkConfig *cfg, uint64_t *out_dev) {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
         .synchronization2 = VK_TRUE,
         .dynamicRendering = VK_TRUE,
+        .maintenance4 = best_maintenance4 ? VK_TRUE : VK_FALSE,
     };
     VkPhysicalDeviceVulkan12Features en_f12 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
@@ -1687,10 +1757,40 @@ int32_t blood_vk_create_device(const BloodVkConfig *cfg, uint64_t *out_dev) {
         },
     };
 
-    const char *dev_exts[2];
+    VkPhysicalDeviceMeshShaderFeaturesEXT en_mesh = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT,
+        .taskShader = best_task_shader ? VK_TRUE : VK_FALSE,
+        .meshShader = best_enable_mesh ? VK_TRUE : VK_FALSE,
+        .meshShaderQueries = best_mesh_queries ? VK_TRUE : VK_FALSE,
+    };
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR en_as = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR,
+        .accelerationStructure = best_enable_ray_query ? VK_TRUE : VK_FALSE,
+    };
+    VkPhysicalDeviceRayQueryFeaturesKHR en_rq = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR,
+        .rayQuery = best_enable_ray_query ? VK_TRUE : VK_FALSE,
+    };
+
+    const char *dev_exts[8];
     uint32_t dev_ext_count = 0u;
+    void **feat_tail = &en_f13.pNext;
     if (dev->has_swapchain_ext) {
         dev_exts[dev_ext_count++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+    }
+    if (best_enable_mesh) {
+        dev_exts[dev_ext_count++] = VK_EXT_MESH_SHADER_EXTENSION_NAME;
+        *feat_tail = &en_mesh;
+        feat_tail = &en_mesh.pNext;
+    }
+    if (best_enable_ray_query) {
+        dev_exts[dev_ext_count++] = VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME;
+        dev_exts[dev_ext_count++] = VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME;
+        dev_exts[dev_ext_count++] = VK_KHR_RAY_QUERY_EXTENSION_NAME;
+        *feat_tail = &en_as;
+        feat_tail = &en_as.pNext;
+        *feat_tail = &en_rq;
+        feat_tail = &en_rq.pNext;
     }
 
     VkDeviceCreateInfo dev_ci = {
@@ -1718,6 +1818,13 @@ int32_t blood_vk_create_device(const BloodVkConfig *cfg, uint64_t *out_dev) {
         dev->vk.GetSwapchainImagesKHR = (PFN_vkGetSwapchainImagesKHR)dev->vk.GetDeviceProcAddr(dev->device, "vkGetSwapchainImagesKHR");
         dev->vk.AcquireNextImageKHR = (PFN_vkAcquireNextImageKHR)dev->vk.GetDeviceProcAddr(dev->device, "vkAcquireNextImageKHR");
         dev->vk.QueuePresentKHR = (PFN_vkQueuePresentKHR)dev->vk.GetDeviceProcAddr(dev->device, "vkQueuePresentKHR");
+    }
+    if (best_enable_mesh) {
+        dev->vk.CmdDrawMeshTasksEXT = (PFN_vkCmdDrawMeshTasksEXT)dev->vk.GetDeviceProcAddr(dev->device, "vkCmdDrawMeshTasksEXT");
+        if (!dev->vk.CmdDrawMeshTasksEXT) {
+            dev->caps.mesh_shader = 0u;
+            dev->has_task_shader = false;
+        }
     }
 
     dev->vk.GetDeviceQueue(dev->device, dev->gfx_family, 0u, &dev->queues[BLOOD_VK_QUEUE_GRAPHICS]);
@@ -1891,6 +1998,18 @@ int32_t blood_vk_device_name(uint64_t dev_h, uint8_t *out_buf, size_t out_len, u
         *out_written = 0u;
     }
     return BLOOD_VK_OK;
+}
+
+uint32_t blood_vk_subgroup_size(uint64_t dev_h) {
+    BloodVkDevice *dev = dev_from_u64(dev_h);
+    if (!dev) return 0u;
+    return dev->subgroup_size;
+}
+
+uint32_t blood_vk_subgroup_ops_mask(uint64_t dev_h) {
+    BloodVkDevice *dev = dev_from_u64(dev_h);
+    if (!dev) return 0u;
+    return dev->subgroup_ops_mask;
 }
 
 // ---------------------------------------------------------------------------
@@ -3030,11 +3149,44 @@ int32_t blood_vk_compile_shader(uint64_t dev_h, const uint8_t *spirv_bytes, size
     if (!words) return BLOOD_VK_ERR_OUT_OF_MEMORY;
     memcpy(words, spirv_bytes, spirv_len);
 
+    // Structural SPIR-V header & instruction-framing sanity check so corrupt/truncated blobs
+    // fail cleanly with INVALID_SHADER before reaching Vulkan validation layers.
+    size_t word_total = spirv_len / 4u;
+    if (words[3] == 0u || words[4] != 0u) {
+        free(words);
+        return BLOOD_VK_ERR_INVALID_SHADER;
+    }
+    size_t pc = 5u;
+    bool uses_mesh_cap = false;
+    bool uses_ray_query_cap = false;
+    while (pc < word_total) {
+        uint32_t hdr = words[pc];
+        uint32_t wc = hdr >> 16u;
+        uint32_t op = hdr & 0xFFFFu;
+        if (wc == 0u || pc + wc > word_total) {
+            free(words);
+            return BLOOD_VK_ERR_INVALID_SHADER;
+        }
+        // OpCapability (17): fail closed before vkCreateShaderModule when optional cap is disabled
+        if (op == 17u && wc == 2u) {
+            uint32_t cap = words[pc + 1u];
+            if (cap == 5283u) uses_mesh_cap = true;       // SpvCapabilityMeshShadingEXT
+            if (cap == 4472u) uses_ray_query_cap = true;  // SpvCapabilityRayQueryKHR
+        }
+        pc += wc;
+    }
+
     pthread_mutex_lock(&dev->mu);
     if (dev->device_lost) {
         pthread_mutex_unlock(&dev->mu);
         free(words);
         return BLOOD_VK_ERR_DEVICE_LOST;
+    }
+    if ((uses_mesh_cap && dev->caps.mesh_shader == 0u) ||
+        (uses_ray_query_cap && dev->caps.ray_query == 0u)) {
+        pthread_mutex_unlock(&dev->mu);
+        free(words);
+        return BLOOD_VK_ERR_CAPABILITY_UNSUPPORTED;
     }
 
     VkShaderModuleCreateInfo smci = {
@@ -3082,12 +3234,19 @@ void blood_vk_destroy_shader(uint64_t dev_h, uint64_t shader_handle) {
     pthread_mutex_unlock(&dev->mu);
 }
 
-int32_t blood_vk_create_compute_pipeline(
+enum {
+    BLOOD_COMP_CAP_NONE = 0u,
+    BLOOD_COMP_CAP_SUBGROUPS = 1u,
+    BLOOD_COMP_CAP_RAY_QUERY = 2u,
+};
+
+static int32_t create_compute_pipeline_impl(
     uint64_t dev_h,
     uint64_t shader_handle,
     const uint8_t *entry_name,
     size_t entry_len,
     uint32_t push_bytes,
+    uint32_t req_cap,
     uint64_t *out_handle
 ) {
     BloodVkDevice *dev = dev_from_u64(dev_h);
@@ -3104,6 +3263,14 @@ int32_t blood_vk_create_compute_pipeline(
     if (dev->device_lost) {
         pthread_mutex_unlock(&dev->mu);
         return BLOOD_VK_ERR_DEVICE_LOST;
+    }
+    if (req_cap == BLOOD_COMP_CAP_SUBGROUPS && dev->caps.subgroups == 0u) {
+        pthread_mutex_unlock(&dev->mu);
+        return BLOOD_VK_ERR_CAPABILITY_UNSUPPORTED;
+    }
+    if (req_cap == BLOOD_COMP_CAP_RAY_QUERY && dev->caps.ray_query == 0u) {
+        pthread_mutex_unlock(&dev->mu);
+        return BLOOD_VK_ERR_CAPABILITY_UNSUPPORTED;
     }
     BloodVkShader *sh = nullptr;
     BLOOD_TABLE_LOOKUP(dev->shaders, dev->shaders_cap, shader_handle, sh);
@@ -3144,12 +3311,46 @@ int32_t blood_vk_create_compute_pipeline(
         .gen = g,
         .alive = true,
         .is_compute = true,
+        .is_mesh = false,
         .pipeline = pipe,
         .push_bytes = push_bytes,
     };
     *out_handle = pack_handle(slot, g);
     pthread_mutex_unlock(&dev->mu);
     return BLOOD_VK_OK;
+}
+
+int32_t blood_vk_create_compute_pipeline(
+    uint64_t dev_h,
+    uint64_t shader_handle,
+    const uint8_t *entry_name,
+    size_t entry_len,
+    uint32_t push_bytes,
+    uint64_t *out_handle
+) {
+    return create_compute_pipeline_impl(dev_h, shader_handle, entry_name, entry_len, push_bytes, BLOOD_COMP_CAP_NONE, out_handle);
+}
+
+int32_t blood_vk_create_subgroup_compute_pipeline(
+    uint64_t dev_h,
+    uint64_t shader_handle,
+    const uint8_t *entry_name,
+    size_t entry_len,
+    uint32_t push_bytes,
+    uint64_t *out_handle
+) {
+    return create_compute_pipeline_impl(dev_h, shader_handle, entry_name, entry_len, push_bytes, BLOOD_COMP_CAP_SUBGROUPS, out_handle);
+}
+
+int32_t blood_vk_create_ray_query_compute_pipeline(
+    uint64_t dev_h,
+    uint64_t shader_handle,
+    const uint8_t *entry_name,
+    size_t entry_len,
+    uint32_t push_bytes,
+    uint64_t *out_handle
+) {
+    return create_compute_pipeline_impl(dev_h, shader_handle, entry_name, entry_len, push_bytes, BLOOD_COMP_CAP_RAY_QUERY, out_handle);
 }
 
 void blood_vk_destroy_compute_pipeline(uint64_t dev_h, uint64_t pipe_handle) {
@@ -3357,6 +3558,229 @@ int32_t blood_vk_create_render_pipeline(
         .gen = g,
         .alive = true,
         .is_compute = false,
+        .pipeline = pipe,
+        .push_bytes = desc->push_bytes,
+        .color_format = desc->color_format,
+        .has_depth = (desc->has_depth != 0u),
+        .depth_format = desc->depth_format,
+        .samples = desc->samples,
+    };
+    *out_handle = pack_handle(slot, g);
+    pthread_mutex_unlock(&dev->mu);
+    return BLOOD_VK_OK;
+}
+
+int32_t blood_vk_create_mesh_pipeline(
+    uint64_t dev_h,
+    uint64_t task_shader,
+    const uint8_t *task_entry,
+    size_t task_entry_len,
+    uint64_t mesh_shader,
+    const uint8_t *mesh_entry,
+    size_t mesh_entry_len,
+    uint64_t fs_shader,
+    const uint8_t *fs_entry,
+    size_t fs_entry_len,
+    const BloodVkRenderPipelineDesc *desc,
+    uint64_t *out_handle
+) {
+    BloodVkDevice *dev = dev_from_u64(dev_h);
+    if (!dev || !desc || !out_handle) return BLOOD_VK_ERR_INVALID_HANDLE;
+    if (!mesh_entry || mesh_entry_len == 0u || mesh_entry_len >= 256u ||
+        !fs_entry || fs_entry_len == 0u || fs_entry_len >= 256u) {
+        return BLOOD_VK_ERR_INVALID_PIPELINE;
+    }
+    if (task_shader != 0u && (!task_entry || task_entry_len == 0u || task_entry_len >= 256u)) {
+        return BLOOD_VK_ERR_INVALID_PIPELINE;
+    }
+    if (desc->push_bytes > BLOOD_VK_MAX_PUSH_BYTES) return BLOOD_VK_ERR_PUSH_TOO_LARGE;
+    if ((desc->push_bytes & 3u) != 0u || (desc->vertex_stride & 3u) != 0u) return BLOOD_VK_ERR_UNALIGNED;
+
+    VkFormat color_fmt = VK_FORMAT_UNDEFINED;
+    VkImageAspectFlags color_aspect = 0u;
+    if (!map_texture_format(desc->color_format, &color_fmt, &color_aspect) ||
+        color_aspect != VK_IMAGE_ASPECT_COLOR_BIT) {
+        return BLOOD_VK_ERR_INVALID_DESC;
+    }
+    VkFormat depth_fmt = VK_FORMAT_UNDEFINED;
+    if (desc->has_depth != 0u) {
+        VkImageAspectFlags depth_aspect = 0u;
+        if (!map_texture_format(desc->depth_format, &depth_fmt, &depth_aspect) ||
+            depth_aspect != VK_IMAGE_ASPECT_DEPTH_BIT) {
+            return BLOOD_VK_ERR_INVALID_DESC;
+        }
+    }
+
+    char task_cstr[256], mesh_cstr[256], fs_cstr[256];
+    if (task_shader != 0u) {
+        memcpy(task_cstr, task_entry, task_entry_len);
+        task_cstr[task_entry_len] = '\0';
+    } else {
+        task_cstr[0] = '\0';
+    }
+    memcpy(mesh_cstr, mesh_entry, mesh_entry_len);
+    mesh_cstr[mesh_entry_len] = '\0';
+    memcpy(fs_cstr, fs_entry, fs_entry_len);
+    fs_cstr[fs_entry_len] = '\0';
+
+    pthread_mutex_lock(&dev->mu);
+    if (dev->device_lost) {
+        pthread_mutex_unlock(&dev->mu);
+        return BLOOD_VK_ERR_DEVICE_LOST;
+    }
+    if (dev->caps.mesh_shader == 0u || !dev->vk.CmdDrawMeshTasksEXT) {
+        pthread_mutex_unlock(&dev->mu);
+        return BLOOD_VK_ERR_CAPABILITY_UNSUPPORTED;
+    }
+    if (task_shader != 0u && !dev->has_task_shader) {
+        pthread_mutex_unlock(&dev->mu);
+        return BLOOD_VK_ERR_CAPABILITY_UNSUPPORTED;
+    }
+    if (desc->wireframe != 0u && !dev->has_fill_mode_non_solid) {
+        pthread_mutex_unlock(&dev->mu);
+        return BLOOD_VK_ERR_CAPABILITY_UNSUPPORTED;
+    }
+
+    BloodVkShader *tsh = nullptr;
+    BloodVkShader *msh = nullptr;
+    BloodVkShader *fsh = nullptr;
+    if (task_shader != 0u) {
+        BLOOD_TABLE_LOOKUP(dev->shaders, dev->shaders_cap, task_shader, tsh);
+        if (!tsh) {
+            pthread_mutex_unlock(&dev->mu);
+            return BLOOD_VK_ERR_INVALID_HANDLE;
+        }
+    }
+    BLOOD_TABLE_LOOKUP(dev->shaders, dev->shaders_cap, mesh_shader, msh);
+    BLOOD_TABLE_LOOKUP(dev->shaders, dev->shaders_cap, fs_shader, fsh);
+    if (!msh || !fsh) {
+        pthread_mutex_unlock(&dev->mu);
+        return BLOOD_VK_ERR_INVALID_HANDLE;
+    }
+
+    VkPipelineShaderStageCreateInfo stages[3] = {0};
+    uint32_t stage_count = 0u;
+    if (tsh) {
+        stages[stage_count++] = (VkPipelineShaderStageCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            .stage = VK_SHADER_STAGE_TASK_BIT_EXT,
+            .module = tsh->module,
+            .pName = task_cstr,
+        };
+    }
+    stages[stage_count++] = (VkPipelineShaderStageCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+        .stage = VK_SHADER_STAGE_MESH_BIT_EXT,
+        .module = msh->module,
+        .pName = mesh_cstr,
+    };
+    stages[stage_count++] = (VkPipelineShaderStageCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+        .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
+        .module = fsh->module,
+        .pName = fs_cstr,
+    };
+
+    VkPipelineViewportStateCreateInfo vp_ci = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+        .viewportCount = 1u,
+        .scissorCount = 1u,
+    };
+
+    VkPipelineRasterizationStateCreateInfo rs_ci = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+        .polygonMode = (desc->wireframe != 0u) ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL,
+        .cullMode = map_cull_mode(desc->cull),
+        .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE,
+        .lineWidth = 1.0f,
+    };
+
+    VkPipelineMultisampleStateCreateInfo ms_ci = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+        .rasterizationSamples = (desc->samples == 4u) ? VK_SAMPLE_COUNT_4_BIT : VK_SAMPLE_COUNT_1_BIT,
+    };
+
+    bool depth_test = (desc->has_depth != 0u) &&
+        (desc->depth_write != 0u || desc->depth_compare != BLOOD_VK_CMP_ALWAYS);
+    VkPipelineDepthStencilStateCreateInfo ds_ci = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+        .depthTestEnable = depth_test ? VK_TRUE : VK_FALSE,
+        .depthWriteEnable = (desc->has_depth != 0u && desc->depth_write != 0u) ? VK_TRUE : VK_FALSE,
+        .depthCompareOp = map_compare_op(desc->depth_compare),
+    };
+
+    VkPipelineColorBlendAttachmentState cb_att = {
+        .blendEnable = (desc->alpha_blend != 0u) ? VK_TRUE : VK_FALSE,
+        .srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA,
+        .dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+        .colorBlendOp = VK_BLEND_OP_ADD,
+        .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE,
+        .dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+        .alphaBlendOp = VK_BLEND_OP_ADD,
+        .colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                          VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT,
+    };
+    VkPipelineColorBlendStateCreateInfo cb_ci = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+        .attachmentCount = 1u,
+        .pAttachments = &cb_att,
+    };
+
+    VkDynamicState dyn_states[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+    VkPipelineDynamicStateCreateInfo dyn_ci = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+        .dynamicStateCount = 2u,
+        .pDynamicStates = dyn_states,
+    };
+
+    VkPipelineRenderingCreateInfo rend_ci = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+        .colorAttachmentCount = 1u,
+        .pColorAttachmentFormats = &color_fmt,
+        .depthAttachmentFormat = (desc->has_depth != 0u) ? depth_fmt : VK_FORMAT_UNDEFINED,
+        .stencilAttachmentFormat = VK_FORMAT_UNDEFINED,
+    };
+
+    VkGraphicsPipelineCreateInfo gp_ci = {
+        .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+        .pNext = &rend_ci,
+        .stageCount = stage_count,
+        .pStages = stages,
+        .pVertexInputState = nullptr,
+        .pInputAssemblyState = nullptr,
+        .pViewportState = &vp_ci,
+        .pRasterizationState = &rs_ci,
+        .pMultisampleState = &ms_ci,
+        .pDepthStencilState = &ds_ci,
+        .pColorBlendState = &cb_ci,
+        .pDynamicState = &dyn_ci,
+        .layout = dev->pipeline_layout,
+        .renderPass = VK_NULL_HANDLE,
+    };
+
+    VkPipeline pipe = VK_NULL_HANDLE;
+    VkResult vr = dev->vk.CreateGraphicsPipelines(dev->device, VK_NULL_HANDLE, 1u, &gp_ci, nullptr, &pipe);
+    if (vr != VK_SUCCESS) {
+        int32_t err = map_vk_result(dev, vr, BLOOD_VK_ERR_INVALID_PIPELINE);
+        pthread_mutex_unlock(&dev->mu);
+        return err;
+    }
+
+    uint32_t slot = 0u;
+    bool ok = false;
+    BLOOD_TABLE_ALLOC(dev->pipelines, dev->pipelines_cap, BloodVkPipeline, slot, ok);
+    if (!ok) {
+        dev->vk.DestroyPipeline(dev->device, pipe, nullptr);
+        pthread_mutex_unlock(&dev->mu);
+        return BLOOD_VK_ERR_OUT_OF_MEMORY;
+    }
+    BloodVkPipeline *rec = &dev->pipelines[slot];
+    uint32_t g = next_gen(rec->gen);
+    *rec = (BloodVkPipeline){
+        .gen = g,
+        .alive = true,
+        .is_compute = false,
+        .is_mesh = true,
         .pipeline = pipe,
         .push_bytes = desc->push_bytes,
         .color_format = desc->color_format,
@@ -4024,29 +4448,38 @@ int32_t blood_vk_begin_render(
     }
 
     // Ensure prior compute/transfer writes (indirect draw buffers, count buffers, BDA storage)
-    // are visible to indirect draw fetch, index input, and vertex/fragment stages.
-    vk_memory_barrier(dev, enc->cmd,
-        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-        VK_ACCESS_2_MEMORY_WRITE_BIT,
+    // are visible to indirect draw fetch, index input, and vertex/mesh/fragment stages.
+    VkPipelineStageFlags2 render_dst_stages =
         VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
         VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
         VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
         VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
-        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+    if (dev->caps.mesh_shader != 0u) {
+        render_dst_stages |= VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT;
+        if (dev->has_task_shader) {
+            render_dst_stages |= VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT;
+        }
+    }
+    vk_memory_barrier(dev, enc->cmd,
+        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+        VK_ACCESS_2_MEMORY_WRITE_BIT,
+        render_dst_stages,
         VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
         VK_ACCESS_2_INDEX_READ_BIT |
         VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
         VK_ACCESS_2_SHADER_READ_BIT |
         VK_ACCESS_2_MEMORY_READ_BIT);
 
-    // Queries must be reset and timestamps/stats begun OUTSIDE dynamic rendering
+    // Queries must be reset and timestamps written OUTSIDE dynamic rendering.
+    // Pipeline-statistics queries begin INSIDE dynamic rendering so mesh-shader draws can end
+    // incompatible vertex/IA statistics queries cleanly before `vkCmdDrawMeshTasksEXT`.
     if (enc->ts_pool != VK_NULL_HANDLE) {
         dev->vk.CmdResetQueryPool(enc->cmd, enc->ts_pool, 0u, 2u);
         dev->vk.CmdWriteTimestamp2(enc->cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, enc->ts_pool, 0u);
     }
     if (enc->stats_pool != VK_NULL_HANDLE) {
         dev->vk.CmdResetQueryPool(enc->cmd, enc->stats_pool, 0u, 1u);
-        dev->vk.CmdBeginQuery(enc->cmd, enc->stats_pool, 0u, 0u);
     }
 
     VkRenderingAttachmentInfo color_att = {
@@ -4078,6 +4511,10 @@ int32_t blood_vk_begin_render(
         .pDepthAttachment = depth ? &depth_att : nullptr,
     };
     dev->vk.CmdBeginRendering(enc->cmd, &ri);
+    if (enc->stats_pool != VK_NULL_HANDLE) {
+        dev->vk.CmdBeginQuery(enc->cmd, enc->stats_pool, 0u, 0u);
+        enc->stats_active = true;
+    }
 
     // Coordinate law: negative-height Vulkan viewport Y-flip so NDC +Y is UP across all shaders.
     VkViewport vp = {
@@ -4368,6 +4805,38 @@ int32_t blood_vk_draw_indexed_indirect_count(
             cbuf->buffer, (VkDeviceSize)count_offset,
             max_draw_count, stride
         );
+    }
+    pthread_mutex_unlock(&dev->mu);
+    return BLOOD_VK_OK;
+}
+
+int32_t blood_vk_draw_mesh_tasks(uint64_t dev_h, uint64_t enc_h, uint32_t x, uint32_t y, uint32_t z) {
+    BloodVkDevice *dev = dev_from_u64(dev_h);
+    if (!dev) return BLOOD_VK_ERR_INVALID_HANDLE;
+    pthread_mutex_lock(&dev->mu);
+    if (dev->caps.mesh_shader == 0u || !dev->vk.CmdDrawMeshTasksEXT) {
+        pthread_mutex_unlock(&dev->mu);
+        return BLOOD_VK_ERR_CAPABILITY_UNSUPPORTED;
+    }
+    BloodVkEncoder *enc = nullptr;
+    BLOOD_TABLE_LOOKUP(dev->encoders, dev->encoders_cap, enc_h, enc);
+    if (!enc || enc->state != BLOOD_ENC_RENDER) {
+        pthread_mutex_unlock(&dev->mu);
+        return BLOOD_VK_ERR_INVALID_HANDLE;
+    }
+    if (!enc->has_pipe) {
+        pthread_mutex_unlock(&dev->mu);
+        return BLOOD_VK_ERR_INVALID_PIPELINE;
+    }
+    if (x > 0u && y > 0u && z > 0u) {
+        // VUID-vkCmdDrawMeshTasksEXT-pipelineStatistics-07076: end vertex/IA pipeline-statistics
+        // queries before dispatching mesh tasks.
+        if (enc->stats_active && enc->stats_pool != VK_NULL_HANDLE) {
+            dev->vk.CmdEndQuery(enc->cmd, enc->stats_pool, 0u);
+            enc->stats_active = false;
+            enc->stats_written = true;
+        }
+        dev->vk.CmdDrawMeshTasksEXT(enc->cmd, x, y, z);
     }
     pthread_mutex_unlock(&dev->mu);
     return BLOOD_VK_OK;
@@ -5192,12 +5661,14 @@ int32_t blood_vk_end_render(uint64_t dev_h, uint64_t enc_h) {
         return BLOOD_VK_ERR_INVALID_HANDLE;
     }
 
-    dev->vk.CmdEndRendering(enc->cmd);
-
-    if (enc->stats_pool != VK_NULL_HANDLE) {
+    if (enc->stats_active && enc->stats_pool != VK_NULL_HANDLE) {
         dev->vk.CmdEndQuery(enc->cmd, enc->stats_pool, 0u);
+        enc->stats_active = false;
         enc->stats_written = true;
     }
+
+    dev->vk.CmdEndRendering(enc->cmd);
+
     if (enc->ts_pool != VK_NULL_HANDLE) {
         dev->vk.CmdWriteTimestamp2(enc->cmd, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, enc->ts_pool, 1u);
         enc->ts_written = true;

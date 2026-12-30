@@ -239,9 +239,22 @@ pub enum SpirvInstKind {
 
     // Slice<T>/MutSlice<T> bounds check marker (no-op in release, instrumented into SliceOob in dev)
     SliceBoundsCheck { index: u32, count: u32 }
+
+    // Screen-space derivatives (Fragment stage, 2x2 pixel quad finite differences)
+    DPdx { src: u32 }
+    DPdy { src: u32 }
+    Fwidth { src: u32 }
+
+    // Workgroup execution & memory synchronization barrier
+    ControlBarrier { exec_scope: u32, mem_scope: u32, semantics: u32 }
+
+    // Subgroup non-uniform reductions & election (SPIR-V 1.3+ / Vulkan 1.1+)
+    GroupNonUniformFAdd { val: u32 }
+    GroupNonUniformIAdd { val: u32 }
+    GroupNonUniformElect
 }
 
-/// One SSA instruction. Void-producing ops (`Store`, `ImageWrite`, `AtomicStore`, `SliceBoundsCheck`) use `id == 0`.
+/// One SSA instruction. Void-producing ops (`Store`, `ImageWrite`, `AtomicStore`, `SliceBoundsCheck`, `ControlBarrier`) use `id == 0`.
 pub struct SpirvInst {
     pub id: u32
     pub ty: u32
@@ -427,6 +440,17 @@ pub fn SpirvModule.ensure_bindless_samplers(mut m: SpirvModule) -> u32 {
     var_id
 }
 
+/// Add a `Workgroup` shared-memory fixed array global variable (`[elem_ty; len]`) and return `(var_id, array_ty, ptr_ty)`.
+pub fn SpirvModule.add_workgroup_array(mut m: SpirvModule, name: str, elem_ty: u32, len: u32) -> (u32, u32, u32) {
+    let arr_ty = m.intern_type(SpirvType.Array { elem: elem_ty, len, stride: 0u32 })
+    let ptr_ty = m.ty_ptr(SpirvStorageClass.Workgroup, arr_ty)
+    let var_id = m.fresh_id()
+    m.globals.push(SpirvGlobalVar {
+        id: var_id, ptr_ty, storage: SpirvStorageClass.Workgroup, name: name.clone(),
+    })
+    (var_id, arr_ty, ptr_ty)
+}
+
 /// Look up a `SpirvFunc` index by its SSA `func_id`.
 pub fn spirv_find_func(m: SpirvModule, func_id: u32) -> Option<u64> {
     for i in 0u64..m.funcs.len() {
@@ -506,6 +530,9 @@ pub fn inst_reads(kind: SpirvInstKind) -> Vec<u32> {
         }
         SpirvInstKind.FunctionCall { args, .. } => args.clone()
         SpirvInstKind.SliceBoundsCheck { index, count } => [index, count]
+        SpirvInstKind.DPdx { src } | SpirvInstKind.DPdy { src } | SpirvInstKind.Fwidth { src } => [src]
+        SpirvInstKind.GroupNonUniformFAdd { val } | SpirvInstKind.GroupNonUniformIAdd { val } => [val]
+        SpirvInstKind.ControlBarrier { .. } | SpirvInstKind.GroupNonUniformElect => []
     }
 }
 

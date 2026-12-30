@@ -117,6 +117,14 @@ priv fn is_gpu_builtin_intrinsic(cname: str, arity: u64) -> bool {
     if (leaf == "gpu_atomic_add_u32" || leaf == "gpu_atomic_max_u32") && arity == 3u64 { return true }
     if leaf == "gpu_fault_buf_addr" && arity == 0u64 { return true }
 
+    // Screen-space derivatives, workgroup barriers, shared memory & subgroup ops
+    if (leaf == "gpu_dpdx" || leaf == "gpu_dpdy" || leaf == "gpu_fwidth" || op == "dpdx" || op == "dpdy" || op == "fwidth") && arity == 1u64 { return true }
+    if (leaf == "gpu_workgroup_barrier" || leaf == "workgroup_barrier") && arity == 0u64 { return true }
+    if (leaf == "gpu_subgroup_add_f32" || leaf == "gpu_subgroup_add_u32") && arity == 1u64 { return true }
+    if leaf == "gpu_subgroup_elect" && arity == 0u64 { return true }
+    if (leaf == "gpu_shared_load_f32" || leaf == "gpu_shared_load_u32") && arity == 1u64 { return true }
+    if (leaf == "gpu_shared_store_f32" || leaf == "gpu_shared_store_u32") && arity == 2u64 { return true }
+
     // Bindless texture & storage image helpers
     if (op == "tex_sample" || leaf == "gpu_tex_sample") && arity == 3u64 { return true }
     if (op == "tex_sample_lod" || leaf == "gpu_tex_sample_lod") && arity == 4u64 { return true }
@@ -316,10 +324,75 @@ priv fn check_bir_fn_dfs(
     let _ = visited.insert(def)
 }
 
+priv fn bir_align_up(off: u64, align: u64) -> u64 {
+    if align <= 1u64 { return off }
+    let rem = off % align
+    if rem == 0u64 { off } else { off + (align - rem) }
+}
+
+/// Fast O(fields) `@repr(C)` / scalar layout matching `compiler/codegen/layout.blood` without scanning all stdlib defs.
+priv fn bir_gpu_type_size_align(m: compiler.BirModule, ty_id: u32, depth: u32) -> (u64, u64) {
+    if depth > 32u32 || ty_id.to_u64() >= m.types.len() { return (0u64, 1u64) }
+    match m.types[ty_id.to_u64()] {
+        compiler.BirTypeNode.Unit => (0u64, 1u64)
+        compiler.BirTypeNode.Bool => (1u64, 1u64)
+        compiler.BirTypeNode.Scalar { scalar } => {
+            let l = compiler.scalar_layout(scalar)
+            (l.size, l.align)
+        }
+        compiler.BirTypeNode.Simd { lane, width } => {
+            let l = compiler.scalar_layout(lane)
+            (l.size * width.to_u64(), compiler.simd_align(lane, width))
+        }
+        compiler.BirTypeNode.Array { elem, len } => {
+            let (esz, eal) = bir_gpu_type_size_align(m, elem, depth + 1u32)
+            let stride = bir_align_up(esz, eal)
+            (stride * len.to_u64(), eal)
+        }
+        compiler.BirTypeNode.Tuple { items } => {
+            let off: u64 = 0u64
+            let max_al: u64 = 1u64
+            for it in items {
+                let (isz, ial) = bir_gpu_type_size_align(m, it, depth + 1u32)
+                if ial > max_al { max_al = ial }
+                off = bir_align_up(off, ial) + isz
+            }
+            (bir_align_up(off, max_al), max_al)
+        }
+        compiler.BirTypeNode.Struct { def } => {
+            match bir_gpu_struct_layout(m, def, depth + 1u32) {
+                Option.Some((total, max_al, _)) => (total, max_al)
+                Option.None => (0u64, 1u64)
+            }
+        }
+        compiler.BirTypeNode.Enum { .. } => (4u64, 4u64)
+        _ => (0u64, 1u64)
+    }
+}
+
+/// Compute `(total_size, align, field_offsets)` for a GPU `@repr(C)`/`@repr(transparent)` BIR struct in O(fields).
+priv fn bir_gpu_struct_layout(m: compiler.BirModule, def: u32, depth: u32) -> Option<(u64, u64, Vec<u64>)> {
+    if depth > 32u32 { return Option.None }
+    let Option.Some(si) = compiler.struct_at(m, def) else { return Option.None }
+    let s = m.structs[si.to_u64()]
+    let offsets: Vec<u64> = Vec.with_capacity(s.fields.len())
+    let off: u64 = 0u64
+    let max_al: u64 = 1u64
+    for f in s.fields {
+        let (fsz, fal0) = bir_gpu_type_size_align(m, f.ty, depth + 1u32)
+        let fal = if f.align.to_u64() > fal0 { f.align.to_u64() } else { fal0 }
+        if fal > max_al { max_al = fal }
+        let aligned = bir_align_up(off, fal)
+        offsets.push(aligned)
+        off = aligned + fsz
+    }
+    Option.Some((bir_align_up(off, max_al), max_al, offsets))
+}
+
 /// Full transitive GPU subset legality check over a `BirModule` starting at `entry_def`.
 /// Enforces legal types, zero ambient effects, zero heap allocations, no direct/mutual recursion,
 /// and push-constant struct rules (`<= 128 B`, `@repr(C)` `Copy`, at most one push struct param)
-/// using `compiler/codegen/layout.blood` (`abi_memo` + `struct_plan`).
+/// matching `compiler/codegen/layout.blood` (`scalar_layout` + `simd_align`).
 pub fn check_bir_gpu_subset(
     m: compiler.BirModule,
     entry_def: u32,
@@ -333,9 +406,8 @@ pub fn check_bir_gpu_subset(
     let visited = Set.new<u32>()
     check_bir_fn_dfs(m, entry_def, mut visiting, mut visited, mut errs)
 
-    // Verify push-constant struct parameter rules using canonical `compiler/codegen/layout.blood`.
+    // Verify push-constant struct parameter rules using canonical C/scalar layout.
     let entry_fn = m.functions[efi].function
-    let memo = compiler.abi_memo(m)
     let push_count: u32 = 0u32
     for pi in 0u64..entry_fn.params.len() {
         let binding = if pi < param_bindings.len() { param_bindings[pi] } else { Option<blood.ShaderBinding>.None }
@@ -358,10 +430,10 @@ pub fn check_bir_gpu_subset(
                         errs.push("GPU shader push-constant struct `${bir_def_name(m, def)}` must be `Copy` (`@derive(Copy)`)")
                     }
                 }
-                match compiler.struct_plan(m, mut memo, def) {
-                    Option.Some(plan) => {
-                        if plan.total.size > MAX_PUSH_BYTES.to_u64() {
-                            errs.push("GPU shader push-constant struct `${bir_def_name(m, def)}` is ${plan.total.size} bytes, exceeding the 128-byte limit; move bulk data into a `Slice<T>` buffer")
+                match bir_gpu_struct_layout(m, def, 0u32) {
+                    Option.Some((total_sz, _, _)) => {
+                        if total_sz > MAX_PUSH_BYTES.to_u64() {
+                            errs.push("GPU shader push-constant struct `${bir_def_name(m, def)}` is ${total_sz} bytes, exceeding the 128-byte limit; move bulk data into a `Slice<T>` buffer")
                         }
                     }
                     Option.None => errs.push("could not compute layout for push-constant struct `${bir_def_name(m, def)}`")
@@ -387,8 +459,6 @@ priv fn shader_builtin_to_spirv(b: blood.ShaderBuiltin) -> SpirvBuiltin {
 }
 
 priv struct LowerCtx {
-    priv bir: compiler.BirModule
-    priv memo: compiler.AbiMemo
     priv spv: SpirvModule
     priv ty_cache: Map<u32, u32>
     priv struct_cache: Map<u32, u32>
@@ -396,6 +466,8 @@ priv struct LowerCtx {
     priv grad_map: Map<u32, AutodiffResult>
     priv bda_f32_blk: Option<u32> = Option<u32>.None
     priv bda_u32_blk: Option<u32> = Option<u32>.None
+    priv wg_f32_var: Option<u32> = Option<u32>.None
+    priv wg_u32_var: Option<u32> = Option<u32>.None
     priv source_file: str
 }
 
@@ -410,12 +482,12 @@ priv fn lower_scalar(mut spv: SpirvModule, sc: compiler.BirScalar) -> u32 {
     }
 }
 
-priv fn lower_type(mut cx: LowerCtx, bir_ty: u32, is_block: bool) -> u32 {
+priv fn lower_type(bir: compiler.BirModule, mut cx: LowerCtx, bir_ty: u32, is_block: bool) -> u32 {
     if !is_block {
         if cx.ty_cache.lookup(bir_ty) is Option.Some(t) { return t }
     }
-    if bir_ty.to_u64() >= cx.bir.types.len() { return cx.spv.ty_void() }
-    let res: u32 = match cx.bir.types[bir_ty.to_u64()] {
+    if bir_ty.to_u64() >= bir.types.len() { return cx.spv.ty_void() }
+    let res: u32 = match bir.types[bir_ty.to_u64()] {
         compiler.BirTypeNode.Unit => cx.spv.ty_void()
         compiler.BirTypeNode.Bool => cx.spv.ty_bool()
         compiler.BirTypeNode.Scalar { scalar } => lower_scalar(mut cx.spv, scalar)
@@ -424,7 +496,7 @@ priv fn lower_type(mut cx: LowerCtx, bir_ty: u32, is_block: bool) -> u32 {
             cx.spv.ty_vec(e, width)
         }
         compiler.BirTypeNode.Array { elem, len } => {
-            let et = lower_type(mut cx, elem, is_block)
+            let et = lower_type(bir, mut cx, elem, is_block)
             let stride: u32 = if is_block {
                 let (esz, eal) = scalar_type_size_align(cx.spv, et)
                 scalar_align_up(esz, eal)
@@ -436,7 +508,7 @@ priv fn lower_type(mut cx: LowerCtx, bir_ty: u32, is_block: bool) -> u32 {
         compiler.BirTypeNode.Tuple { items } => {
             let fields: Vec<SpirvStructField> = Vec.with_capacity(items.len())
             for i in 0u64..items.len() {
-                let ft = lower_type(mut cx, items[i], false)
+                let ft = lower_type(bir, mut cx, items[i], false)
                 fields.push(SpirvStructField { name: "f${i}", ty: ft })
             }
             let st = cx.spv.add_type(SpirvType.Struct { name: "Tuple_${bir_ty}", fields, is_block })
@@ -447,33 +519,33 @@ priv fn lower_type(mut cx: LowerCtx, bir_ty: u32, is_block: bool) -> u32 {
             if !is_block {
                 if cx.struct_cache.lookup(def) is Option.Some(t) { return t }
             }
-            let sname = bir_def_name(cx.bir, def)
-            if compiler.struct_at(cx.bir, def) is Option.Some(si) {
-                let s = cx.bir.structs[si.to_u64()]
+            let sname = bir_def_name(bir, def)
+            if compiler.struct_at(bir, def) is Option.Some(si) {
+                let s = bir.structs[si.to_u64()]
                 // Erase `@repr(transparent)` phantom wrappers (Point<S>, Color<Linear>, etc.) directly to inner field.
                 if !is_block && s.repr is compiler.BirRepr.Transparent && s.fields.len() == 1u64 {
-                    let inner = lower_type(mut cx, s.fields[0].ty, false)
+                    let inner = lower_type(bir, mut cx, s.fields[0].ty, false)
                     cx.struct_cache.insert(def, inner)
                     cx.ty_cache.insert(bir_ty, inner)
                     return inner
                 }
-                let plan_opt = compiler.struct_plan(cx.bir, mut cx.memo, def)
+                let plan_opt = bir_gpu_struct_layout(bir, def, 0u32)
                 let fields: Vec<SpirvStructField> = Vec.with_capacity(s.fields.len())
                 for fi in 0u64..s.fields.len() {
                     let bf = s.fields[fi]
-                    let ft = lower_type(mut cx, bf.ty, false)
+                    let ft = lower_type(bir, mut cx, bf.ty, false)
                     let foff: u32 = match plan_opt {
-                        Option.Some(pl) if fi < pl.offsets.len() => pl.offsets[fi].to_u32()
+                        Option.Some((_, _, offsets)) if fi < offsets.len() => offsets[fi].to_u32()
                         _ => 0u32
                     }
-                    let hkind: Option<ResourceHandleKind> = if bf.ty.to_u64() < cx.bir.types.len() {
-                        match cx.bir.types[bf.ty.to_u64()] {
+                    let hkind: Option<ResourceHandleKind> = if bf.ty.to_u64() < bir.types.len() {
+                        match bir.types[bf.ty.to_u64()] {
                             compiler.BirTypeNode.Struct { def: fdef } => {
-                                match bir_struct_handle_kind(bir_def_name(cx.bir, fdef)) {
+                                match bir_struct_handle_kind(bir_def_name(bir, fdef)) {
                                     Option.Some(hk) => Option.Some(hk)
                                     Option.None => {
-                                        if compiler.struct_at(cx.bir, fdef) is Option.Some(fsi) {
-                                            let fs = cx.bir.structs[fsi.to_u64()]
+                                        if compiler.struct_at(bir, fdef) is Option.Some(fsi) {
+                                            let fs = bir.structs[fsi.to_u64()]
                                             if fs.fields.len() == 3u64
                                                 && (fs.fields[0].name == "addr" || fs.fields[0].name == "ptr")
                                                 && (fs.fields[1].name == "count" || fs.fields[1].name == "len")
@@ -509,8 +581,8 @@ priv fn lower_type(mut cx: LowerCtx, bir_ty: u32, is_block: bool) -> u32 {
 }
 
 priv fn lb_r(reg_map: Map<u32, u32>, r: u32) -> u32 { reg_map.lookup(r) ?? 0u32 }
-priv fn lb_rty(mut cx: LowerCtx, bfn: compiler.BirFunction, r: u32, void_ty: u32) -> u32 {
-    if r.to_u64() < bfn.reg_types.len() { lower_type(mut cx, bfn.reg_types[r.to_u64()], false) } else { void_ty }
+priv fn lb_rty(bir: compiler.BirModule, mut cx: LowerCtx, bfn: compiler.BirFunction, r: u32, void_ty: u32) -> u32 {
+    if r.to_u64() < bfn.reg_types.len() { lower_type(bir, mut cx, bfn.reg_types[r.to_u64()], false) } else { void_ty }
 }
 
 priv fn lb_emit(mut cx: LowerCtx, mut insts: Vec<SpirvInst>, ty: u32, move kind: SpirvInstKind) -> u32 {
@@ -1131,16 +1203,17 @@ priv fn lb_io_spv_ty(mut cx: LowerCtx, raw_ty: u32) -> u32 {
 
 /// Lower one BIR function (either shader entry point or pure helper callee) into `cx.spv`.
 priv fn lower_bir_function(
+    bir: compiler.BirModule,
     mut cx: LowerCtx,
     def: u32,
     is_entry: bool,
     opts: ShaderCompileOptions,
 ) -> Result<u32, Vec<str>> {
     if cx.fn_map.lookup(def) is Option.Some(existing) { return Result.Ok(existing) }
-    let Option.Some(fi) = find_bir_fn(cx.bir, def) else {
+    let Option.Some(fi) = find_bir_fn(bir, def) else {
         return Result.Err(["BIR function def ${def} not found"])
     }
-    let bfn = cx.bir.functions[fi].function.clone()
+    let bfn = bir.functions[fi].function
     let fn_id = cx.spv.fresh_id()
     cx.fn_map.insert(def, fn_id)
 
@@ -1152,7 +1225,7 @@ priv fn lower_bir_function(
     let f32_ty = cx.spv.ty_f32()
 
     let spv_params: Vec<(u32, u32)> = []
-    let spv_ret_ty = if is_entry { void_ty } else { lower_type(mut cx, bfn.return_type, false) }
+    let spv_ret_ty = if is_entry { void_ty } else { lower_type(bir, mut cx, bfn.return_type, false) }
 
     // Entry-point interface setup: push-constant block, input globals, output globals.
     let interface_vars: Vec<u32> = []
@@ -1168,7 +1241,7 @@ priv fn lower_bir_function(
             let binding = if pi < opts.param_bindings.len() { opts.param_bindings[pi] } else { Option<blood.ShaderBinding>.None }
             match binding {
                 Option.None => {
-                    let p_struct_ty = lower_type(mut cx, bp.ty, true)
+                    let p_struct_ty = lower_type(bir, mut cx, bp.ty, true)
                     let ptr_ty = cx.spv.ty_ptr(SpirvStorageClass.PushConstant, p_struct_ty)
                     let pvar = cx.spv.fresh_id()
                     cx.spv.globals.push(SpirvGlobalVar {
@@ -1182,7 +1255,7 @@ priv fn lower_bir_function(
                 }
                 Option.Some(blood.ShaderBinding.Builtin { kind }) => {
                     let sb = shader_builtin_to_spirv(kind)
-                    let raw_ty = lower_type(mut cx, bp.ty, false)
+                    let raw_ty = lower_type(bir, mut cx, bp.ty, false)
                     let io_ty = lb_io_spv_ty(mut cx, raw_ty)
                     let ptr_ty = cx.spv.ty_ptr(SpirvStorageClass.Input, io_ty)
                     let ivar = cx.spv.fresh_id()
@@ -1194,7 +1267,7 @@ priv fn lower_bir_function(
                     param_input_vars.push((bp.slot.to_u64(), ivar, io_ty, raw_ty, false))
                 }
                 Option.Some(blood.ShaderBinding.Location { index }) => {
-                    let raw_ty = lower_type(mut cx, bp.ty, false)
+                    let raw_ty = lower_type(bir, mut cx, bp.ty, false)
                     let io_ty = lb_io_spv_ty(mut cx, raw_ty)
                     let ptr_ty = cx.spv.ty_ptr(SpirvStorageClass.Input, io_ty)
                     let ivar = cx.spv.fresh_id()
@@ -1208,12 +1281,12 @@ priv fn lower_bir_function(
             }
         }
         // Output globals from return type (if non-Unit).
-        if bfn.return_type.to_u64() < cx.bir.types.len() && !(cx.bir.types[bfn.return_type.to_u64()] is compiler.BirTypeNode.Unit) {
-            if opts.ret_field_bindings.len() > 0u64 && cx.bir.types[bfn.return_type.to_u64()] is compiler.BirTypeNode.Struct { def: rdef } {
-                if compiler.struct_at(cx.bir, rdef) is Option.Some(rsi) {
-                    let rs = cx.bir.structs[rsi.to_u64()]
+        if bfn.return_type.to_u64() < bir.types.len() && !(bir.types[bfn.return_type.to_u64()] is compiler.BirTypeNode.Unit) {
+            if opts.ret_field_bindings.len() > 0u64 && bir.types[bfn.return_type.to_u64()] is compiler.BirTypeNode.Struct { def: rdef } {
+                if compiler.struct_at(bir, rdef) is Option.Some(rsi) {
+                    let rs = bir.structs[rsi.to_u64()]
                     for rfi in 0u64..rs.fields.len() {
-                        let fty = lower_type(mut cx, rs.fields[rfi].ty, false)
+                        let fty = lower_type(bir, mut cx, rs.fields[rfi].ty, false)
                         let io_ty = lb_io_spv_ty(mut cx, fty)
                         let ptr_ty = cx.spv.ty_ptr(SpirvStorageClass.Output, io_ty)
                         let ovar = cx.spv.fresh_id()
@@ -1232,7 +1305,7 @@ priv fn lower_bir_function(
                     }
                 }
             } else {
-                let rty = lower_type(mut cx, bfn.return_type, false)
+                let rty = lower_type(bir, mut cx, bfn.return_type, false)
                 let io_ty = lb_io_spv_ty(mut cx, rty)
                 let ptr_ty = cx.spv.ty_ptr(SpirvStorageClass.Output, io_ty)
                 let ovar = cx.spv.fresh_id()
@@ -1246,7 +1319,7 @@ priv fn lower_bir_function(
         }
     } else {
         for bp in bfn.params {
-            let pty = lower_type(mut cx, bp.ty, false)
+            let pty = lower_type(bir, mut cx, bp.ty, false)
             let pid = cx.spv.fresh_id()
             spv_params.push((pid, pty))
         }
@@ -1258,7 +1331,7 @@ priv fn lower_bir_function(
     let prologue: Vec<SpirvInst> = []
     for si in 0u64..bfn.slots.len() {
         let is_push = push_param_slot is Option.Some(ps) && ps == si.to_u32()
-        let sty = lower_type(mut cx, bfn.slots[si].ty, is_push)
+        let sty = lower_type(bir, mut cx, bfn.slots[si].ty, is_push)
         slot_tys.push(sty)
         if is_push {
             slot_vars.push(cx.spv.push_var_id ?? 0u32)
@@ -1341,7 +1414,7 @@ priv fn lower_bir_function(
             let line_no = inst.origin ?? 0u32
             match inst.op {
                 compiler.BirOp.Const { dst, value } => {
-                    let dt = lb_rty(mut cx, bfn, dst, void_ty)
+                    let dt = lb_rty(bir, mut cx, bfn, dst, void_ty)
                     if dt == void_ty || value is compiler.BirLiteral.Unit {
                         reg_map.insert(dst, 0u32)
                     } else {
@@ -1374,7 +1447,7 @@ priv fn lower_bir_function(
                     }
                 }
                 compiler.BirOp.Copy { dst, src } => {
-                    let dt = lb_rty(mut cx, bfn, dst, void_ty)
+                    let dt = lb_rty(bir, mut cx, bfn, dst, void_ty)
                     if dt == void_ty {
                         reg_map.insert(dst, 0u32)
                     } else {
@@ -1384,7 +1457,7 @@ priv fn lower_bir_function(
                     }
                 }
                 compiler.BirOp.Unary { dst, op, src, .. } => {
-                    let dt = lb_rty(mut cx, bfn, dst, void_ty)
+                    let dt = lb_rty(bir, mut cx, bfn, dst, void_ty)
                     let s = lb_r(reg_map, src)
                     let kind = match op {
                         compiler.BirUnaryOp.FloatNeg => SpirvInstKind.FNeg { src: s }
@@ -1396,11 +1469,11 @@ priv fn lower_bir_function(
                     reg_map.insert(dst, id)
                 }
                 compiler.BirOp.Binary { dst, operand_ty, op, lhs, rhs } => {
-                    let dt = lb_rty(mut cx, bfn, dst, void_ty)
+                    let dt = lb_rty(bir, mut cx, bfn, dst, void_ty)
                     let l = lb_r(reg_map, lhs); let r = lb_r(reg_map, rhs)
-                    let is_flt = bir_scalar_is_float(cx.bir, operand_ty)
-                    let is_sgn = bir_scalar_is_signed(cx.bir, operand_ty)
-                    let is_bool = operand_ty.to_u64() < cx.bir.types.len() && (cx.bir.types[operand_ty.to_u64()] is compiler.BirTypeNode.Bool)
+                    let is_flt = bir_scalar_is_float(bir, operand_ty)
+                    let is_sgn = bir_scalar_is_signed(bir, operand_ty)
+                    let is_bool = operand_ty.to_u64() < bir.types.len() && (bir.types[operand_ty.to_u64()] is compiler.BirTypeNode.Bool)
                     if is_bool && (op is compiler.BirBinOp.Eq || op is compiler.BirBinOp.Ne) {
                         let not_r = lb_emit(mut cx, mut insts, bool_ty, SpirvInstKind.LogicalNot { src: r })
                         let id = if op is compiler.BirBinOp.Eq {
@@ -1443,8 +1516,8 @@ priv fn lower_bir_function(
                     }
                 }
                 compiler.BirOp.Cast { dst, src_ty, kind, src, .. } => {
-                    let dt = lb_rty(mut cx, bfn, dst, void_ty)
-                    let st = lower_type(mut cx, src_ty, false)
+                    let dt = lb_rty(bir, mut cx, bfn, dst, void_ty)
+                    let st = lower_type(bir, mut cx, src_ty, false)
                     let s = lb_r(reg_map, src)
                     if reg_const_u32.lookup(src) is Option.Some(cv) { reg_const_u32.insert(dst, cv) }
                     if st == dt && !(kind is compiler.BirCastKind.Bitcast) {
@@ -1465,7 +1538,7 @@ priv fn lower_bir_function(
                     }
                 }
                 compiler.BirOp.MathUnary { dst, op, src, .. } => {
-                    let dt = lb_rty(mut cx, bfn, dst, void_ty)
+                    let dt = lb_rty(bir, mut cx, bfn, dst, void_ty)
                     let s = lb_r(reg_map, src)
                     let gop = match op {
                         compiler.BirMathOp.Sqrt => SpirvGlslOp.Sqrt
@@ -1478,10 +1551,10 @@ priv fn lower_bir_function(
                     reg_map.insert(dst, id)
                 }
                 compiler.BirOp.LaneBinary { dst, ty, op, lhs, rhs } => {
-                    let dt = lb_rty(mut cx, bfn, dst, void_ty)
+                    let dt = lb_rty(bir, mut cx, bfn, dst, void_ty)
                     let l = lb_r(reg_map, lhs); let r = lb_r(reg_map, rhs)
-                    let is_flt = bir_scalar_is_float(cx.bir, ty)
-                    let is_sgn = bir_scalar_is_signed(cx.bir, ty)
+                    let is_flt = bir_scalar_is_float(bir, ty)
+                    let is_sgn = bir_scalar_is_signed(bir, ty)
                     let kind = match op {
                         compiler.BirBinOp.FloatAdd => SpirvInstKind.FAdd { lhs: l, rhs: r }
                         compiler.BirBinOp.FloatSub => SpirvInstKind.FSub { lhs: l, rhs: r }
@@ -1502,7 +1575,7 @@ priv fn lower_bir_function(
                     reg_map.insert(dst, id)
                 }
                 compiler.BirOp.LaneSplat { dst, src, .. } => {
-                    let dt = lb_rty(mut cx, bfn, dst, void_ty)
+                    let dt = lb_rty(bir, mut cx, bfn, dst, void_ty)
                     let lanes: u32 = match cx.spv.types[dt.to_u64()] { SpirvType.Vec { lanes, .. } => lanes, _ => 4u32 }
                     let s = lb_r(reg_map, src)
                     let elems: Vec<u32> = Vec.filled(lanes.to_u64(), s)
@@ -1510,17 +1583,17 @@ priv fn lower_bir_function(
                     reg_map.insert(dst, id)
                 }
                 compiler.BirOp.LaneGet { dst, ty, src, index, .. } => {
-                    let dt = lb_rty(mut cx, bfn, dst, void_ty)
+                    let dt = lb_rty(bir, mut cx, bfn, dst, void_ty)
                     let sv = lb_r(reg_map, src)
                     if reg_const_u32.lookup(index) is Option.Some(lane_idx) {
                         let id = lb_emit(mut cx, mut insts, dt, SpirvInstKind.CompositeExtract { composite: sv, index: lane_idx })
                         reg_map.insert(dst, id)
                     } else {
-                        let vty = lower_type(mut cx, ty, false)
+                        let vty = lower_type(bir, mut cx, ty, false)
                         let p_vec = cx.spv.ty_ptr(SpirvStorageClass.Function, vty)
                         let tmp = lb_emit(mut cx, mut insts, p_vec, SpirvInstKind.Variable { storage: SpirvStorageClass.Function })
                         insts.push(SpirvInst { id: 0u32, ty: void_ty, kind: SpirvInstKind.Store { ptr: tmp, val: sv } })
-                        let ity = lb_rty(mut cx, bfn, index, u32_ty)
+                        let ity = lb_rty(bir, mut cx, bfn, index, u32_ty)
                         let idx32 = lb_to_u32(mut cx, mut insts, lb_r(reg_map, index), ity)
                         let p_elem = cx.spv.ty_ptr(SpirvStorageClass.Function, dt)
                         let ep = lb_emit(mut cx, mut insts, p_elem, SpirvInstKind.AccessChain { base: tmp, indices: [idx32] })
@@ -1529,7 +1602,7 @@ priv fn lower_bir_function(
                     }
                 }
                 compiler.BirOp.LaneOp { dst: Option.Some(dst), ty, kind, args, .. } => {
-                    let dt = lb_rty(mut cx, bfn, dst, void_ty)
+                    let dt = lb_rty(bir, mut cx, bfn, dst, void_ty)
                     match kind {
                         compiler.LaneOpKind.Fma if args.len() >= 3u64 => {
                             let id = lb_emit(mut cx, mut insts, dt, SpirvInstKind.GlslExt { op: SpirvGlslOp.Fma, args: [lb_r(reg_map, args[0]), lb_r(reg_map, args[1]), lb_r(reg_map, args[2])] })
@@ -1540,7 +1613,7 @@ priv fn lower_bir_function(
                             reg_map.insert(dst, id)
                         }
                         compiler.LaneOpKind.ReduceAdd if args.len() >= 1u64 => {
-                            let vty = lower_type(mut cx, ty, false)
+                            let vty = lower_type(bir, mut cx, ty, false)
                             let lanes: u32 = match cx.spv.types[vty.to_u64()] { SpirvType.Vec { lanes, .. } => lanes, _ => 4u32 }
                             let sv = lb_r(reg_map, args[0])
                             let acc = lb_emit(mut cx, mut insts, dt, SpirvInstKind.CompositeExtract { composite: sv, index: 0u32 })
@@ -1555,7 +1628,7 @@ priv fn lower_bir_function(
                     }
                 }
                 compiler.BirOp.MakeStruct { dst, fields, .. } => {
-                    let dt = lb_rty(mut cx, bfn, dst, void_ty)
+                    let dt = lb_rty(bir, mut cx, bfn, dst, void_ty)
                     let elems: Vec<u32> = [lb_r(reg_map, f) for f in fields]
                     if elems.len() == 1u64 && !(cx.spv.types[dt.to_u64()] is SpirvType.Struct) {
                         reg_map.insert(dst, elems[0])
@@ -1565,35 +1638,35 @@ priv fn lower_bir_function(
                     }
                 }
                 compiler.BirOp.MakeTuple { dst, elems, .. } => {
-                    let dt = lb_rty(mut cx, bfn, dst, void_ty)
+                    let dt = lb_rty(bir, mut cx, bfn, dst, void_ty)
                     let vals: Vec<u32> = [lb_r(reg_map, e) for e in elems]
                     let id = lb_emit(mut cx, mut insts, dt, SpirvInstKind.CompositeConstruct { elems: vals })
                     reg_map.insert(dst, id)
                 }
                 compiler.BirOp.MakeArrayRepeat { dst, len, elem, .. } => {
-                    let dt = lb_rty(mut cx, bfn, dst, void_ty)
+                    let dt = lb_rty(bir, mut cx, bfn, dst, void_ty)
                     let ev = lb_r(reg_map, elem)
                     let elems: Vec<u32> = Vec.filled(len.to_u64(), ev)
                     let id = lb_emit(mut cx, mut insts, dt, SpirvInstKind.CompositeConstruct { elems })
                     reg_map.insert(dst, id)
                 }
                 compiler.BirOp.ExtractField { dst, base, field_idx, .. } => {
-                    let dt = lb_rty(mut cx, bfn, dst, void_ty)
+                    let dt = lb_rty(bir, mut cx, bfn, dst, void_ty)
                     let id = lb_emit(mut cx, mut insts, dt, SpirvInstKind.CompositeExtract { composite: lb_r(reg_map, base), index: field_idx.to_u32() })
                     reg_map.insert(dst, id)
                 }
                 compiler.BirOp.MakeEnum { dst, variant_idx, .. } => {
-                    let dt = lb_rty(mut cx, bfn, dst, void_ty)
+                    let dt = lb_rty(bir, mut cx, bfn, dst, void_ty)
                     let id = lb_emit(mut cx, mut insts, dt, SpirvInstKind.ConstU32 { value: variant_idx })
                     reg_map.insert(dst, id)
                 }
                 compiler.BirOp.ExtractEnumTag { dst, src, .. } => {
-                    let dt = lb_rty(mut cx, bfn, dst, void_ty)
+                    let dt = lb_rty(bir, mut cx, bfn, dst, void_ty)
                     let id = lb_emit(mut cx, mut insts, dt, SpirvInstKind.CopyObject { src: lb_r(reg_map, src) })
                     reg_map.insert(dst, id)
                 }
                 compiler.BirOp.LoadPlace { dst, place } => {
-                    let dt = lb_rty(mut cx, bfn, dst, void_ty)
+                    let dt = lb_rty(bir, mut cx, bfn, dst, void_ty)
                     let root_u = place.root.to_u64()
                     let is_push = push_param_slot is Option.Some(ps) && ps == place.root
                     let base_ptr = slot_vars[root_u]
@@ -1611,7 +1684,7 @@ priv fn lower_bir_function(
                                     indices.push(lb_emit(mut cx, mut insts, u32_ty, SpirvInstKind.ConstU32 { value: field_idx.to_u32() }))
                                 }
                                 compiler.BirProj.Index { index, .. } => {
-                                    let ity = lb_rty(mut cx, bfn, index, u32_ty)
+                                    let ity = lb_rty(bir, mut cx, bfn, index, u32_ty)
                                     let idx32 = lb_to_u32(mut cx, mut insts, lb_r(reg_map, index), ity)
                                     indices.push(idx32)
                                 }
@@ -1625,7 +1698,7 @@ priv fn lower_bir_function(
                     }
                 }
                 compiler.BirOp.TakeSlot { dst, slot } => {
-                    let dt = lb_rty(mut cx, bfn, dst, void_ty)
+                    let dt = lb_rty(bir, mut cx, bfn, dst, void_ty)
                     let sv = slot_vars[slot.to_u64()]
                     if dt == void_ty || sv == 0u32 {
                         reg_map.insert(dst, 0u32)
@@ -1649,13 +1722,13 @@ priv fn lower_bir_function(
                             match proj {
                                 compiler.BirProj.Field { field_idx, field_ty } => {
                                     indices.push(lb_emit(mut cx, mut insts, u32_ty, SpirvInstKind.ConstU32 { value: field_idx.to_u32() }))
-                                    leaf_ty = lower_type(mut cx, field_ty, false)
+                                    leaf_ty = lower_type(bir, mut cx, field_ty, false)
                                 }
                                 compiler.BirProj.Index { index, elem_ty, .. } => {
-                                    let ity = lb_rty(mut cx, bfn, index, u32_ty)
+                                    let ity = lb_rty(bir, mut cx, bfn, index, u32_ty)
                                     let idx32 = lb_to_u32(mut cx, mut insts, lb_r(reg_map, index), ity)
                                     indices.push(idx32)
-                                    leaf_ty = lower_type(mut cx, elem_ty, false)
+                                    leaf_ty = lower_type(bir, mut cx, elem_ty, false)
                                 }
                                 _ => ()
                             }
@@ -1668,17 +1741,17 @@ priv fn lower_bir_function(
                     }
                 }
                 compiler.BirOp.Call { dst, callee, args } => {
-                    let dt = lb_rty(mut cx, bfn, dst, void_ty)
+                    let dt = lb_rty(bir, mut cx, bfn, dst, void_ty)
                     let arg_ids: Vec<u32> = Vec.with_capacity(args.len())
                     let arg_tys: Vec<u32> = Vec.with_capacity(args.len())
                     for a in args {
                         match a {
                             compiler.BirCallArg.ByValue { reg, .. } => {
                                 arg_ids.push(lb_r(reg_map, reg))
-                                arg_tys.push(lb_rty(mut cx, bfn, reg, void_ty))
+                                arg_tys.push(lb_rty(bir, mut cx, bfn, reg, void_ty))
                             }
                             compiler.BirCallArg.ByPlace { place, .. } => {
-                                let pty = lower_type(mut cx, compiler.place_ty(bfn, place), false)
+                                let pty = lower_type(bir, mut cx, compiler.place_ty(bfn, place), false)
                                 let is_push = push_param_slot is Option.Some(ps) && ps == place.root
                                 let base_ptr = slot_vars[place.root.to_u64()]
                                 let lv = if place.projections.len() == 0u64 {
@@ -1692,7 +1765,7 @@ priv fn lower_bir_function(
                                                 indices.push(lb_emit(mut cx, mut insts, u32_ty, SpirvInstKind.ConstU32 { value: field_idx.to_u32() }))
                                             }
                                             compiler.BirProj.Index { index, .. } => {
-                                                let ity = lb_rty(mut cx, bfn, index, u32_ty)
+                                                let ity = lb_rty(bir, mut cx, bfn, index, u32_ty)
                                                 indices.push(lb_to_u32(mut cx, mut insts, lb_r(reg_map, index), ity))
                                             }
                                             _ => ()
@@ -1706,17 +1779,17 @@ priv fn lower_bir_function(
                             }
                         }
                     }
-                    let cname = bir_def_name(cx.bir, callee)
+                    let cname = bir_def_name(bir, callee)
                     let leaf = intrinsic_leaf(cname)
                     let op = strip_gpu_prefix(leaf)
 
                     // 1. Analytical `@grad` intrinsic: `gpu_grad_<name>(p, ...)` -> `[val, gx, gy, gz]`
                     if leaf.starts_with("gpu_grad_") && leaf.len() > 9u64 {
                         let target_leaf = leaf[9u64..leaf.len()].clone()
-                        let Option.Some(target_bir_def) = find_bir_fn_by_leaf(cx.bir, target_leaf, cname) else {
+                        let Option.Some(target_bir_def) = find_bir_fn_by_leaf(bir, target_leaf, cname) else {
                             return Result.Err(["`gpu_grad_${target_leaf}` target function `${target_leaf}` not found in BIR module"])
                         }
-                        let target_spv_id = lower_bir_function(mut cx, target_bir_def, false, opts)?
+                        let target_spv_id = lower_bir_function(bir, mut cx, target_bir_def, false, opts)?
                         let ad: AutodiffResult = match cx.grad_map.lookup(target_bir_def) {
                             Option.Some(prev) => prev
                             Option.None => {
@@ -1928,6 +2001,98 @@ priv fn lower_bir_function(
                         }
                         reg_map.insert(dst, id)
                     }
+                    // 4b. Screen-space derivatives (`gpu_dpdx`, `gpu_dpdy`, `gpu_fwidth`)
+                    else if (leaf == "gpu_dpdx" || leaf == "gpu_dpdy" || leaf == "gpu_fwidth" || op == "dpdx" || op == "dpdy" || op == "fwidth") && arg_ids.len() == 1u64 {
+                        let (a0, t0) = lb_array_to_vec(mut cx, mut insts, arg_ids[0], arg_tys[0])
+                        let dkind: SpirvInstKind = if op == "dpdx" {
+                            SpirvInstKind.DPdx { src: a0 }
+                        } else if op == "dpdy" {
+                            SpirvInstKind.DPdy { src: a0 }
+                        } else {
+                            SpirvInstKind.Fwidth { src: a0 }
+                        }
+                        let raw = lb_emit_loc(mut cx, mut insts, t0, dkind, line_no)
+                        reg_map.insert(dst, lb_vec_to_target(mut cx, mut insts, raw, t0, dt))
+                    }
+                    // 4c. Workgroup control & memory barrier (`gpu_workgroup_barrier`)
+                    else if (leaf == "gpu_workgroup_barrier" || leaf == "workgroup_barrier") && arg_ids.len() == 0u64 {
+                        insts.push(SpirvInst {
+                            id: 0u32, ty: void_ty,
+                            kind: SpirvInstKind.ControlBarrier { exec_scope: 2u32, mem_scope: 2u32, semantics: 0x108u32 },
+                            loc: Option.Some(SpirvDebugLoc { file: cx.source_file.clone(), line: line_no, col: 0u32 }),
+                        })
+                    }
+                    // 4d. Subgroup non-uniform reductions & election (`gpu_subgroup_add_f32`, `gpu_subgroup_add_u32`, `gpu_subgroup_elect`)
+                    else if leaf == "gpu_subgroup_add_f32" && arg_ids.len() == 1u64 {
+                        let id = lb_emit_loc(mut cx, mut insts, f32_ty, SpirvInstKind.GroupNonUniformFAdd { val: arg_ids[0] }, line_no)
+                        reg_map.insert(dst, id)
+                    } else if leaf == "gpu_subgroup_add_u32" && arg_ids.len() == 1u64 {
+                        let v32 = lb_to_u32(mut cx, mut insts, arg_ids[0], arg_tys[0])
+                        let id = lb_emit_loc(mut cx, mut insts, u32_ty, SpirvInstKind.GroupNonUniformIAdd { val: v32 }, line_no)
+                        reg_map.insert(dst, id)
+                    } else if leaf == "gpu_subgroup_elect" && arg_ids.len() == 0u64 {
+                        let id = lb_emit_loc(mut cx, mut insts, bool_ty, SpirvInstKind.GroupNonUniformElect, line_no)
+                        reg_map.insert(dst, id)
+                    }
+                    // 4e. Workgroup shared memory helpers (`gpu_shared_load_{f32,u32}`, `gpu_shared_store_{f32,u32}`)
+                    else if (leaf == "gpu_shared_load_f32" || leaf == "gpu_shared_load_u32") && arg_ids.len() == 1u64 {
+                        let is_f = leaf == "gpu_shared_load_f32"
+                        let elem_ty = if is_f { f32_ty } else { u32_ty }
+                        let wg_var: u32 = if is_f {
+                            match cx.wg_f32_var {
+                                Option.Some(v) => v
+                                Option.None => {
+                                    let (v, _, _) = cx.spv.add_workgroup_array("__blood_wg_f32", f32_ty, 256u32)
+                                    cx.wg_f32_var = Option.Some(v)
+                                    v
+                                }
+                            }
+                        } else {
+                            match cx.wg_u32_var {
+                                Option.Some(v) => v
+                                Option.None => {
+                                    let (v, _, _) = cx.spv.add_workgroup_array("__blood_wg_u32", u32_ty, 256u32)
+                                    cx.wg_u32_var = Option.Some(v)
+                                    v
+                                }
+                            }
+                        }
+                        let idx32 = lb_to_u32(mut cx, mut insts, arg_ids[0], arg_tys[0])
+                        let ptr_ty = cx.spv.ty_ptr(SpirvStorageClass.Workgroup, elem_ty)
+                        let ep = lb_emit(mut cx, mut insts, ptr_ty, SpirvInstKind.AccessChain { base: wg_var, indices: [idx32] })
+                        let id = lb_emit_loc(mut cx, mut insts, elem_ty, SpirvInstKind.Load { ptr: ep }, line_no)
+                        reg_map.insert(dst, id)
+                    } else if (leaf == "gpu_shared_store_f32" || leaf == "gpu_shared_store_u32") && arg_ids.len() == 2u64 {
+                        let is_f = leaf == "gpu_shared_store_f32"
+                        let elem_ty = if is_f { f32_ty } else { u32_ty }
+                        let wg_var: u32 = if is_f {
+                            match cx.wg_f32_var {
+                                Option.Some(v) => v
+                                Option.None => {
+                                    let (v, _, _) = cx.spv.add_workgroup_array("__blood_wg_f32", f32_ty, 256u32)
+                                    cx.wg_f32_var = Option.Some(v)
+                                    v
+                                }
+                            }
+                        } else {
+                            match cx.wg_u32_var {
+                                Option.Some(v) => v
+                                Option.None => {
+                                    let (v, _, _) = cx.spv.add_workgroup_array("__blood_wg_u32", u32_ty, 256u32)
+                                    cx.wg_u32_var = Option.Some(v)
+                                    v
+                                }
+                            }
+                        }
+                        let idx32 = lb_to_u32(mut cx, mut insts, arg_ids[0], arg_tys[0])
+                        let val = if is_f { arg_ids[1] } else { lb_to_u32(mut cx, mut insts, arg_ids[1], arg_tys[1]) }
+                        let ptr_ty = cx.spv.ty_ptr(SpirvStorageClass.Workgroup, elem_ty)
+                        let ep = lb_emit(mut cx, mut insts, ptr_ty, SpirvInstKind.AccessChain { base: wg_var, indices: [idx32] })
+                        insts.push(SpirvInst {
+                            id: 0u32, ty: void_ty, kind: SpirvInstKind.Store { ptr: ep, val },
+                            loc: Option.Some(SpirvDebugLoc { file: cx.source_file.clone(), line: line_no, col: 0u32 }),
+                        })
+                    }
                     // 5. Bindless texture & storage image intrinsics
                     else if (op == "tex_sample" || leaf == "gpu_tex_sample") && arg_ids.len() == 3u64 {
                         let tex_arr = cx.spv.ensure_bindless_textures()
@@ -2118,7 +2283,7 @@ priv fn lower_bir_function(
                     }
                     // 9. Regular pure Blood helper function call
                     else {
-                        let callee_spv_id = lower_bir_function(mut cx, callee, false, opts)?
+                        let callee_spv_id = lower_bir_function(bir, mut cx, callee, false, opts)?
                         let id = lb_emit(mut cx, mut insts, dt, SpirvInstKind.FunctionCall { callee: callee_spv_id, args: arg_ids })
                         reg_map.insert(dst, id)
                     }
@@ -2153,7 +2318,7 @@ priv fn lower_bir_function(
                     spv_blocks.push(SpirvBlock { id: cur_bb_id, insts, term: SpirvTerm.Branch { target: def_spv } })
                 } else {
                     let discr_id = lb_r(reg_map, discr)
-                    let discr_spv_ty = lb_rty(mut cx, bfn, discr, u32_ty)
+                    let discr_spv_ty = lb_rty(bir, mut cx, bfn, discr, u32_ty)
                     let sw_bb = cur_bb_id
                     let sw_insts = insts
                     for ci in 0u64..cases.len() {
@@ -2222,7 +2387,7 @@ priv fn lower_bir_function(
         spv_blocks.push(SpirvBlock { id: ubb, insts: [], term: SpirvTerm.Unreachable })
     }
 
-    let fname = if is_entry { opts.entry_name.clone() } else { bir_def_name(cx.bir, def) }
+    let fname = if is_entry { opts.entry_name.clone() } else { bir_def_name(bir, def) }
     cx.spv.funcs.push(SpirvFunc {
         id: fn_id,
         name: fname,
@@ -2250,8 +2415,6 @@ pub fn lower_bir_to_spirv_ssa(
 ) -> Result<SpirvModule, Vec<str>> {
     check_bir_gpu_subset(m, entry_def, opts.param_bindings)?
     let cx = LowerCtx {
-        bir: m.clone(),
-        memo: compiler.abi_memo(m),
         spv: spirv_module_new(),
         ty_cache: Map.new<u32, u32>(),
         struct_cache: Map.new<u32, u32>(),
@@ -2259,7 +2422,7 @@ pub fn lower_bir_to_spirv_ssa(
         grad_map: Map.new<u32, AutodiffResult>(),
         source_file: opts.source_file.clone(),
     }
-    let _ = lower_bir_function(mut cx, entry_def, true, opts)?
+    let _ = lower_bir_function(m, mut cx, entry_def, true, opts)?
     // Emit requested `@grad` and `@jacobian` companion functions over lowered pure helpers.
     for gname in opts.grad_fns {
         let target_id: Option<u32> = for f in cx.spv.funcs { if f.name == gname { break Option.Some(f.id) } } else { Option.None }

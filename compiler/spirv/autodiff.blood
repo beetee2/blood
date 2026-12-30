@@ -68,6 +68,16 @@ priv fn validate_differentiable(m: SpirvModule, func: SpirvFunc) -> Result<(), A
                 | SpirvInstKind.AtomicUMax { .. } | SpirvInstKind.AtomicStore { .. } => {
                     return Result.Err(ad_err("@grad/@jacobian cannot differentiate side-effecting atomic operation", inst.id, inst.loc))
                 }
+                SpirvInstKind.ControlBarrier { .. } => {
+                    return Result.Err(ad_err("@grad/@jacobian cannot differentiate workgroup ControlBarrier", inst.id, inst.loc))
+                }
+                SpirvInstKind.DPdx { .. } | SpirvInstKind.DPdy { .. } | SpirvInstKind.Fwidth { .. } => {
+                    return Result.Err(ad_err("@grad/@jacobian cannot differentiate screen-space quad derivative", inst.id, inst.loc))
+                }
+                SpirvInstKind.GroupNonUniformFAdd { .. } | SpirvInstKind.GroupNonUniformIAdd { .. }
+                | SpirvInstKind.GroupNonUniformElect => {
+                    return Result.Err(ad_err("@grad/@jacobian cannot differentiate subgroup collective operation", inst.id, inst.loc))
+                }
                 SpirvInstKind.Phi { .. } => {
                     if in_loop_header && inst.ty.to_u64() < m.types.len() {
                         match m.types[inst.ty.to_u64()] {
@@ -651,6 +661,11 @@ priv fn remap_inst_kind(kind: SpirvInstKind, id_map: Map<u32, u32>) -> SpirvInst
         SpirvInstKind.Load { ptr, align } => SpirvInstKind.Load { ptr: ad_m1(id_map, ptr), align }
         SpirvInstKind.Store { ptr, val, align } => SpirvInstKind.Store { ptr: ad_m1(id_map, ptr), val: ad_m1(id_map, val), align }
         SpirvInstKind.CopyObject { src, non_uniform } => SpirvInstKind.CopyObject { src: ad_m1(id_map, src), non_uniform }
+        SpirvInstKind.DPdx { src } => SpirvInstKind.DPdx { src: ad_m1(id_map, src) }
+        SpirvInstKind.DPdy { src } => SpirvInstKind.DPdy { src: ad_m1(id_map, src) }
+        SpirvInstKind.Fwidth { src } => SpirvInstKind.Fwidth { src: ad_m1(id_map, src) }
+        SpirvInstKind.GroupNonUniformFAdd { val } => SpirvInstKind.GroupNonUniformFAdd { val: ad_m1(id_map, val) }
+        SpirvInstKind.GroupNonUniformIAdd { val } => SpirvInstKind.GroupNonUniformIAdd { val: ad_m1(id_map, val) }
         SpirvInstKind.FunctionCall { callee, args } => SpirvInstKind.FunctionCall { callee, args: ad_mv(id_map, args) }
         other => other.clone()
     }

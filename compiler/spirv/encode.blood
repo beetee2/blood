@@ -16,6 +16,8 @@ priv const CAP_INT64: u32 = 11u32
 priv const CAP_INT64_ATOMICS: u32 = 12u32
 priv const CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT: u32 = 55u32
 priv const CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT: u32 = 56u32
+priv const CAP_GROUP_NON_UNIFORM: u32 = 61u32
+priv const CAP_GROUP_NON_UNIFORM_ARITHMETIC: u32 = 63u32
 priv const CAP_SHADER_NON_UNIFORM: u32 = 5301u32
 priv const CAP_RUNTIME_DESCRIPTOR_ARRAY: u32 = 5302u32
 priv const CAP_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING: u32 = 5307u32
@@ -153,6 +155,10 @@ priv const OP_BITWISE_OR: u32 = 197u32
 priv const OP_BITWISE_XOR: u32 = 198u32
 priv const OP_BITWISE_AND: u32 = 199u32
 priv const OP_NOT: u32 = 200u32
+priv const OP_D_PDX: u32 = 207u32
+priv const OP_D_PDY: u32 = 208u32
+priv const OP_FWIDTH: u32 = 209u32
+priv const OP_CONTROL_BARRIER: u32 = 224u32
 priv const OP_ATOMIC_LOAD: u32 = 227u32
 priv const OP_ATOMIC_STORE: u32 = 228u32
 priv const OP_ATOMIC_I_ADD: u32 = 234u32
@@ -167,6 +173,9 @@ priv const OP_BRANCH_CONDITIONAL: u32 = 250u32
 priv const OP_RETURN: u32 = 253u32
 priv const OP_RETURN_VALUE: u32 = 254u32
 priv const OP_UNREACHABLE: u32 = 255u32
+priv const OP_GROUP_NON_UNIFORM_ELECT: u32 = 333u32
+priv const OP_GROUP_NON_UNIFORM_I_ADD: u32 = 349u32
+priv const OP_GROUP_NON_UNIFORM_F_ADD: u32 = 350u32
 
 priv fn storage_class_code(s: SpirvStorageClass) -> u32 {
     match s {
@@ -285,6 +294,8 @@ priv struct EncState {
     priv sem_relaxed_id: u32
     priv fn_ty_ids: Vec<u32>
     priv array_len_const: Map<u32, u32>
+    priv u32_consts: Map<u32, u32>
+    priv u32_const_order: Vec<u32>
     priv file_str_ids: Map<str, u32>
     priv file_str_order: Vec<str>
 }
@@ -293,6 +304,14 @@ priv fn enc_fresh(mut st: EncState) -> u32 {
     let id = st.next_id
     st.next_id += 1u32
     id
+}
+
+priv fn enc_u32_const(mut st: EncState, value: u32) -> u32 {
+    if st.u32_consts.lookup(value) is Option.Some(cid) { return cid }
+    let cid = enc_fresh(mut st)
+    st.u32_consts.insert(value, cid)
+    st.u32_const_order.push(value)
+    cid
 }
 
 /// Collect every global variable ID statically referenced by `func_id` and its transitive callees.
@@ -340,6 +359,8 @@ pub fn encode_spirv_words(m: SpirvModule) -> Result<Vec<u32>, str> {
         sem_relaxed_id: 0u32,
         fn_ty_ids: Vec.with_capacity(m.funcs.len()),
         array_len_const: Map.new<u32, u32>(),
+        u32_consts: Map.new<u32, u32>(),
+        u32_const_order: [],
         file_str_ids: Map.new<str, u32>(),
         file_str_order: [],
     }
@@ -355,6 +376,9 @@ pub fn encode_spirv_words(m: SpirvModule) -> Result<Vec<u32>, str> {
     // Ensure a U32 type ID exists if we need array length constants or atomic scope/semantics.
     let need_u32_extra = false
     let need_atomic_consts = false
+    let need_device_scope = false
+    let need_group_non_uniform = false
+    let need_group_non_uniform_arith = false
     let need_int64 = false
     let need_int64_atomics = false
     let need_float16 = false
@@ -452,6 +476,24 @@ pub fn encode_spirv_words(m: SpirvModule) -> Result<Vec<u32>, str> {
                             }
                         }
                     }
+                    SpirvInstKind.ControlBarrier { exec_scope, mem_scope, semantics } => {
+                        need_u32_extra = true
+                        let _ = enc_u32_const(mut st, exec_scope)
+                        let _ = enc_u32_const(mut st, mem_scope)
+                        let _ = enc_u32_const(mut st, semantics)
+                        if exec_scope == 1u32 || mem_scope == 1u32 { need_device_scope = true }
+                    }
+                    SpirvInstKind.GroupNonUniformElect => {
+                        need_u32_extra = true
+                        need_group_non_uniform = true
+                        let _ = enc_u32_const(mut st, 3u32)
+                    }
+                    SpirvInstKind.GroupNonUniformFAdd { .. } | SpirvInstKind.GroupNonUniformIAdd { .. } => {
+                        need_u32_extra = true
+                        need_group_non_uniform = true
+                        need_group_non_uniform_arith = true
+                        let _ = enc_u32_const(mut st, 3u32)
+                    }
                     _ => ()
                 }
             }
@@ -472,8 +514,10 @@ pub fn encode_spirv_words(m: SpirvModule) -> Result<Vec<u32>, str> {
     // 1. Capabilities
     emit_op(mut body, OP_CAPABILITY, [CAP_SHADER])
     emit_op(mut body, OP_CAPABILITY, [CAP_VULKAN_MEMORY_MODEL])
-    if need_atomic_consts { emit_op(mut body, OP_CAPABILITY, [CAP_VULKAN_MEMORY_MODEL_DEVICE_SCOPE]) }
+    if need_atomic_consts || need_device_scope { emit_op(mut body, OP_CAPABILITY, [CAP_VULKAN_MEMORY_MODEL_DEVICE_SCOPE]) }
     emit_op(mut body, OP_CAPABILITY, [CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES])
+    if need_group_non_uniform { emit_op(mut body, OP_CAPABILITY, [CAP_GROUP_NON_UNIFORM]) }
+    if need_group_non_uniform_arith { emit_op(mut body, OP_CAPABILITY, [CAP_GROUP_NON_UNIFORM_ARITHMETIC]) }
     if need_int64 { emit_op(mut body, OP_CAPABILITY, [CAP_INT64]) }
     if need_int64_atomics { emit_op(mut body, OP_CAPABILITY, [CAP_INT64_ATOMICS]) }
     if need_float16 { emit_op(mut body, OP_CAPABILITY, [CAP_FLOAT16]) }
@@ -720,10 +764,15 @@ pub fn encode_spirv_words(m: SpirvModule) -> Result<Vec<u32>, str> {
         emit_op(mut body, OP_TYPE_FUNCTION, ops)
     }
 
-    // Atomic scope/semantics constants (Device = 1, Relaxed = 0)
+    // Atomic scope/semantics constants (Device = 1, Relaxed = 0) and barrier/subgroup u32 constants
     if need_atomic_consts {
         emit_op(mut body, OP_CONSTANT, [st.u32_ty_id, st.scope_device_id, 1u32])
         emit_op(mut body, OP_CONSTANT, [st.u32_ty_id, st.sem_relaxed_id, 0u32])
+    }
+    for uval in st.u32_const_order {
+        if st.u32_consts.lookup(uval) is Option.Some(cid) {
+            emit_op(mut body, OP_CONSTANT, [st.u32_ty_id, cid, uval])
+        }
     }
 
     // Hoisted constants (emit scalar constants first, then composites)
@@ -918,6 +967,27 @@ pub fn encode_spirv_words(m: SpirvModule) -> Result<Vec<u32>, str> {
                         ops.push(rty); ops.push(rid); ops.push(callee)
                         for a in args { ops.push(a) }
                         emit_op(mut body, OP_FUNCTION_CALL, ops)
+                    }
+                    SpirvInstKind.DPdx { src } => emit_op(mut body, OP_D_PDX, [rty, rid, src])
+                    SpirvInstKind.DPdy { src } => emit_op(mut body, OP_D_PDY, [rty, rid, src])
+                    SpirvInstKind.Fwidth { src } => emit_op(mut body, OP_FWIDTH, [rty, rid, src])
+                    SpirvInstKind.ControlBarrier { exec_scope, mem_scope, semantics } => {
+                        let es = st.u32_consts.lookup(exec_scope) ?? 0u32
+                        let ms = st.u32_consts.lookup(mem_scope) ?? 0u32
+                        let sm = st.u32_consts.lookup(semantics) ?? 0u32
+                        emit_op(mut body, OP_CONTROL_BARRIER, [es, ms, sm])
+                    }
+                    SpirvInstKind.GroupNonUniformElect => {
+                        let sg = st.u32_consts.lookup(3u32) ?? 0u32
+                        emit_op(mut body, OP_GROUP_NON_UNIFORM_ELECT, [rty, rid, sg])
+                    }
+                    SpirvInstKind.GroupNonUniformIAdd { val } => {
+                        let sg = st.u32_consts.lookup(3u32) ?? 0u32
+                        emit_op(mut body, OP_GROUP_NON_UNIFORM_I_ADD, [rty, rid, sg, 0u32, val])
+                    }
+                    SpirvInstKind.GroupNonUniformFAdd { val } => {
+                        let sg = st.u32_consts.lookup(3u32) ?? 0u32
+                        emit_op(mut body, OP_GROUP_NON_UNIFORM_F_ADD, [rty, rid, sg, 0u32, val])
                     }
                     _ => ()
                 }

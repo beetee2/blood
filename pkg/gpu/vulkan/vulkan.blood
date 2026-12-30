@@ -20,6 +20,9 @@ pub struct Config {
     pub enable_validation: bool = true
     pub prefer_software: bool = false
     pub enable_fault_buffer: bool = true
+    pub enable_mesh_shader: bool = true
+    pub enable_subgroups: bool = true
+    pub enable_ray_query: bool = true
 }
 
 /// Live and peak Vulkan device-memory allocations tracked across buffers and textures.
@@ -68,7 +71,9 @@ priv struct RawConfig {
     enable_validation: u32
     prefer_software: u32
     enable_fault_buffer: u32
-    reserved: u32
+    enable_mesh_shader: u32
+    enable_subgroups: u32
+    enable_ray_query: u32
 }
 
 @repr(C) @derive(Copy)
@@ -207,6 +212,8 @@ pub shareable extern service Sys {
     priv fn validation_errors(dev: u64) -> u64 = "blood_vk_validation_errors"
     priv fn validation_warnings(dev: u64) -> u64 = "blood_vk_validation_warnings"
     priv fn device_name(dev: u64, mut out_buf: [u8], mut out_written: u64) -> i32 = "blood_vk_device_name"
+    priv fn subgroup_size(dev: u64) -> u32 = "blood_vk_subgroup_size"
+    priv fn subgroup_ops_mask(dev: u64) -> u32 = "blood_vk_subgroup_ops_mask"
 
     priv fn fault_buffer_addr(dev: u64) -> u64 = "blood_vk_fault_buffer_addr"
     priv fn fault_buffer_reset(dev: u64) -> i32 = "blood_vk_fault_buffer_reset"
@@ -237,6 +244,12 @@ pub shareable extern service Sys {
     priv fn create_compute_pipeline(
         dev: u64, shader: u64, entry: [u8], push_bytes: u32, mut out_handle: u64,
     ) -> i32 = "blood_vk_create_compute_pipeline"
+    priv fn create_subgroup_compute_pipeline(
+        dev: u64, shader: u64, entry: [u8], push_bytes: u32, mut out_handle: u64,
+    ) -> i32 = "blood_vk_create_subgroup_compute_pipeline"
+    priv fn create_ray_query_compute_pipeline(
+        dev: u64, shader: u64, entry: [u8], push_bytes: u32, mut out_handle: u64,
+    ) -> i32 = "blood_vk_create_ray_query_compute_pipeline"
     priv fn destroy_compute_pipeline(dev: u64, pipe: u64) = "blood_vk_destroy_compute_pipeline"
 
     priv fn create_render_pipeline(
@@ -246,6 +259,14 @@ pub shareable extern service Sys {
         mut desc: RawRenderPipelineDesc,
         mut out_handle: u64,
     ) -> i32 = "blood_vk_create_render_pipeline"
+    priv fn create_mesh_pipeline(
+        dev: u64,
+        task_shader: u64, task_entry: [u8],
+        mesh_shader: u64, mesh_entry: [u8],
+        fs_shader: u64, fs_entry: [u8],
+        mut desc: RawRenderPipelineDesc,
+        mut out_handle: u64,
+    ) -> i32 = "blood_vk_create_mesh_pipeline"
     priv fn destroy_render_pipeline(dev: u64, pipe: u64) = "blood_vk_destroy_render_pipeline"
 
     priv fn begin_encoder(dev: u64, queue_kind: u32, mut out_enc: u64) -> i32 = "blood_vk_begin_encoder"
@@ -294,6 +315,7 @@ pub shareable extern service Sys {
         dev: u64, enc: u64, indirect: u64, offset: u64,
         count_buf: u64, count_offset: u64, max_draw_count: u32, stride: u32,
     ) -> i32 = "blood_vk_draw_indexed_indirect_count"
+    priv fn draw_mesh_tasks(dev: u64, enc: u64, x: u32, y: u32, z: u32) -> i32 = "blood_vk_draw_mesh_tasks"
     priv fn replay_render_tape(
         dev: u64, enc: u64, packets: [gpu.TapePacket], push_arena: [u8],
     ) -> i32 = "blood_vk_replay_render_tape"
@@ -463,12 +485,35 @@ priv linear struct VkSession {
     priv tok: gpu.DriverToken
 }
 
+priv fn encode_render_pipeline_desc(desc: gpu.RenderPipelineDesc) -> RawRenderPipelineDesc {
+    let (has_depth, depth_fmt) = match desc.depth_format {
+        .Some(df) => (1u32, enc_format(df))
+        .None => (0u32, 0u32)
+    }
+    RawRenderPipelineDesc {
+        color_format: enc_format(desc.color_format)
+        has_depth
+        depth_format: depth_fmt
+        vertex_stride: desc.vertex_stride
+        push_bytes: desc.push_bytes
+        cull: enc_cull(desc.cull)
+        depth_write: if desc.depth_write { 1u32 } else { 0u32 }
+        depth_compare: enc_compare(desc.depth_compare)
+        alpha_blend: if desc.alpha_blend { 1u32 } else { 0u32 }
+        samples: desc.samples
+        wireframe: if desc.wireframe { 1u32 } else { 0u32 }
+        pad0: 0u32
+    }
+}
+
 priv fn vk_session_open(config: Config) -> VkSession needs { Sys } fails { gpu.Error } {
     let raw_cfg = RawConfig {
         enable_validation: if config.enable_validation { 1u32 } else { 0u32 }
         prefer_software: if config.prefer_software { 1u32 } else { 0u32 }
         enable_fault_buffer: if config.enable_fault_buffer { 1u32 } else { 0u32 }
-        reserved: 0u32
+        enable_mesh_shader: if config.enable_mesh_shader { 1u32 } else { 0u32 }
+        enable_subgroups: if config.enable_subgroups { 1u32 } else { 0u32 }
+        enable_ray_query: if config.enable_ray_query { 1u32 } else { 0u32 }
     }
     let dev: u64 = 0u64
     vk_check(Sys.create_device(mut raw_cfg, mut dev))?
@@ -529,6 +574,29 @@ pub service Control {
     fn poll_window(win: Window) -> bool
     fn present_texture(win: Window, tex: gpu.Texture) fails { gpu.Error }
     fn destroy_window(move win: Window)
+
+    // Capability-queried hardware extensions (fail closed with `gpu.Error.CapabilityUnsupported`)
+    fn subgroup_size() -> u32
+    fn subgroup_ops_mask() -> u32
+    fn create_subgroup_compute_pipeline(shader: gpu.Shader, entry: str, push_bytes: u32) -> gpu.ComputePipeline fails { gpu.Error }
+    fn create_ray_query_compute_pipeline(shader: gpu.Shader, entry: str, push_bytes: u32) -> gpu.ComputePipeline fails { gpu.Error }
+    fn create_mesh_pipeline(
+        mesh_shader: gpu.Shader,
+        mesh_entry: str,
+        fs_shader: gpu.Shader,
+        fs_entry: str,
+        desc: gpu.RenderPipelineDesc,
+    ) -> gpu.Pipeline fails { gpu.Error }
+    fn create_task_mesh_pipeline(
+        task_shader: gpu.Shader,
+        task_entry: str,
+        mesh_shader: gpu.Shader,
+        mesh_entry: str,
+        fs_shader: gpu.Shader,
+        fs_entry: str,
+        desc: gpu.RenderPipelineDesc,
+    ) -> gpu.Pipeline fails { gpu.Error }
+    fn draw_mesh_tasks(mut pass: gpu.RenderPass, x: u32, y: u32, z: u32) fails { gpu.Error }
 }
 
 // ---------------------------------------------------------------------------
@@ -796,6 +864,85 @@ pub layer Gpu.Vulkan(config: Config): gpu.Gpu, Control needs { Sys } fails { gpu
         Sys.window_destroy(sess.dev, raw)
     }
 
+    fn subgroup_size() -> u32 { Sys.subgroup_size(sess.dev) }
+    fn subgroup_ops_mask() -> u32 { Sys.subgroup_ops_mask(sess.dev) }
+
+    fn create_subgroup_compute_pipeline(shader: gpu.Shader, entry: str, push_bytes: u32) -> gpu.ComputePipeline fails { gpu.Error } {
+        let .Some(sraw) = sess.tok.borrow_shader(shader) else { fail .InvalidHandle }
+        let entry_bytes = std.bytes.of_str(entry)
+        let raw: u64 = 0u64
+        vk_check(Sys.create_subgroup_compute_pipeline(sess.dev, sraw, entry_bytes.view_of(), push_bytes, mut raw))?
+        sess.tok.wrap_compute_pipeline(raw)
+    }
+
+    fn create_ray_query_compute_pipeline(shader: gpu.Shader, entry: str, push_bytes: u32) -> gpu.ComputePipeline fails { gpu.Error } {
+        let .Some(sraw) = sess.tok.borrow_shader(shader) else { fail .InvalidHandle }
+        let entry_bytes = std.bytes.of_str(entry)
+        let raw: u64 = 0u64
+        vk_check(Sys.create_ray_query_compute_pipeline(sess.dev, sraw, entry_bytes.view_of(), push_bytes, mut raw))?
+        sess.tok.wrap_compute_pipeline(raw)
+    }
+
+    fn create_mesh_pipeline(
+        mesh_shader: gpu.Shader,
+        mesh_entry: str,
+        fs_shader: gpu.Shader,
+        fs_entry: str,
+        desc: gpu.RenderPipelineDesc,
+    ) -> gpu.Pipeline fails { gpu.Error } {
+        desc.validate()?
+        let .Some(mraw) = sess.tok.borrow_shader(mesh_shader) else { fail .InvalidHandle }
+        let .Some(fraw) = sess.tok.borrow_shader(fs_shader) else { fail .InvalidHandle }
+        let mesh_bytes = std.bytes.of_str(mesh_entry)
+        let fs_bytes = std.bytes.of_str(fs_entry)
+        let raw_desc = encode_render_pipeline_desc(desc)
+        let empty: [u8; 0] = []
+        let raw: u64 = 0u64
+        vk_check(Sys.create_mesh_pipeline(
+            sess.dev,
+            0u64, empty,
+            mraw, mesh_bytes.view_of(),
+            fraw, fs_bytes.view_of(),
+            mut raw_desc,
+            mut raw,
+        ))?
+        sess.tok.wrap_pipeline(raw)
+    }
+
+    fn create_task_mesh_pipeline(
+        task_shader: gpu.Shader,
+        task_entry: str,
+        mesh_shader: gpu.Shader,
+        mesh_entry: str,
+        fs_shader: gpu.Shader,
+        fs_entry: str,
+        desc: gpu.RenderPipelineDesc,
+    ) -> gpu.Pipeline fails { gpu.Error } {
+        desc.validate()?
+        let .Some(traw) = sess.tok.borrow_shader(task_shader) else { fail .InvalidHandle }
+        let .Some(mraw) = sess.tok.borrow_shader(mesh_shader) else { fail .InvalidHandle }
+        let .Some(fraw) = sess.tok.borrow_shader(fs_shader) else { fail .InvalidHandle }
+        let task_bytes = std.bytes.of_str(task_entry)
+        let mesh_bytes = std.bytes.of_str(mesh_entry)
+        let fs_bytes = std.bytes.of_str(fs_entry)
+        let raw_desc = encode_render_pipeline_desc(desc)
+        let raw: u64 = 0u64
+        vk_check(Sys.create_mesh_pipeline(
+            sess.dev,
+            traw, task_bytes.view_of(),
+            mraw, mesh_bytes.view_of(),
+            fraw, fs_bytes.view_of(),
+            mut raw_desc,
+            mut raw,
+        ))?
+        sess.tok.wrap_pipeline(raw)
+    }
+
+    fn draw_mesh_tasks(mut pass: gpu.RenderPass, x: u32, y: u32, z: u32) fails { gpu.Error } {
+        let .Some((eraw, _)) = sess.tok.borrow_render_pass(pass) else { fail .InvalidHandle }
+        vk_check(Sys.draw_mesh_tasks(sess.dev, eraw, x, y, z))?
+    }
+
     // --- gpu.Gpu ---
     fn device_gen() -> u64 { Sys.device_gen(sess.dev) }
 
@@ -920,24 +1067,7 @@ pub layer Gpu.Vulkan(config: Config): gpu.Gpu, Control needs { Sys } fails { gpu
         let .Some(fs_raw) = sess.tok.borrow_shader(fs_shader) else { fail .InvalidHandle }
         let vs_bytes = std.bytes.of_str(vs_entry)
         let fs_bytes = std.bytes.of_str(fs_entry)
-        let (has_depth, depth_fmt) = match desc.depth_format {
-            .Some(df) => (1u32, enc_format(df))
-            .None => (0u32, 0u32)
-        }
-        let raw_desc = RawRenderPipelineDesc {
-            color_format: enc_format(desc.color_format)
-            has_depth
-            depth_format: depth_fmt
-            vertex_stride: desc.vertex_stride
-            push_bytes: desc.push_bytes
-            cull: enc_cull(desc.cull)
-            depth_write: if desc.depth_write { 1u32 } else { 0u32 }
-            depth_compare: enc_compare(desc.depth_compare)
-            alpha_blend: if desc.alpha_blend { 1u32 } else { 0u32 }
-            samples: desc.samples
-            wireframe: if desc.wireframe { 1u32 } else { 0u32 }
-            pad0: 0u32
-        }
+        let raw_desc = encode_render_pipeline_desc(desc)
         let raw: u64 = 0u64
         vk_check(Sys.create_render_pipeline(
             sess.dev, vs_raw, vs_bytes.view_of(), fs_raw, fs_bytes.view_of(), mut raw_desc, mut raw,

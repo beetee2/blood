@@ -129,7 +129,9 @@ typedef struct BloodVkConfig {
     uint32_t enable_validation;
     uint32_t prefer_software;
     uint32_t enable_fault_buffer;
-    uint32_t reserved;
+    uint32_t enable_mesh_shader;
+    uint32_t enable_subgroups;
+    uint32_t enable_ray_query;
 } BloodVkConfig;
 
 typedef struct BloodVkCaps {
@@ -256,6 +258,8 @@ int32_t  blood_vk_vram_stats(uint64_t dev, BloodVkVramStats *out_stats);
 uint64_t blood_vk_validation_errors(uint64_t dev);
 uint64_t blood_vk_validation_warnings(uint64_t dev);
 int32_t  blood_vk_device_name(uint64_t dev, uint8_t *out_buf, size_t out_len, uint64_t *out_written);
+uint32_t blood_vk_subgroup_size(uint64_t dev);
+uint32_t blood_vk_subgroup_ops_mask(uint64_t dev);
 
 // --- Built-in BDA fault buffer (64 B header + 16 * 48 B ring = 832 B) ---
 uint64_t blood_vk_fault_buffer_addr(uint64_t dev);
@@ -312,6 +316,22 @@ int32_t blood_vk_create_compute_pipeline(
     uint32_t push_bytes,
     uint64_t *out_handle
 );
+int32_t blood_vk_create_subgroup_compute_pipeline(
+    uint64_t dev,
+    uint64_t shader_handle,
+    const uint8_t *entry_name,
+    size_t entry_len,
+    uint32_t push_bytes,
+    uint64_t *out_handle
+);
+int32_t blood_vk_create_ray_query_compute_pipeline(
+    uint64_t dev,
+    uint64_t shader_handle,
+    const uint8_t *entry_name,
+    size_t entry_len,
+    uint32_t push_bytes,
+    uint64_t *out_handle
+);
 void    blood_vk_destroy_compute_pipeline(uint64_t dev, uint64_t pipe_handle);
 
 int32_t blood_vk_create_render_pipeline(
@@ -319,6 +339,20 @@ int32_t blood_vk_create_render_pipeline(
     uint64_t vs_shader,
     const uint8_t *vs_entry,
     size_t vs_entry_len,
+    uint64_t fs_shader,
+    const uint8_t *fs_entry,
+    size_t fs_entry_len,
+    const BloodVkRenderPipelineDesc *desc,
+    uint64_t *out_handle
+);
+int32_t blood_vk_create_mesh_pipeline(
+    uint64_t dev,
+    uint64_t task_shader,
+    const uint8_t *task_entry,
+    size_t task_entry_len,
+    uint64_t mesh_shader,
+    const uint8_t *mesh_entry,
+    size_t mesh_entry_len,
     uint64_t fs_shader,
     const uint8_t *fs_entry,
     size_t fs_entry_len,
@@ -383,6 +417,7 @@ int32_t blood_vk_draw_indexed_indirect_count(
     uint64_t count_buf, uint64_t count_offset,
     uint32_t max_draw_count, uint32_t stride
 );
+int32_t blood_vk_draw_mesh_tasks(uint64_t dev, uint64_t enc, uint32_t x, uint32_t y, uint32_t z);
 int32_t blood_vk_replay_render_tape(
     uint64_t dev,
     uint64_t enc,

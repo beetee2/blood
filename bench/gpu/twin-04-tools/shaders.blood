@@ -1,0 +1,177 @@
+/// Canonical Blood GPU shaders for Slice 4 (`twin_04_tools`):
+/// - `@vertex vs_quad`: fullscreen triangle vertex shader
+/// - `@fragment fs_hot_v1`: anti-aliased procedural rings/grid using `gpu_dpdx`, `gpu_dpdy`, `gpu_fwidth`
+/// - `@compute(8, 1, 1) cs_wg_reduce`: `Workgroup` shared memory + `gpu_workgroup_barrier()` +
+///   `gpu_subgroup_add_f32` multi-epoch parallel reduction
+///
+/// Compiled directly to SPIR-V 1.6 via `/tmp/blood-release build --emit spirv`.
+namespace twin_04_tools
+
+// ---------------------------------------------------------------------------
+// Push-constant & vertex-output ABI structs (scalar block layout, <= 128 B)
+// ---------------------------------------------------------------------------
+
+/// Inline 16-byte push-constant payload for the live hot-reloadable fragment shader.
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct HotPush {
+    pub width: f32
+    pub height: f32
+    pub time: f32
+    pub mode: f32
+}
+
+/// Fullscreen triangle vertex output.
+@repr(C)
+@derive(Copy)
+pub struct QuadVsOut {
+    @builtin(clip_pos) pub pos: [f32; 4]
+    @location(0) pub uv: [f32; 2]
+}
+
+/// Inline 24-byte push-constant payload for the workgroup/subgroup reduction compute shader.
+@repr(C)
+@derive(Copy)
+pub struct ReducePush {
+    pub out: gpu.MutSlice<f32>
+    pub count: u32
+    pub scale: f32
+}
+
+// ---------------------------------------------------------------------------
+// CPU fallback stubs for GPU intrinsics lowered directly by `compiler/spirv`
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn gpu_sqrt(x: f32) -> f32 {
+    if x <= 0.0f32 { 0.0f32 } else { std.f32.sqrt(x) }
+}
+
+@inline
+priv fn gpu_sin(x: f32) -> f32 { std.f32.sin(x) }
+
+@inline
+priv fn gpu_max(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+
+@inline
+priv fn gpu_clamp(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+@inline
+priv fn gpu_dpdx(_x: f32) -> f32 { 0.0f32 }
+
+@inline
+priv fn gpu_dpdy(_x: f32) -> f32 { 0.0f32 }
+
+@inline
+priv fn gpu_fwidth(_x: f32) -> f32 { 0.0f32 }
+
+@inline
+priv fn gpu_workgroup_barrier() {}
+
+@inline
+priv fn gpu_shared_load_f32(_idx: u32) -> f32 { 0.0f32 }
+
+@inline
+priv fn gpu_shared_store_f32(_idx: u32, _val: f32) {}
+
+@inline
+priv fn gpu_subgroup_add_f32(x: f32) -> f32 { x }
+
+@inline
+priv fn gpu_mut_slice_store_f32(_s: gpu.MutSlice<f32>, _idx: u32, _val: f32) {}
+
+// ---------------------------------------------------------------------------
+// 1. Fullscreen triangle vertex shader
+// ---------------------------------------------------------------------------
+
+@vertex
+pub fn vs_quad(@builtin(vertex_id) vid: u32) -> QuadVsOut {
+    let x = if vid == 1u32 { 3.0f32 } else { -1.0f32 }
+    let y = if vid == 2u32 { 3.0f32 } else { -1.0f32 }
+    let u = if vid == 1u32 { 2.0f32 } else { 0.0f32 }
+    let v = if vid == 2u32 { 2.0f32 } else { 0.0f32 }
+    QuadVsOut {
+        pos: [x, y, 0.0f32, 1.0f32]
+        uv: [u, v]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Derivative-powered anti-aliased procedural rings/grid fragment shader
+// ---------------------------------------------------------------------------
+
+@fragment
+pub fn fs_hot_v1(
+    push: HotPush,
+    @builtin(frag_coord) fc: [f32; 4],
+) -> [f32; 4] {
+    let w = if push.width > 0.0f32 { push.width } else { 64.0f32 }
+    let h = if push.height > 0.0f32 { push.height } else { 64.0f32 }
+    let u = fc[0] / w
+    let v = fc[1] / h
+    let cx = u - 0.5f32
+    let cy = v - 0.5f32
+    let r = gpu_sqrt(cx * cx + cy * cy + 1.0e-6f32)
+
+    let ring_phase = r * 12.0f32 - push.time * 1.5f32
+    let ring_wave = gpu_sin(ring_phase * 6.2831853f32)
+    let ring_fw = gpu_max(gpu_fwidth(ring_phase), 0.01f32)
+    let ring_aa = gpu_clamp(0.5f32 + ring_wave / (ring_fw * 4.0f32), 0.0f32, 1.0f32)
+
+    let gx = gpu_dpdx(u * 10.0f32)
+    let gy = gpu_dpdy(v * 10.0f32)
+    let grad_mag = gpu_clamp(gpu_sqrt(gx * gx + gy * gy) * 2.0f32, 0.0f32, 1.0f32)
+
+    // Warm copper / amber palette (v1)
+    let cr = gpu_clamp(0.76f32 + 0.20f32 * ring_aa + 0.03f32 * grad_mag, 0.0f32, 1.0f32)
+    let cg = gpu_clamp(0.30f32 + 0.14f32 * ring_aa, 0.0f32, 1.0f32)
+    let cb = gpu_clamp(0.10f32 + 0.06f32 * ring_aa, 0.0f32, 1.0f32)
+    [cr, cg, cb, 1.0f32]
+}
+
+// ---------------------------------------------------------------------------
+// 3. Workgroup shared memory + barrier + subgroup reduction compute shader
+// ---------------------------------------------------------------------------
+
+@compute(8, 1, 1)
+pub fn cs_wg_reduce(
+    push: ReducePush,
+    @builtin(global_id) gid: [u32; 3],
+    @builtin(local_id) lid: [u32; 3],
+) {
+    let lx = lid[0]
+    let scale = if push.scale > 0.0f32 { push.scale } else { 2.0f32 }
+    let lane_val = (lx + 1u32).to_f32() * scale
+
+    // Epoch 0: publish per-lane values into Workgroup shared memory
+    gpu_shared_store_f32(lx, lane_val)
+    gpu_workgroup_barrier()
+
+    // Epoch 1: subgroup non-uniform sum + symmetric shared-memory pair sum
+    let sg_sum = gpu_subgroup_add_f32(lane_val)
+    let pair = gpu_shared_load_f32(lx) + gpu_shared_load_f32(7u32 - lx)
+    gpu_shared_store_f32(lx + 8u32, pair)
+    gpu_shared_store_f32(lx + 16u32, sg_sum)
+    gpu_workgroup_barrier()
+
+    // Epoch 2: lane 0 computes full 8-lane workgroup total and writes BDA output
+    if lx == 0u32 {
+        let total = gpu_shared_load_f32(0u32)
+            + gpu_shared_load_f32(1u32)
+            + gpu_shared_load_f32(2u32)
+            + gpu_shared_load_f32(3u32)
+            + gpu_shared_load_f32(4u32)
+            + gpu_shared_load_f32(5u32)
+            + gpu_shared_load_f32(6u32)
+            + gpu_shared_load_f32(7u32)
+        gpu_shared_store_f32(0u32, total)
+        if push.count > 0u32 {
+            gpu_mut_slice_store_f32(push.out, gid[0], total)
+            if push.count > 1u32 {
+                gpu_mut_slice_store_f32(push.out, gid[0] + 1u32, sg_sum)
+            }
+        }
+    }
+}
