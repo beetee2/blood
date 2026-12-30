@@ -14,3 +14,4 @@ For people working on Blood itself. To learn or use the language, start with [`b
 | [`targets.md`](targets.md) | Supported `--target` values, outputs and status |
 | [`windows-bootstrap.md`](windows-bootstrap.md) | Building Blood on Windows |
 | [TLS audit onboarding](../pkg/tls/tls-audit-onboarding.md) | Reviewing `pkg/tls` and `std.crypto` |
+| [GPU and shader platform](design/gpu-platform.md) | Unified GPU runtime, [compiler-integrated shaders](design/gpu-shader-compiler.md), and [implementation plan](design/gpu-roadmap.md) |

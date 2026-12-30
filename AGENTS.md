@@ -9,12 +9,13 @@ Self-hosting systems language written in Blood (native host bindings where neede
 - **Style, naming, UI & build DSLs:** [Blood style guide](docs/blood-style.md) (packages, visibility, tests, [build DSLs](docs/blood-style.md#build-dsls-from-ordinary-functions), lint), [Blood Lexicon](docs/lexicon.md) (naming, folders), [native and terminal UI](docs/guide/ui.md).
 - **Visibility today:** write `pub` on exported items and exported `pub struct` fields, and `priv` on hidden items and fields; never leave new helpers bare. Before changing an existing `priv`, check the [planned visibility rules](docs/blood-style.md#visibility).
 - **Defaults & trust boundaries:** [docs/blood-defaults.md](docs/blood-defaults.md)
+- **GPU, Vulkan & Blood shaders:** [docs/design/gpu-platform.md](docs/design/gpu-platform.md) (unified API, Vulkan 1.3, agent observability), [docs/design/gpu-shader-compiler.md](docs/design/gpu-shader-compiler.md) (compiler shaders & SPIR-V), [docs/design/gpu-roadmap.md](docs/design/gpu-roadmap.md) (implementation slices)
 - **Profiling & speed:** [docs/guide/perf.md](docs/guide/perf.md)
 - **Releasing:** [docs/releasing.md](docs/releasing.md)
 - **Security:** [.github/SECURITY.md](.github/SECURITY.md)
 - **Open work:** GitHub Issues (`pain`, `debt`)
 - **Doc freshness:** query live symbols/docs via `blood map` / `blood show` (do not copy inventories into markdown); keep `AGENTS.md` <= 8 KiB, zero `file:line` refs or broken paths, and tag slim invariant docs `Status: normative` in lines 1-5.
-- **Package-local guides:** `compiler/llvm/AGENTS.md`, `pkg/ui/AGENTS.md`, `pkg/ui/linux/AGENTS.md`, `pkg/terminal/AGENTS.md`
+- **Package-local guides:** `compiler/llvm/AGENTS.md`, `pkg/gpu/AGENTS.md`, `pkg/ui/AGENTS.md`, `pkg/ui/linux/AGENTS.md`, `pkg/terminal/AGENTS.md`
 
 ## Workflow
 
