@@ -208,6 +208,7 @@ typedef VkResult (VKAPI_PTR *PFN_blood_vkCreateWaylandSurfaceKHR)(
     X(GetPhysicalDeviceProperties) \
     X(GetPhysicalDeviceProperties2) \
     X(GetPhysicalDeviceFeatures2) \
+    X(GetPhysicalDeviceFormatProperties) \
     X(GetPhysicalDeviceMemoryProperties) \
     X(GetPhysicalDeviceQueueFamilyProperties) \
     X(EnumerateDeviceExtensionProperties) \
@@ -348,6 +349,7 @@ typedef struct BloodVkTexture {
     VkImage               image;
     VkDeviceMemory        memory;
     VkImageView           view;
+    VkImageView           att_view;
     VkFormat              vk_format;
     VkImageAspectFlags    aspect;
     uint32_t              width;
@@ -442,6 +444,7 @@ typedef struct BloodVkDevice {
     bool             has_pipeline_stats;
     bool             has_fill_mode_non_solid;
     bool             has_anisotropy;
+    float            max_sampler_anisotropy;
     bool             has_swapchain_ext;
     bool             has_xcb_surface_ext;
     bool             has_wayland_surface_ext;
@@ -841,20 +844,50 @@ static void vk_memory_barrier(
     dev->vk.CmdPipelineBarrier2(cmd, &dep);
 }
 
-static void vk_transition_texture(
+static bool encoder_is_transfer_only(const BloodVkDevice *dev, const BloodVkEncoder *enc) {
+    return enc->queue_kind == BLOOD_VK_QUEUE_TRANSFER &&
+           dev->transfer_family != dev->gfx_family &&
+           dev->transfer_family != dev->compute_family;
+}
+
+static void vk_transition_texture_ex(
     BloodVkDevice *dev,
     VkCommandBuffer cmd,
     BloodVkTexture *tex,
     VkImageLayout new_layout,
     VkPipelineStageFlags2 dst_stage,
-    VkAccessFlags2 dst_access
+    VkAccessFlags2 dst_access,
+    bool transfer_only_queue
 ) {
     VkImageLayout old_layout = tex->layout;
     VkPipelineStageFlags2 src_stage = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
     VkAccessFlags2 src_access = VK_ACCESS_2_NONE;
     if (old_layout != VK_IMAGE_LAYOUT_UNDEFINED) {
-        src_stage = tex->last_stage ? tex->last_stage : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-        src_access = tex->last_access;
+        if (transfer_only_queue) {
+            const VkPipelineStageFlags2 xfer_stages =
+                VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT |
+                VK_PIPELINE_STAGE_2_TRANSFER_BIT |
+                VK_PIPELINE_STAGE_2_COPY_BIT |
+                VK_PIPELINE_STAGE_2_BLIT_BIT |
+                VK_PIPELINE_STAGE_2_CLEAR_BIT |
+                VK_PIPELINE_STAGE_2_RESOLVE_BIT |
+                VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT |
+                VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+            const VkAccessFlags2 xfer_access =
+                VK_ACCESS_2_TRANSFER_READ_BIT |
+                VK_ACCESS_2_TRANSFER_WRITE_BIT |
+                VK_ACCESS_2_MEMORY_READ_BIT |
+                VK_ACCESS_2_MEMORY_WRITE_BIT;
+            src_stage = (tex->last_stage & xfer_stages);
+            src_access = (tex->last_access & xfer_access);
+            if (src_stage == 0u) {
+                src_stage = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+                src_access = VK_ACCESS_2_NONE;
+            }
+        } else {
+            src_stage = tex->last_stage ? tex->last_stage : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+            src_access = tex->last_access;
+        }
     }
     VkImageMemoryBarrier2 imb = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
@@ -884,6 +917,17 @@ static void vk_transition_texture(
     tex->layout = new_layout;
     tex->last_stage = dst_stage;
     tex->last_access = dst_access;
+}
+
+static void vk_transition_texture(
+    BloodVkDevice *dev,
+    VkCommandBuffer cmd,
+    BloodVkTexture *tex,
+    VkImageLayout new_layout,
+    VkPipelineStageFlags2 dst_stage,
+    VkAccessFlags2 dst_access
+) {
+    vk_transition_texture_ex(dev, cmd, tex, new_layout, dst_stage, dst_access, false);
 }
 
 // ---------------------------------------------------------------------------
@@ -1349,6 +1393,7 @@ int32_t blood_vk_create_device(const BloodVkConfig *cfg, uint64_t *out_dev) {
     bool best_pipeline_stats = false;
     bool best_fill_non_solid = false;
     bool best_anisotropy = false;
+    float best_max_anisotropy = 1.0f;
     bool best_float16 = false;
     bool best_swapchain = false;
     bool best_vk_mem_model = false;
@@ -1439,6 +1484,7 @@ int32_t blood_vk_create_device(const BloodVkConfig *cfg, uint64_t *out_dev) {
             best_pipeline_stats = (f2.features.pipelineStatisticsQuery == VK_TRUE);
             best_fill_non_solid = (f2.features.fillModeNonSolid == VK_TRUE);
             best_anisotropy = (f2.features.samplerAnisotropy == VK_TRUE);
+            best_max_anisotropy = (p->limits.maxSamplerAnisotropy >= 1.0f) ? p->limits.maxSamplerAnisotropy : 1.0f;
             best_float16 = (f12.shaderFloat16 == VK_TRUE);
             best_vk_mem_model = (f12.vulkanMemoryModel == VK_TRUE);
             best_vk_mem_model_dev_scope = (f12.vulkanMemoryModelDeviceScope == VK_TRUE);
@@ -1507,6 +1553,7 @@ int32_t blood_vk_create_device(const BloodVkConfig *cfg, uint64_t *out_dev) {
     dev->has_pipeline_stats = best_pipeline_stats;
     dev->has_fill_mode_non_solid = best_fill_non_solid;
     dev->has_anisotropy = best_anisotropy;
+    dev->max_sampler_anisotropy = best_max_anisotropy;
     dev->has_swapchain_ext = best_swapchain;
     memcpy(dev->device_name, best_name, sizeof(dev->device_name));
     dev->vk.GetPhysicalDeviceMemoryProperties(best_pd, &dev->mem_props);
@@ -1722,6 +1769,7 @@ void blood_vk_destroy_device(uint64_t dev_h) {
     for (uint32_t i = 0u; i < dev->textures_cap; i++) {
         BloodVkTexture *t = &dev->textures[i];
         if (!t->alive) continue;
+        if (t->att_view != VK_NULL_HANDLE) dev->vk.DestroyImageView(dev->device, t->att_view, nullptr);
         if (t->view != VK_NULL_HANDLE) dev->vk.DestroyImageView(dev->device, t->view, nullptr);
         if (t->image != VK_NULL_HANDLE) dev->vk.DestroyImage(dev->device, t->image, nullptr);
         if (t->memory != VK_NULL_HANDLE) dev->vk.FreeMemory(dev->device, t->memory, nullptr);
@@ -2470,12 +2518,28 @@ int32_t blood_vk_create_texture(
         return err;
     }
 
+    VkImageView att_view = VK_NULL_HANDLE;
+    if (mip_levels > 1u && (usage & BLOOD_VK_TEX_RENDER_ATTACHMENT) != 0u) {
+        VkImageViewCreateInfo att_ci = ivci;
+        att_ci.subresourceRange.levelCount = 1u;
+        vr = dev->vk.CreateImageView(dev->device, &att_ci, nullptr, &att_view);
+        if (vr != VK_SUCCESS) {
+            dev->vk.DestroyImageView(dev->device, view, nullptr);
+            dev->vk.FreeMemory(dev->device, mem, nullptr);
+            dev->vk.DestroyImage(dev->device, img, nullptr);
+            int32_t err = map_vk_result(dev, vr, BLOOD_VK_ERR_OUT_OF_MEMORY);
+            pthread_mutex_unlock(&dev->mu);
+            return err;
+        }
+    }
+
     uint32_t sampled_slot = BLOOD_VK_INVALID_SLOT;
     uint32_t storage_slot = BLOOD_VK_INVALID_SLOT;
 
     if ((usage & BLOOD_VK_TEX_SAMPLED) != 0u) {
         sampled_slot = slot_pool_alloc(&dev->sampled_slots);
         if (sampled_slot == BLOOD_VK_INVALID_SLOT) {
+            if (att_view != VK_NULL_HANDLE) dev->vk.DestroyImageView(dev->device, att_view, nullptr);
             dev->vk.DestroyImageView(dev->device, view, nullptr);
             dev->vk.FreeMemory(dev->device, mem, nullptr);
             dev->vk.DestroyImage(dev->device, img, nullptr);
@@ -2503,6 +2567,7 @@ int32_t blood_vk_create_texture(
         storage_slot = slot_pool_alloc(&dev->storage_slots);
         if (storage_slot == BLOOD_VK_INVALID_SLOT) {
             slot_pool_free(&dev->sampled_slots, sampled_slot);
+            if (att_view != VK_NULL_HANDLE) dev->vk.DestroyImageView(dev->device, att_view, nullptr);
             dev->vk.DestroyImageView(dev->device, view, nullptr);
             dev->vk.FreeMemory(dev->device, mem, nullptr);
             dev->vk.DestroyImage(dev->device, img, nullptr);
@@ -2531,6 +2596,7 @@ int32_t blood_vk_create_texture(
     if (!ok) {
         slot_pool_free(&dev->sampled_slots, sampled_slot);
         slot_pool_free(&dev->storage_slots, storage_slot);
+        if (att_view != VK_NULL_HANDLE) dev->vk.DestroyImageView(dev->device, att_view, nullptr);
         dev->vk.DestroyImageView(dev->device, view, nullptr);
         dev->vk.FreeMemory(dev->device, mem, nullptr);
         dev->vk.DestroyImage(dev->device, img, nullptr);
@@ -2546,6 +2612,7 @@ int32_t blood_vk_create_texture(
         .image = img,
         .memory = mem,
         .view = view,
+        .att_view = att_view,
         .vk_format = vk_fmt,
         .aspect = aspect,
         .width = width,
@@ -2579,6 +2646,7 @@ void blood_vk_destroy_texture(uint64_t dev_h, uint64_t tex_handle) {
     if (rec) {
         slot_pool_free(&dev->sampled_slots, rec->sampled_slot);
         slot_pool_free(&dev->storage_slots, rec->storage_slot);
+        if (rec->att_view != VK_NULL_HANDLE) dev->vk.DestroyImageView(dev->device, rec->att_view, nullptr);
         if (rec->view != VK_NULL_HANDLE) dev->vk.DestroyImageView(dev->device, rec->view, nullptr);
         if (rec->image != VK_NULL_HANDLE) dev->vk.DestroyImage(dev->device, rec->image, nullptr);
         if (rec->memory != VK_NULL_HANDLE) dev->vk.FreeMemory(dev->device, rec->memory, nullptr);
@@ -2588,6 +2656,244 @@ void blood_vk_destroy_texture(uint64_t dev_h, uint64_t tex_handle) {
         rec->gen = g;
     }
     pthread_mutex_unlock(&dev->mu);
+}
+
+int32_t blood_vk_generate_mipmaps(uint64_t dev_h, uint64_t tex_handle) {
+    BloodVkDevice *dev = dev_from_u64(dev_h);
+    if (!dev) return BLOOD_VK_ERR_INVALID_HANDLE;
+
+    pthread_mutex_lock(&dev->mu);
+    if (dev->device_lost) {
+        pthread_mutex_unlock(&dev->mu);
+        return BLOOD_VK_ERR_DEVICE_LOST;
+    }
+    BloodVkTexture *tex = nullptr;
+    BLOOD_TABLE_LOOKUP(dev->textures, dev->textures_cap, tex_handle, tex);
+    if (!tex) {
+        pthread_mutex_unlock(&dev->mu);
+        return BLOOD_VK_ERR_INVALID_HANDLE;
+    }
+    if (tex->aspect != VK_IMAGE_ASPECT_COLOR_BIT || tex->samples != 1u ||
+        (tex->usage & BLOOD_VK_TEX_COPY_SRC) == 0u ||
+        (tex->usage & BLOOD_VK_TEX_COPY_DST) == 0u) {
+        pthread_mutex_unlock(&dev->mu);
+        return BLOOD_VK_ERR_INVALID_USAGE;
+    }
+    if (tex->mip_levels <= 1u) {
+        pthread_mutex_unlock(&dev->mu);
+        return BLOOD_VK_OK;
+    }
+
+    VkFormatProperties fprops = {0};
+    dev->vk.GetPhysicalDeviceFormatProperties(dev->phys_device, tex->vk_format, &fprops);
+    const VkFormatFeatureFlags need_blit = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
+    if ((fprops.optimalTilingFeatures & need_blit) != need_blit) {
+        pthread_mutex_unlock(&dev->mu);
+        return BLOOD_VK_ERR_CAPABILITY_UNSUPPORTED;
+    }
+    VkFilter filter = ((fprops.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0u)
+        ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+
+    VkCommandPoolCreateInfo cp_ci = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+        .flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT,
+        .queueFamilyIndex = dev->gfx_family,
+    };
+    VkCommandPool cpool = VK_NULL_HANDLE;
+    VkResult vr = dev->vk.CreateCommandPool(dev->device, &cp_ci, nullptr, &cpool);
+    if (vr != VK_SUCCESS) {
+        int32_t err = map_vk_result(dev, vr, BLOOD_VK_ERR_ENCODER_FAILED);
+        pthread_mutex_unlock(&dev->mu);
+        return err;
+    }
+    VkCommandBufferAllocateInfo cb_ai = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = cpool,
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        .commandBufferCount = 1u,
+    };
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    vr = dev->vk.AllocateCommandBuffers(dev->device, &cb_ai, &cb);
+    if (vr != VK_SUCCESS) {
+        dev->vk.DestroyCommandPool(dev->device, cpool, nullptr);
+        int32_t err = map_vk_result(dev, vr, BLOOD_VK_ERR_ENCODER_FAILED);
+        pthread_mutex_unlock(&dev->mu);
+        return err;
+    }
+
+    VkCommandBufferBeginInfo bi = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    };
+    vr = dev->vk.BeginCommandBuffer(cb, &bi);
+    if (vr != VK_SUCCESS) {
+        dev->vk.DestroyCommandPool(dev->device, cpool, nullptr);
+        int32_t err = map_vk_result(dev, vr, BLOOD_VK_ERR_ENCODER_FAILED);
+        pthread_mutex_unlock(&dev->mu);
+        return err;
+    }
+
+    VkImageLayout old_layout = tex->layout;
+    VkPipelineStageFlags2 src_stage = (old_layout == VK_IMAGE_LAYOUT_UNDEFINED)
+        ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT
+        : (tex->last_stage ? tex->last_stage : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+    VkAccessFlags2 src_access = (old_layout == VK_IMAGE_LAYOUT_UNDEFINED)
+        ? VK_ACCESS_2_NONE : tex->last_access;
+
+    VkImageLayout final_layout = ((tex->usage & BLOOD_VK_TEX_STORAGE) != 0u)
+        ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    VkAccessFlags2 final_access = ((tex->usage & BLOOD_VK_TEX_STORAGE) != 0u)
+        ? (VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT)
+        : VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+
+    // Transition mip 0 -> TRANSFER_SRC_OPTIMAL (preserving mip 0) and mips 1..N-1 -> TRANSFER_DST_OPTIMAL.
+    VkImageMemoryBarrier2 init_barriers[2] = {
+        {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = src_stage,
+            .srcAccessMask = src_access,
+            .dstStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT,
+            .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT,
+            .oldLayout = old_layout,
+            .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = tex->image,
+            .subresourceRange = { tex->aspect, 0u, 1u, 0u, 1u },
+        },
+        {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = src_stage,
+            .srcAccessMask = src_access,
+            .dstStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT,
+            .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+            .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = tex->image,
+            .subresourceRange = { tex->aspect, 1u, tex->mip_levels - 1u, 0u, 1u },
+        },
+    };
+    VkDependencyInfo init_dep = {
+        .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+        .imageMemoryBarrierCount = 2u,
+        .pImageMemoryBarriers = init_barriers,
+    };
+    dev->vk.CmdPipelineBarrier2(cb, &init_dep);
+
+    int32_t mip_w = (int32_t)tex->width;
+    int32_t mip_h = (int32_t)tex->height;
+    for (uint32_t i = 1u; i < tex->mip_levels; i++) {
+        int32_t next_w = (mip_w > 1) ? (mip_w / 2) : 1;
+        int32_t next_h = (mip_h > 1) ? (mip_h / 2) : 1;
+        VkImageBlit blit = {
+            .srcSubresource = { tex->aspect, i - 1u, 0u, 1u },
+            .srcOffsets = { { 0, 0, 0 }, { mip_w, mip_h, 1 } },
+            .dstSubresource = { tex->aspect, i, 0u, 1u },
+            .dstOffsets = { { 0, 0, 0 }, { next_w, next_h, 1 } },
+        };
+        dev->vk.CmdBlitImage(
+            cb,
+            tex->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            tex->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            1u, &blit, filter
+        );
+
+        bool is_last = (i + 1u == tex->mip_levels);
+        VkImageMemoryBarrier2 step_barriers[2] = {
+            {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                .srcStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT,
+                .srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT,
+                .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                .dstAccessMask = final_access,
+                .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                .newLayout = final_layout,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = tex->image,
+                .subresourceRange = { tex->aspect, i - 1u, 1u, 0u, 1u },
+            },
+            {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                .srcStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT,
+                .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                .dstStageMask = is_last ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_2_BLIT_BIT,
+                .dstAccessMask = is_last ? final_access : VK_ACCESS_2_TRANSFER_READ_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                .newLayout = is_last ? final_layout : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = tex->image,
+                .subresourceRange = { tex->aspect, i, 1u, 0u, 1u },
+            },
+        };
+        VkDependencyInfo step_dep = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .imageMemoryBarrierCount = 2u,
+            .pImageMemoryBarriers = step_barriers,
+        };
+        dev->vk.CmdPipelineBarrier2(cb, &step_dep);
+        mip_w = next_w;
+        mip_h = next_h;
+    }
+
+    vr = dev->vk.EndCommandBuffer(cb);
+    if (vr != VK_SUCCESS) {
+        dev->vk.DestroyCommandPool(dev->device, cpool, nullptr);
+        int32_t err = map_vk_result(dev, vr, BLOOD_VK_ERR_ENCODER_FAILED);
+        pthread_mutex_unlock(&dev->mu);
+        return err;
+    }
+
+    uint64_t wait_val = dev->next_timeline_value;
+    uint64_t sig_val = ++dev->next_timeline_value;
+    VkSemaphoreSubmitInfo wait_si = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+        .semaphore = dev->timeline_sem,
+        .value = wait_val,
+        .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+    };
+    VkSemaphoreSubmitInfo sig_si = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+        .semaphore = dev->timeline_sem,
+        .value = sig_val,
+        .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+    };
+    VkCommandBufferSubmitInfo cb_si = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+        .commandBuffer = cb,
+    };
+    VkSubmitInfo2 sub = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+        .waitSemaphoreInfoCount = (wait_val > 0u) ? 1u : 0u,
+        .pWaitSemaphoreInfos = (wait_val > 0u) ? &wait_si : nullptr,
+        .commandBufferInfoCount = 1u,
+        .pCommandBufferInfos = &cb_si,
+        .signalSemaphoreInfoCount = 1u,
+        .pSignalSemaphoreInfos = &sig_si,
+    };
+    vr = dev->vk.QueueSubmit2(dev->queues[BLOOD_VK_QUEUE_GRAPHICS], 1u, &sub, VK_NULL_HANDLE);
+    if (vr == VK_SUCCESS) {
+        VkSemaphoreWaitInfo wi = {
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+            .semaphoreCount = 1u,
+            .pSemaphores = &dev->timeline_sem,
+            .pValues = &sig_val,
+        };
+        vr = dev->vk.WaitSemaphores(dev->device, &wi, UINT64_MAX);
+    }
+
+    dev->vk.DestroyCommandPool(dev->device, cpool, nullptr);
+    if (vr == VK_SUCCESS) {
+        tex->layout = final_layout;
+        tex->last_stage = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        tex->last_access = final_access;
+    }
+    int32_t rc = map_vk_result(dev, vr, BLOOD_VK_ERR_SUBMIT_FAILED);
+    pthread_mutex_unlock(&dev->mu);
+    return rc;
 }
 
 int32_t blood_vk_create_sampler(
@@ -2606,6 +2912,9 @@ int32_t blood_vk_create_sampler(
         return BLOOD_VK_ERR_DEVICE_LOST;
     }
 
+    bool use_aniso = (desc->max_anisotropy > 1u && dev->has_anisotropy);
+    float max_aniso = (float)desc->max_anisotropy;
+    if (max_aniso > dev->max_sampler_anisotropy) max_aniso = dev->max_sampler_anisotropy;
     VkSamplerCreateInfo sci = {
         .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
         .magFilter = map_filter(desc->mag_filter),
@@ -2614,8 +2923,8 @@ int32_t blood_vk_create_sampler(
         .addressModeU = map_address_mode(desc->address_u),
         .addressModeV = map_address_mode(desc->address_v),
         .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-        .anisotropyEnable = (desc->max_anisotropy > 1u && dev->has_anisotropy) ? VK_TRUE : VK_FALSE,
-        .maxAnisotropy = (float)desc->max_anisotropy,
+        .anisotropyEnable = use_aniso ? VK_TRUE : VK_FALSE,
+        .maxAnisotropy = use_aniso ? max_aniso : 1.0f,
         .maxLod = VK_LOD_CLAMP_NONE,
     };
     VkSampler samp = VK_NULL_HANDLE;
@@ -3225,11 +3534,17 @@ int32_t blood_vk_copy_buffer(
     return BLOOD_VK_OK;
 }
 
-int32_t blood_vk_copy_buf_to_tex(
+static uint32_t mip_extent_dim(uint32_t base, uint32_t level) {
+    if (level >= 32u) return 1u;
+    uint32_t d = base >> level;
+    return d > 0u ? d : 1u;
+}
+
+int32_t blood_vk_copy_buf_to_tex_mip(
     uint64_t dev_h, uint64_t enc_h,
     uint64_t src_h, uint64_t src_off,
     uint32_t width, uint32_t height, uint32_t bpp, uint64_t aligned_bpr,
-    uint64_t dst_h
+    uint64_t dst_h, uint32_t mip_level
 ) {
     BloodVkDevice *dev = dev_from_u64(dev_h);
     if (!dev) return BLOOD_VK_ERR_INVALID_HANDLE;
@@ -3250,7 +3565,9 @@ int32_t blood_vk_copy_buf_to_tex(
         pthread_mutex_unlock(&dev->mu);
         return BLOOD_VK_ERR_INVALID_USAGE;
     }
-    if (width != dst->width || height != dst->height) {
+    if (mip_level >= dst->mip_levels ||
+        width != mip_extent_dim(dst->width, mip_level) ||
+        height != mip_extent_dim(dst->height, mip_level)) {
         pthread_mutex_unlock(&dev->mu);
         return BLOOD_VK_ERR_OUT_OF_BOUNDS;
     }
@@ -3260,9 +3577,10 @@ int32_t blood_vk_copy_buf_to_tex(
         return BLOOD_VK_ERR_OUT_OF_BOUNDS;
     }
 
-    vk_transition_texture(dev, enc->cmd, dst,
+    bool xfer_only = encoder_is_transfer_only(dev, enc);
+    vk_transition_texture_ex(dev, enc->cmd, dst,
         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-        VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, xfer_only);
 
     uint32_t row_texels = (uint32_t)(aligned_bpr / (uint64_t)bpp);
     VkBufferImageCopy reg = {
@@ -3271,7 +3589,7 @@ int32_t blood_vk_copy_buf_to_tex(
         .bufferImageHeight = 0u,
         .imageSubresource = {
             .aspectMask = dst->aspect,
-            .mipLevel = 0u,
+            .mipLevel = mip_level,
             .baseArrayLayer = 0u,
             .layerCount = 1u,
         },
@@ -3280,25 +3598,38 @@ int32_t blood_vk_copy_buf_to_tex(
     };
     dev->vk.CmdCopyBufferToImage(enc->cmd, src->buffer, dst->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &reg);
 
-    // Transition immediately to shader-ready layout if sampled/storage so bindless shaders need zero manual barriers
+    // Transition immediately to shader-ready layout if sampled/storage so bindless shaders need zero manual barriers.
+    // On dedicated Transfer-only queues, shader access flags are illegal; use NONE/NONE and rely on timeline semaphore sync.
     if ((dst->usage & BLOOD_VK_TEX_STORAGE) != 0u) {
-        vk_transition_texture(dev, enc->cmd, dst,
+        vk_transition_texture_ex(dev, enc->cmd, dst,
             VK_IMAGE_LAYOUT_GENERAL,
-            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+            xfer_only ? VK_PIPELINE_STAGE_2_NONE : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+            xfer_only ? VK_ACCESS_2_NONE : (VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT),
+            xfer_only);
     } else if ((dst->usage & BLOOD_VK_TEX_SAMPLED) != 0u) {
-        vk_transition_texture(dev, enc->cmd, dst,
+        vk_transition_texture_ex(dev, enc->cmd, dst,
             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+            xfer_only ? VK_PIPELINE_STAGE_2_NONE : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+            xfer_only ? VK_ACCESS_2_NONE : VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+            xfer_only);
     }
 
     pthread_mutex_unlock(&dev->mu);
     return BLOOD_VK_OK;
 }
 
-int32_t blood_vk_copy_tex_to_buf(
+int32_t blood_vk_copy_buf_to_tex(
     uint64_t dev_h, uint64_t enc_h,
-    uint64_t src_h,
+    uint64_t src_h, uint64_t src_off,
+    uint32_t width, uint32_t height, uint32_t bpp, uint64_t aligned_bpr,
+    uint64_t dst_h
+) {
+    return blood_vk_copy_buf_to_tex_mip(dev_h, enc_h, src_h, src_off, width, height, bpp, aligned_bpr, dst_h, 0u);
+}
+
+int32_t blood_vk_copy_tex_mip_to_buf(
+    uint64_t dev_h, uint64_t enc_h,
+    uint64_t src_h, uint32_t mip_level,
     uint64_t dst_h, uint64_t dst_off,
     uint32_t width, uint32_t height, uint32_t bpp, uint64_t aligned_bpr
 ) {
@@ -3321,7 +3652,9 @@ int32_t blood_vk_copy_tex_to_buf(
         pthread_mutex_unlock(&dev->mu);
         return BLOOD_VK_ERR_INVALID_USAGE;
     }
-    if (width != src->width || height != src->height) {
+    if (mip_level >= src->mip_levels ||
+        width != mip_extent_dim(src->width, mip_level) ||
+        height != mip_extent_dim(src->height, mip_level)) {
         pthread_mutex_unlock(&dev->mu);
         return BLOOD_VK_ERR_OUT_OF_BOUNDS;
     }
@@ -3331,9 +3664,10 @@ int32_t blood_vk_copy_tex_to_buf(
         return BLOOD_VK_ERR_OUT_OF_BOUNDS;
     }
 
-    vk_transition_texture(dev, enc->cmd, src,
+    bool xfer_only = encoder_is_transfer_only(dev, enc);
+    vk_transition_texture_ex(dev, enc->cmd, src,
         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-        VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+        VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT, xfer_only);
 
     uint32_t row_texels = (uint32_t)(aligned_bpr / (uint64_t)bpp);
     VkBufferImageCopy reg = {
@@ -3342,7 +3676,7 @@ int32_t blood_vk_copy_tex_to_buf(
         .bufferImageHeight = 0u,
         .imageSubresource = {
             .aspectMask = src->aspect,
-            .mipLevel = 0u,
+            .mipLevel = mip_level,
             .baseArrayLayer = 0u,
             .layerCount = 1u,
         },
@@ -3356,8 +3690,31 @@ int32_t blood_vk_copy_tex_to_buf(
         VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_HOST_BIT,
         VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_HOST_READ_BIT);
 
+    if ((src->usage & BLOOD_VK_TEX_STORAGE) != 0u) {
+        vk_transition_texture_ex(dev, enc->cmd, src,
+            VK_IMAGE_LAYOUT_GENERAL,
+            xfer_only ? VK_PIPELINE_STAGE_2_NONE : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+            xfer_only ? VK_ACCESS_2_NONE : (VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT),
+            xfer_only);
+    } else if ((src->usage & BLOOD_VK_TEX_SAMPLED) != 0u) {
+        vk_transition_texture_ex(dev, enc->cmd, src,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            xfer_only ? VK_PIPELINE_STAGE_2_NONE : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+            xfer_only ? VK_ACCESS_2_NONE : VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+            xfer_only);
+    }
+
     pthread_mutex_unlock(&dev->mu);
     return BLOOD_VK_OK;
+}
+
+int32_t blood_vk_copy_tex_to_buf(
+    uint64_t dev_h, uint64_t enc_h,
+    uint64_t src_h,
+    uint64_t dst_h, uint64_t dst_off,
+    uint32_t width, uint32_t height, uint32_t bpp, uint64_t aligned_bpr
+) {
+    return blood_vk_copy_tex_mip_to_buf(dev_h, enc_h, src_h, 0u, dst_h, dst_off, width, height, bpp, aligned_bpr);
 }
 
 int32_t blood_vk_finish_encoder(uint64_t dev_h, uint64_t enc_h, uint64_t *out_cmd) {
@@ -3649,7 +4006,7 @@ int32_t blood_vk_begin_render(
 
     VkRenderingAttachmentInfo color_att = {
         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-        .imageView = color->view,
+        .imageView = (color->att_view != VK_NULL_HANDLE) ? color->att_view : color->view,
         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
         .loadOp = map_load_op(desc->load_op),
         .storeOp = map_store_op(desc->store_op),
@@ -3659,7 +4016,7 @@ int32_t blood_vk_begin_render(
     if (depth) {
         depth_att = (VkRenderingAttachmentInfo){
             .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-            .imageView = depth->view,
+            .imageView = (depth->att_view != VK_NULL_HANDLE) ? depth->att_view : depth->view,
             .imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
             .loadOp = map_load_op(desc->depth_load_op),
             .storeOp = map_store_op(desc->depth_store_op),
@@ -4003,6 +4360,19 @@ int32_t blood_vk_end_render(uint64_t dev_h, uint64_t enc_h) {
             vk_transition_texture(dev, enc->cmd, color,
                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                 VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        }
+    }
+    if (enc->render_depth_handle != 0u) {
+        BloodVkTexture *depth = nullptr;
+        BLOOD_TABLE_LOOKUP(dev->textures, dev->textures_cap, enc->render_depth_handle, depth);
+        if (depth) {
+            depth->last_stage = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+            depth->last_access = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+            if ((depth->usage & BLOOD_VK_TEX_SAMPLED) != 0u) {
+                vk_transition_texture(dev, enc->cmd, depth,
+                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+            }
         }
     }
 

@@ -982,7 +982,7 @@ test "DriverToken isolates all 10 handle kinds, native-vs-sim issuer bits, and f
     assert (t1.issuer() & SIM_ISSUER_TAG) == 0u64 && (t2.issuer() & SIM_ISSUER_TAG) == 0u64
     assert (tsim.issuer() & SIM_ISSUER_TAG) != 0u64 && tsim.issuer() != t1.issuer()
 
-    let f1 = t1.make_fence(1u64, 42u64)
+    let f1 = t1.new_fence(1u64, 42u64)
     assert t1.fence_parts(f1) == .Some((1u64, 42u64))
     assert t2.fence_parts(f1) is .None && tsim.fence_parts(f1) is .None
 
@@ -1034,4 +1034,106 @@ test "DriverToken isolates all 10 handle kinds, native-vs-sim issuer bits, and f
     t1.retire()
     t2.retire()
     tsim.retire()
+}
+
+// =========================================================================
+// Output Target Census, ClipBounds & Failure Capsule JSON builders
+// =========================================================================
+
+test "TargetCensus, ClipBounds, infer_verified_cause, and CapsuleInput JSON builders" {
+    // RGBA8 census: 1 transparent black, 1 opaque black, 1 pure red, 1 pure white
+    let rgba8: [u8; 16] = [
+        0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 255u8,
+        255u8, 0u8, 0u8, 255u8,
+        255u8, 255u8, 255u8, 255u8,
+    ]
+    let c8 = compute_rgba8_census(rgba8)
+    assert c8.total_pixels == 4u64
+    assert c8.nonzero_pixels == 2u64
+    assert c8.zero_alpha_pixels == 1u64
+    assert c8.nan_or_inf_pixels == 0u64
+    assert c8.min_luma == 0.0f32 && c8.max_luma > 0.99f32
+
+    // RGBA32F census with NaN detection
+    let f32b = std.bytes.Bytes.with_capacity(32u64)
+    // Pixel 0: (0.5, 0.5, 0.5, 1.0)
+    f32b.push_u32_le(std.f32.to_bits(0.5f32))
+    f32b.push_u32_le(std.f32.to_bits(0.5f32))
+    f32b.push_u32_le(std.f32.to_bits(0.5f32))
+    f32b.push_u32_le(std.f32.to_bits(1.0f32))
+    // Pixel 1: (NaN, 0.0, 0.0, 1.0)
+    f32b.push_u32_le(0x7FC0_0000u32)
+    f32b.push_u32_le(0u32)
+    f32b.push_u32_le(0u32)
+    f32b.push_u32_le(std.f32.to_bits(1.0f32))
+    let c32 = compute_rgba32f_census(f32b.view_of())
+    assert c32.total_pixels == 2u64
+    assert c32.nonzero_pixels == 1u64
+    assert c32.nan_or_inf_pixels == 1u64
+
+    // ClipBounds: behind camera vs outside frustum vs inside frustum
+    let behind = compute_clip_bounds([[0.0f32, 0.5f32, 0.5f32, -2.0f32], [-0.5f32, -0.5f32, 0.5f32, -2.0f32], [0.5f32, -0.5f32, 0.5f32, -1.0f32]])
+    assert behind.all_behind_camera && behind.all_outside_frustum && behind.max_w == -1.0f32
+
+    let outside = compute_clip_bounds([[2.0f32, 0.0f32, 0.5f32, 1.0f32], [3.0f32, 0.5f32, 0.5f32, 1.0f32], [2.5f32, -0.5f32, 0.5f32, 1.0f32]])
+    assert !outside.all_behind_camera && outside.all_outside_frustum
+
+    let inside = compute_clip_bounds([[0.0f32, 0.5f32, 0.5f32, 1.0f32], [-0.5f32, -0.5f32, 0.5f32, 1.0f32], [0.5f32, -0.5f32, 0.5f32, 1.0f32]])
+    assert !inside.all_behind_camera && !inside.all_outside_frustum
+
+    let zero_facts = ObservedFacts {}
+    assert infer_verified_cause(zero_facts, ReplayProbes { cull_none_visible_samples: 10u64 }, inside) == "backface_culled"
+    assert infer_verified_cause(zero_facts, ReplayProbes { depth_always_visible_samples: 10u64 }, inside) == "depth_rejected"
+    assert infer_verified_cause(zero_facts, ReplayProbes { solid_color_visible_samples: 10u64 }, inside) == "constant_black_or_zero_alpha"
+    assert infer_verified_cause(zero_facts, ReplayProbes {}, behind) == "behind_camera"
+    assert infer_verified_cause(zero_facts, ReplayProbes {}, outside) == "outside_frustum"
+
+    let cap_path = capsule_dir_path("pbr test/1", 7u64, 3u32)
+    assert cap_path == "target/gpu-capsules/pbr-test-1-frame-0007-draw-0003"
+
+    let cap_in = CapsuleInput {
+        test_name: "backface"
+        device_name: "sim"
+        diagnostic: ReplayDiagnostic {
+            frame: 1u64
+            pass: "geometry"
+            draw: 0u32
+            shader: "tri.blood"
+            observed_facts: zero_facts
+            replay_probes: ReplayProbes { cull_none_visible_samples: 120u64 }
+            verified_cause: "backface_culled"
+            replay_capsule: cap_path
+        }
+        census: c8
+        clip_bounds: inside
+        pipeline: RenderPipelineDesc { color_format: .Rgba8Unorm, depth_format: .Some(.Depth32Float), cull: .Back, depth_write: true, depth_compare: .GreaterEqual }
+        barriers: [Sync2Barrier {
+            resource_id: 1u64
+            is_image: true
+            src_stages: STAGE_TRANSFER
+            dst_stages: STAGE_FRAGMENT
+            src_access: ACCESS_TRANSFER_WRITE
+            dst_access: ACCESS_SHADER_READ
+            old_layout: .TransferDst
+            new_layout: .ShaderReadOnly
+            src_queue: .Transfer
+            dst_queue: .Graphics
+            is_queue_handoff: true
+        }]
+        vertex_count: 3u32
+    }
+    let m_json = cap_in.manifest_json()
+    let d_json = cap_in.diagnostic_json()
+    let b_json = cap_in.barriers_json()
+    let p_json = cap_in.pipeline_json()
+    assert (try std.json.Value.parse(m_json)) is .Ok(_)
+    assert (try std.json.Value.parse(d_json)) is .Ok(_)
+    assert (try std.json.Value.parse(b_json)) is .Ok(_)
+    assert (try std.json.Value.parse(p_json)) is .Ok(_)
+    assert d_json.contains("\"verified_cause\":\"backface_culled\"")
+    assert b_json.contains("\"is_queue_handoff\":true")
+    assert p_json.contains("\"depth_compare\":\"greater_equal\"")
+    let cmd_b = cap_in.commands_bytes()
+    assert cmd_b.len() == 40u64 && cmd_b[0u64] == 'B' && cmd_b[1u64] == 'G' && cmd_b[2u64] == 'P' && cmd_b[3u64] == 'U'
 }

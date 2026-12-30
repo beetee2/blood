@@ -186,6 +186,7 @@ pub shareable extern service Sys {
         mut out_handle: u64, mut out_sampled_slot: u32, mut out_storage_slot: u32,
     ) -> i32 = "blood_vk_create_texture"
     priv fn destroy_texture(dev: u64, tex: u64) = "blood_vk_destroy_texture"
+    priv fn generate_mipmaps(dev: u64, tex: u64) -> i32 = "blood_vk_generate_mipmaps"
 
     priv fn create_sampler(dev: u64, mut desc: RawSamplerDesc, mut out_handle: u64, mut out_slot: u32) -> i32 = "blood_vk_create_sampler"
     priv fn destroy_sampler(dev: u64, samp: u64) = "blood_vk_destroy_sampler"
@@ -213,10 +214,18 @@ pub shareable extern service Sys {
         dev: u64, enc: u64, src: u64, src_off: u64,
         width: u32, height: u32, bpp: u32, aligned_bpr: u64, dst_tex: u64,
     ) -> i32 = "blood_vk_copy_buf_to_tex"
+    priv fn copy_buf_to_tex_mip(
+        dev: u64, enc: u64, src: u64, src_off: u64,
+        width: u32, height: u32, bpp: u32, aligned_bpr: u64, dst_tex: u64, mip_level: u32,
+    ) -> i32 = "blood_vk_copy_buf_to_tex_mip"
     priv fn copy_tex_to_buf(
         dev: u64, enc: u64, src_tex: u64, dst: u64, dst_off: u64,
         width: u32, height: u32, bpp: u32, aligned_bpr: u64,
     ) -> i32 = "blood_vk_copy_tex_to_buf"
+    priv fn copy_tex_mip_to_buf(
+        dev: u64, enc: u64, src_tex: u64, mip_level: u32, dst: u64, dst_off: u64,
+        width: u32, height: u32, bpp: u32, aligned_bpr: u64,
+    ) -> i32 = "blood_vk_copy_tex_mip_to_buf"
     priv fn finish_encoder(dev: u64, enc: u64, mut out_cmd: u64) -> i32 = "blood_vk_finish_encoder"
     priv fn discard_encoder(dev: u64, enc: u64) = "blood_vk_discard_encoder"
     priv fn discard_commands(dev: u64, cmd: u64) = "blood_vk_discard_commands"
@@ -446,6 +455,9 @@ pub service Control {
     fn fault_buffer_addr() -> u64
     fn reset_fault_buffer() fails { gpu.Error }
     fn read_fault_buffer() -> gpu.FaultBufferHeader fails { gpu.Error }
+    fn generate_mipmaps(tex: gpu.Texture) fails { gpu.Error }
+    fn copy_buf_to_tex_mip(mut e: gpu.Encoder, src: gpu.Buffer, src_off: u64, layout: gpu.RowLayout, dst: gpu.Texture, mip_level: u32) fails { gpu.Error }
+    fn copy_tex_mip_to_buf(mut e: gpu.Encoder, src: gpu.Texture, mip_level: u32, dst: gpu.Buffer, dst_off: u64, layout: gpu.RowLayout) fails { gpu.Error }
     fn create_window(title: str, width: u32, height: u32) -> Window fails { gpu.Error }
     fn poll_window(win: Window) -> bool
     fn present_texture(win: Window, tex: gpu.Texture) fails { gpu.Error }
@@ -525,6 +537,45 @@ pub layer Gpu.Vulkan(config: Config): gpu.Gpu, Control needs { Sys } fails { gpu
                 _pad: raw.primary._pad
             }
         }
+    }
+
+    fn generate_mipmaps(tex: gpu.Texture) fails { gpu.Error } {
+        let .Some(traw) = sess.tok.borrow_texture(tex) else { fail .InvalidHandle }
+        vk_check(Sys.generate_mipmaps(sess.dev, traw))?
+    }
+
+    fn copy_buf_to_tex_mip(
+        mut e: gpu.Encoder,
+        src: gpu.Buffer,
+        src_off: u64,
+        layout: gpu.RowLayout,
+        dst: gpu.Texture,
+        mip_level: u32,
+    ) fails { gpu.Error } {
+        let .Some((eraw, _)) = sess.tok.borrow_encoder(e) else { fail .InvalidHandle }
+        let .Some(sraw) = sess.tok.borrow_buffer(src) else { fail .InvalidHandle }
+        let .Some(traw) = sess.tok.borrow_texture(dst) else { fail .InvalidHandle }
+        vk_check(Sys.copy_buf_to_tex_mip(
+            sess.dev, eraw, sraw, src_off,
+            layout.width(), layout.height(), layout.bytes_per_pixel(), layout.aligned_bpr(), traw, mip_level,
+        ))?
+    }
+
+    fn copy_tex_mip_to_buf(
+        mut e: gpu.Encoder,
+        src: gpu.Texture,
+        mip_level: u32,
+        dst: gpu.Buffer,
+        dst_off: u64,
+        layout: gpu.RowLayout,
+    ) fails { gpu.Error } {
+        let .Some((eraw, _)) = sess.tok.borrow_encoder(e) else { fail .InvalidHandle }
+        let .Some(traw) = sess.tok.borrow_texture(src) else { fail .InvalidHandle }
+        let .Some(draw) = sess.tok.borrow_buffer(dst) else { fail .InvalidHandle }
+        vk_check(Sys.copy_tex_mip_to_buf(
+            sess.dev, eraw, traw, mip_level, draw, dst_off,
+            layout.width(), layout.height(), layout.bytes_per_pixel(), layout.aligned_bpr(),
+        ))?
     }
 
     fn create_window(title: str, width: u32, height: u32) -> Window fails { gpu.Error } {
@@ -943,7 +994,7 @@ pub layer Gpu.Vulkan(config: Config): gpu.Gpu, Control needs { Sys } fails { gpu
             }
             vk_check(Sys.submit(sess.dev, raw, heap_waits.view_of(), mut serial))?
         }
-        sess.tok.make_fence(Sys.device_gen(sess.dev), serial)
+        sess.tok.new_fence(Sys.device_gen(sess.dev), serial)
     }
 
     fn poll_fence(fence: gpu.Fence) -> bool {
@@ -1004,6 +1055,67 @@ pub fn read_texture_rgba8(tex: gpu.Texture) -> Vec<u8> needs { gpu.Gpu } fails {
     let enc = gpu.Gpu.begin_encoder(.Graphics)?
     let copy_res: Result<(), gpu.Error> = try {
         gpu.Gpu.copy_tex_to_buf(mut enc, tex, staging, 0u64, layout)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    match copy_res {
+        .Ok(()) => ()
+        .Err(e) => {
+            gpu.Gpu.discard_encoder(move enc)
+            fail e
+        }
+    }
+    let cmd = gpu.Gpu.finish(move enc)?
+    let fence = gpu.Gpu.submit(move cmd, [])?
+    gpu.Gpu.wait_fence(fence)?
+
+    let raw_bytes: Vec<u8> = Vec.filled<u8>(layout.total_bytes(), 0u8)
+    let _ = gpu.Gpu.read_buffer(staging, 0u64, mut raw_bytes.view_of_mut())?
+
+    let tight_len = layout.tight_bytes()
+    let out: Vec<u8> = Vec.filled<u8>(tight_len, 0u8)
+    let copied = gpu.copy_rows(
+        mut out.view_of_mut(), layout.tight_bpr(),
+        raw_bytes.view_of(), layout.aligned_bpr(),
+        layout.tight_bpr(), h,
+    )
+    if !copied { fail .OutOfBounds }
+
+    if is_bgra {
+        let i: u64 = 0u64
+        while i < tight_len {
+            let b = out[i]
+            out[i] = out[i + 2u64]
+            out[i + 2u64] = b
+            i += 4u64
+        }
+    }
+    out
+}
+
+/// Reads back one mip level of an 8-bit 4-channel color texture into tightly packed top-down RGBA8.
+pub fn read_texture_mip_rgba8(tex: gpu.Texture, mip_level: u32) -> Vec<u8> needs { gpu.Gpu, Control } fails { gpu.Error } {
+    let fmt = tex.format()
+    let is_bgra = fmt is .Bgra8Unorm | .Bgra8UnormSrgb
+    let is_rgba = fmt is .Rgba8Unorm | .Rgba8UnormSrgb
+    if !is_rgba && !is_bgra { fail .InvalidUsage }
+    if !tex.usage().has(gpu.TEX_COPY_SRC) { fail .InvalidUsage }
+    if mip_level >= tex.mip_levels() { fail .OutOfBounds }
+
+    let w_raw = if mip_level >= 32u32 { 1u32 } else { tex.width() >> mip_level }
+    let h_raw = if mip_level >= 32u32 { 1u32 } else { tex.height() >> mip_level }
+    let w = if w_raw > 0u32 { w_raw } else { 1u32 }
+    let h = if h_raw > 0u32 { h_raw } else { 1u32 }
+    let .Some(layout) = gpu.RowLayout.new(w, h, 4u32, gpu.WEBGPU_ROW_ALIGN) else { fail .InvalidDesc }
+    let staging = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: layout.total_bytes()
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_COPY_DST | gpu.BUF_MAP_READ)
+        memory: .HostReadback
+    })?
+    defer gpu.Gpu.destroy_buffer(move staging)
+
+    let enc = gpu.Gpu.begin_encoder(.Graphics)?
+    let copy_res: Result<(), gpu.Error> = try {
+        Control.copy_tex_mip_to_buf(mut enc, tex, mip_level, staging, 0u64, layout)?
         .Ok(())
     } catch { e => .Err(e) }
     match copy_res {

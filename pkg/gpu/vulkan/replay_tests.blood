@@ -1,0 +1,949 @@
+/// Live Vulkan 1.3 tests for Slice 2 Track 2A on BOTH discrete GPU (`prefer_software: false`)
+/// and Mesa `llvmpipe` (`prefer_software: true`) under `VK_LAYER_KHRONOS_validation`:
+///
+/// 1. Right-handed CCW winding under negative-height Vulkan viewport (`CullMode.Back` vs `CullMode.Front`).
+/// 2. Reverse-Z `Depth32Float` occlusion (`depth_clear = 0.0`, `CompareOp.GreaterEqual`, both draw orders).
+/// 3. Mipmap generation (`Control.generate_mipmaps`) + multi-mip readback + bindless `Tex2d`/`SamplerId` sampling.
+/// 4. 4-probe Active Diagnostic Hypothesis Replay + self-contained failure capsules + repeated-run
+///    determinism across all 4 broken-draw cases (`backface_culled`, `behind_camera`, `depth_rejected`,
+///    `constant_black_or_zero_alpha`).
+/// 5. Compile-fail typechecker refusals for `Color<Srgb>` in linear lighting/`premul`, reversed
+///    `Transform<View, Clip>.then(Transform<World, View>)`, and `Normal<Model>` in `map_dir`.
+namespace gpu.vulkan
+
+// Validated SPIR-V 1.6 vertex shader (`spirv-val --target-env vulkan1.3`):
+// Push constants (64 B): `{ vec4 v0, vec4 v1, vec4 v2, vec4 color }`.
+priv const RTEST_TRI_VERT_SPV: [u32; 404] = [
+    0x07230203u32, 0x00010600u32, 0x0008000Bu32, 0x00000036u32, 0x00000000u32, 0x00020011u32, 0x00000001u32, 0x0006000Bu32,
+    0x00000001u32, 0x4C534C47u32, 0x6474732Eu32, 0x3035342Eu32, 0x00000000u32, 0x0003000Eu32, 0x00000000u32, 0x00000001u32,
+    0x0009000Fu32, 0x00000000u32, 0x00000004u32, 0x6E69616Du32, 0x00000000u32, 0x0000000Cu32, 0x00000016u32, 0x0000002Eu32,
+    0x00000032u32, 0x00030003u32, 0x00000002u32, 0x000001CCu32, 0x00040005u32, 0x00000004u32, 0x6E69616Du32, 0x00000000u32,
+    0x00030005u32, 0x00000009u32, 0x00736F70u32, 0x00060005u32, 0x0000000Cu32, 0x565F6C67u32, 0x65747265u32, 0x646E4978u32,
+    0x00007865u32, 0x00040005u32, 0x00000014u32, 0x68737550u32, 0x00000000u32, 0x00040006u32, 0x00000014u32, 0x00000000u32,
+    0x00003076u32, 0x00040006u32, 0x00000014u32, 0x00000001u32, 0x00003176u32, 0x00040006u32, 0x00000014u32, 0x00000002u32,
+    0x00003276u32, 0x00050006u32, 0x00000014u32, 0x00000003u32, 0x6F6C6F63u32, 0x00000072u32, 0x00030005u32, 0x00000016u32,
+    0x00006370u32, 0x00060005u32, 0x0000002Cu32, 0x505F6C67u32, 0x65567265u32, 0x78657472u32, 0x00000000u32, 0x00060006u32,
+    0x0000002Cu32, 0x00000000u32, 0x505F6C67u32, 0x7469736Fu32, 0x006E6F69u32, 0x00070006u32, 0x0000002Cu32, 0x00000001u32,
+    0x505F6C67u32, 0x746E696Fu32, 0x657A6953u32, 0x00000000u32, 0x00070006u32, 0x0000002Cu32, 0x00000002u32, 0x435F6C67u32,
+    0x4470696Cu32, 0x61747369u32, 0x0065636Eu32, 0x00070006u32, 0x0000002Cu32, 0x00000003u32, 0x435F6C67u32, 0x446C6C75u32,
+    0x61747369u32, 0x0065636Eu32, 0x00030005u32, 0x0000002Eu32, 0x00000000u32, 0x00040005u32, 0x00000032u32, 0x6F635F76u32,
+    0x00726F6Cu32, 0x00040047u32, 0x0000000Cu32, 0x0000000Bu32, 0x0000002Au32, 0x00030047u32, 0x00000014u32, 0x00000002u32,
+    0x00050048u32, 0x00000014u32, 0x00000000u32, 0x00000023u32, 0x00000000u32, 0x00050048u32, 0x00000014u32, 0x00000001u32,
+    0x00000023u32, 0x00000010u32, 0x00050048u32, 0x00000014u32, 0x00000002u32, 0x00000023u32, 0x00000020u32, 0x00050048u32,
+    0x00000014u32, 0x00000003u32, 0x00000023u32, 0x00000030u32, 0x00030047u32, 0x0000002Cu32, 0x00000002u32, 0x00050048u32,
+    0x0000002Cu32, 0x00000000u32, 0x0000000Bu32, 0x00000000u32, 0x00050048u32, 0x0000002Cu32, 0x00000001u32, 0x0000000Bu32,
+    0x00000001u32, 0x00050048u32, 0x0000002Cu32, 0x00000002u32, 0x0000000Bu32, 0x00000003u32, 0x00050048u32, 0x0000002Cu32,
+    0x00000003u32, 0x0000000Bu32, 0x00000004u32, 0x00040047u32, 0x00000032u32, 0x0000001Eu32, 0x00000000u32, 0x00020013u32,
+    0x00000002u32, 0x00030021u32, 0x00000003u32, 0x00000002u32, 0x00030016u32, 0x00000006u32, 0x00000020u32, 0x00040017u32,
+    0x00000007u32, 0x00000006u32, 0x00000004u32, 0x00040020u32, 0x00000008u32, 0x00000007u32, 0x00000007u32, 0x00040015u32,
+    0x0000000Au32, 0x00000020u32, 0x00000001u32, 0x00040020u32, 0x0000000Bu32, 0x00000001u32, 0x0000000Au32, 0x0004003Bu32,
+    0x0000000Bu32, 0x0000000Cu32, 0x00000001u32, 0x0004002Bu32, 0x0000000Au32, 0x0000000Eu32, 0x00000000u32, 0x00020014u32,
+    0x0000000Fu32, 0x0006001Eu32, 0x00000014u32, 0x00000007u32, 0x00000007u32, 0x00000007u32, 0x00000007u32, 0x00040020u32,
+    0x00000015u32, 0x00000009u32, 0x00000014u32, 0x0004003Bu32, 0x00000015u32, 0x00000016u32, 0x00000009u32, 0x00040020u32,
+    0x00000017u32, 0x00000009u32, 0x00000007u32, 0x0004002Bu32, 0x0000000Au32, 0x0000001Cu32, 0x00000001u32, 0x0004002Bu32,
+    0x0000000Au32, 0x00000024u32, 0x00000002u32, 0x00040015u32, 0x00000029u32, 0x00000020u32, 0x00000000u32, 0x0004002Bu32,
+    0x00000029u32, 0x0000002Au32, 0x00000001u32, 0x0004001Cu32, 0x0000002Bu32, 0x00000006u32, 0x0000002Au32, 0x0006001Eu32,
+    0x0000002Cu32, 0x00000007u32, 0x00000006u32, 0x0000002Bu32, 0x0000002Bu32, 0x00040020u32, 0x0000002Du32, 0x00000003u32,
+    0x0000002Cu32, 0x0004003Bu32, 0x0000002Du32, 0x0000002Eu32, 0x00000003u32, 0x00040020u32, 0x00000030u32, 0x00000003u32,
+    0x00000007u32, 0x0004003Bu32, 0x00000030u32, 0x00000032u32, 0x00000003u32, 0x0004002Bu32, 0x0000000Au32, 0x00000033u32,
+    0x00000003u32, 0x00050036u32, 0x00000002u32, 0x00000004u32, 0x00000000u32, 0x00000003u32, 0x000200F8u32, 0x00000005u32,
+    0x0004003Bu32, 0x00000008u32, 0x00000009u32, 0x00000007u32, 0x0004003Bu32, 0x00000008u32, 0x00000011u32, 0x00000007u32,
+    0x0004003Bu32, 0x00000008u32, 0x0000001Eu32, 0x00000007u32, 0x0004003Du32, 0x0000000Au32, 0x0000000Du32, 0x0000000Cu32,
+    0x000500AAu32, 0x0000000Fu32, 0x00000010u32, 0x0000000Du32, 0x0000000Eu32, 0x000300F7u32, 0x00000013u32, 0x00000000u32,
+    0x000400FAu32, 0x00000010u32, 0x00000012u32, 0x0000001Au32, 0x000200F8u32, 0x00000012u32, 0x00050041u32, 0x00000017u32,
+    0x00000018u32, 0x00000016u32, 0x0000000Eu32, 0x0004003Du32, 0x00000007u32, 0x00000019u32, 0x00000018u32, 0x0003003Eu32,
+    0x00000011u32, 0x00000019u32, 0x000200F9u32, 0x00000013u32, 0x000200F8u32, 0x0000001Au32, 0x0004003Du32, 0x0000000Au32,
+    0x0000001Bu32, 0x0000000Cu32, 0x000500AAu32, 0x0000000Fu32, 0x0000001Du32, 0x0000001Bu32, 0x0000001Cu32, 0x000300F7u32,
+    0x00000020u32, 0x00000000u32, 0x000400FAu32, 0x0000001Du32, 0x0000001Fu32, 0x00000023u32, 0x000200F8u32, 0x0000001Fu32,
+    0x00050041u32, 0x00000017u32, 0x00000021u32, 0x00000016u32, 0x0000001Cu32, 0x0004003Du32, 0x00000007u32, 0x00000022u32,
+    0x00000021u32, 0x0003003Eu32, 0x0000001Eu32, 0x00000022u32, 0x000200F9u32, 0x00000020u32, 0x000200F8u32, 0x00000023u32,
+    0x00050041u32, 0x00000017u32, 0x00000025u32, 0x00000016u32, 0x00000024u32, 0x0004003Du32, 0x00000007u32, 0x00000026u32,
+    0x00000025u32, 0x0003003Eu32, 0x0000001Eu32, 0x00000026u32, 0x000200F9u32, 0x00000020u32, 0x000200F8u32, 0x00000020u32,
+    0x0004003Du32, 0x00000007u32, 0x00000027u32, 0x0000001Eu32, 0x0003003Eu32, 0x00000011u32, 0x00000027u32, 0x000200F9u32,
+    0x00000013u32, 0x000200F8u32, 0x00000013u32, 0x0004003Du32, 0x00000007u32, 0x00000028u32, 0x00000011u32, 0x0003003Eu32,
+    0x00000009u32, 0x00000028u32, 0x0004003Du32, 0x00000007u32, 0x0000002Fu32, 0x00000009u32, 0x00050041u32, 0x00000030u32,
+    0x00000031u32, 0x0000002Eu32, 0x0000000Eu32, 0x0003003Eu32, 0x00000031u32, 0x0000002Fu32, 0x00050041u32, 0x00000017u32,
+    0x00000034u32, 0x00000016u32, 0x00000033u32, 0x0004003Du32, 0x00000007u32, 0x00000035u32, 0x00000034u32, 0x0003003Eu32,
+    0x00000032u32, 0x00000035u32, 0x000100FDu32, 0x00010038u32,
+]
+
+// Validated SPIR-V 1.6 pass-through color fragment shader (`out_color = v_color`).
+priv const RTEST_COLOR_FRAG_SPV: [u32; 94] = [
+    0x07230203u32, 0x00010600u32, 0x0008000Bu32, 0x0000000Du32, 0x00000000u32, 0x00020011u32, 0x00000001u32, 0x0006000Bu32,
+    0x00000001u32, 0x4C534C47u32, 0x6474732Eu32, 0x3035342Eu32, 0x00000000u32, 0x0003000Eu32, 0x00000000u32, 0x00000001u32,
+    0x0007000Fu32, 0x00000004u32, 0x00000004u32, 0x6E69616Du32, 0x00000000u32, 0x00000009u32, 0x0000000Bu32, 0x00030010u32,
+    0x00000004u32, 0x00000007u32, 0x00030003u32, 0x00000002u32, 0x000001CCu32, 0x00040005u32, 0x00000004u32, 0x6E69616Du32,
+    0x00000000u32, 0x00050005u32, 0x00000009u32, 0x5F74756Fu32, 0x6F6C6F63u32, 0x00000072u32, 0x00040005u32, 0x0000000Bu32,
+    0x6F635F76u32, 0x00726F6Cu32, 0x00040047u32, 0x00000009u32, 0x0000001Eu32, 0x00000000u32, 0x00040047u32, 0x0000000Bu32,
+    0x0000001Eu32, 0x00000000u32, 0x00020013u32, 0x00000002u32, 0x00030021u32, 0x00000003u32, 0x00000002u32, 0x00030016u32,
+    0x00000006u32, 0x00000020u32, 0x00040017u32, 0x00000007u32, 0x00000006u32, 0x00000004u32, 0x00040020u32, 0x00000008u32,
+    0x00000003u32, 0x00000007u32, 0x0004003Bu32, 0x00000008u32, 0x00000009u32, 0x00000003u32, 0x00040020u32, 0x0000000Au32,
+    0x00000001u32, 0x00000007u32, 0x0004003Bu32, 0x0000000Au32, 0x0000000Bu32, 0x00000001u32, 0x00050036u32, 0x00000002u32,
+    0x00000004u32, 0x00000000u32, 0x00000003u32, 0x000200F8u32, 0x00000005u32, 0x0004003Du32, 0x00000007u32, 0x0000000Cu32,
+    0x0000000Bu32, 0x0003003Eu32, 0x00000009u32, 0x0000000Cu32, 0x000100FDu32, 0x00010038u32,
+]
+
+// Validated SPIR-V 1.6 fragment shader outputting constant `(0.0, 0.0, 0.0, 0.0)`.
+priv const RTEST_BLACK_ZERO_FRAG_SPV: [u32; 84] = [
+    0x07230203u32, 0x00010600u32, 0x0008000Bu32, 0x0000000Cu32, 0x00000000u32, 0x00020011u32, 0x00000001u32, 0x0006000Bu32,
+    0x00000001u32, 0x4C534C47u32, 0x6474732Eu32, 0x3035342Eu32, 0x00000000u32, 0x0003000Eu32, 0x00000000u32, 0x00000001u32,
+    0x0006000Fu32, 0x00000004u32, 0x00000004u32, 0x6E69616Du32, 0x00000000u32, 0x00000009u32, 0x00030010u32, 0x00000004u32,
+    0x00000007u32, 0x00030003u32, 0x00000002u32, 0x000001CCu32, 0x00040005u32, 0x00000004u32, 0x6E69616Du32, 0x00000000u32,
+    0x00050005u32, 0x00000009u32, 0x5F74756Fu32, 0x6F6C6F63u32, 0x00000072u32, 0x00040047u32, 0x00000009u32, 0x0000001Eu32,
+    0x00000000u32, 0x00020013u32, 0x00000002u32, 0x00030021u32, 0x00000003u32, 0x00000002u32, 0x00030016u32, 0x00000006u32,
+    0x00000020u32, 0x00040017u32, 0x00000007u32, 0x00000006u32, 0x00000004u32, 0x00040020u32, 0x00000008u32, 0x00000003u32,
+    0x00000007u32, 0x0004003Bu32, 0x00000008u32, 0x00000009u32, 0x00000003u32, 0x0004002Bu32, 0x00000006u32, 0x0000000Au32,
+    0x00000000u32, 0x0007002Cu32, 0x00000007u32, 0x0000000Bu32, 0x0000000Au32, 0x0000000Au32, 0x0000000Au32, 0x0000000Au32,
+    0x00050036u32, 0x00000002u32, 0x00000004u32, 0x00000000u32, 0x00000003u32, 0x000200F8u32, 0x00000005u32, 0x0003003Eu32,
+    0x00000009u32, 0x0000000Bu32, 0x000100FDu32, 0x00010038u32,
+]
+
+// Validated SPIR-V 1.6 fullscreen UV vertex shader.
+priv const RTEST_FSQ_UV_VERT_SPV: [u32; 324] = [
+    0x07230203u32, 0x00010600u32, 0x0008000Bu32, 0x00000030u32, 0x00000000u32, 0x00020011u32, 0x00000001u32, 0x0006000Bu32,
+    0x00000001u32, 0x4C534C47u32, 0x6474732Eu32, 0x3035342Eu32, 0x00000000u32, 0x0003000Eu32, 0x00000000u32, 0x00000001u32,
+    0x0008000Fu32, 0x00000000u32, 0x00000004u32, 0x6E69616Du32, 0x00000000u32, 0x00000017u32, 0x00000020u32, 0x0000002Bu32,
+    0x00030003u32, 0x00000002u32, 0x000001CCu32, 0x00040005u32, 0x00000004u32, 0x6E69616Du32, 0x00000000u32, 0x00030005u32,
+    0x0000000Cu32, 0x00736F70u32, 0x00030005u32, 0x00000014u32, 0x00000070u32, 0x00060005u32, 0x00000017u32, 0x565F6C67u32,
+    0x65747265u32, 0x646E4978u32, 0x00007865u32, 0x00060005u32, 0x0000001Eu32, 0x505F6C67u32, 0x65567265u32, 0x78657472u32,
+    0x00000000u32, 0x00060006u32, 0x0000001Eu32, 0x00000000u32, 0x505F6C67u32, 0x7469736Fu32, 0x006E6F69u32, 0x00070006u32,
+    0x0000001Eu32, 0x00000001u32, 0x505F6C67u32, 0x746E696Fu32, 0x657A6953u32, 0x00000000u32, 0x00070006u32, 0x0000001Eu32,
+    0x00000002u32, 0x435F6C67u32, 0x4470696Cu32, 0x61747369u32, 0x0065636Eu32, 0x00070006u32, 0x0000001Eu32, 0x00000003u32,
+    0x435F6C67u32, 0x446C6C75u32, 0x61747369u32, 0x0065636Eu32, 0x00030005u32, 0x00000020u32, 0x00000000u32, 0x00040005u32,
+    0x0000002Bu32, 0x76755F76u32, 0x00000000u32, 0x00040047u32, 0x00000017u32, 0x0000000Bu32, 0x0000002Au32, 0x00030047u32,
+    0x0000001Eu32, 0x00000002u32, 0x00050048u32, 0x0000001Eu32, 0x00000000u32, 0x0000000Bu32, 0x00000000u32, 0x00050048u32,
+    0x0000001Eu32, 0x00000001u32, 0x0000000Bu32, 0x00000001u32, 0x00050048u32, 0x0000001Eu32, 0x00000002u32, 0x0000000Bu32,
+    0x00000003u32, 0x00050048u32, 0x0000001Eu32, 0x00000003u32, 0x0000000Bu32, 0x00000004u32, 0x00040047u32, 0x0000002Bu32,
+    0x0000001Eu32, 0x00000000u32, 0x00020013u32, 0x00000002u32, 0x00030021u32, 0x00000003u32, 0x00000002u32, 0x00030016u32,
+    0x00000006u32, 0x00000020u32, 0x00040017u32, 0x00000007u32, 0x00000006u32, 0x00000002u32, 0x00040015u32, 0x00000008u32,
+    0x00000020u32, 0x00000000u32, 0x0004002Bu32, 0x00000008u32, 0x00000009u32, 0x00000003u32, 0x0004001Cu32, 0x0000000Au32,
+    0x00000007u32, 0x00000009u32, 0x00040020u32, 0x0000000Bu32, 0x00000007u32, 0x0000000Au32, 0x0004002Bu32, 0x00000006u32,
+    0x0000000Du32, 0xBF800000u32, 0x0005002Cu32, 0x00000007u32, 0x0000000Eu32, 0x0000000Du32, 0x0000000Du32, 0x0004002Bu32,
+    0x00000006u32, 0x0000000Fu32, 0x40400000u32, 0x0005002Cu32, 0x00000007u32, 0x00000010u32, 0x0000000Fu32, 0x0000000Du32,
+    0x0005002Cu32, 0x00000007u32, 0x00000011u32, 0x0000000Du32, 0x0000000Fu32, 0x0006002Cu32, 0x0000000Au32, 0x00000012u32,
+    0x0000000Eu32, 0x00000010u32, 0x00000011u32, 0x00040020u32, 0x00000013u32, 0x00000007u32, 0x00000007u32, 0x00040015u32,
+    0x00000015u32, 0x00000020u32, 0x00000001u32, 0x00040020u32, 0x00000016u32, 0x00000001u32, 0x00000015u32, 0x0004003Bu32,
+    0x00000016u32, 0x00000017u32, 0x00000001u32, 0x00040017u32, 0x0000001Bu32, 0x00000006u32, 0x00000004u32, 0x0004002Bu32,
+    0x00000008u32, 0x0000001Cu32, 0x00000001u32, 0x0004001Cu32, 0x0000001Du32, 0x00000006u32, 0x0000001Cu32, 0x0006001Eu32,
+    0x0000001Eu32, 0x0000001Bu32, 0x00000006u32, 0x0000001Du32, 0x0000001Du32, 0x00040020u32, 0x0000001Fu32, 0x00000003u32,
+    0x0000001Eu32, 0x0004003Bu32, 0x0000001Fu32, 0x00000020u32, 0x00000003u32, 0x0004002Bu32, 0x00000015u32, 0x00000021u32,
+    0x00000000u32, 0x0004002Bu32, 0x00000006u32, 0x00000023u32, 0x3F000000u32, 0x0004002Bu32, 0x00000006u32, 0x00000024u32,
+    0x3F800000u32, 0x00040020u32, 0x00000028u32, 0x00000003u32, 0x0000001Bu32, 0x00040020u32, 0x0000002Au32, 0x00000003u32,
+    0x00000007u32, 0x0004003Bu32, 0x0000002Au32, 0x0000002Bu32, 0x00000003u32, 0x00050036u32, 0x00000002u32, 0x00000004u32,
+    0x00000000u32, 0x00000003u32, 0x000200F8u32, 0x00000005u32, 0x0004003Bu32, 0x0000000Bu32, 0x0000000Cu32, 0x00000007u32,
+    0x0004003Bu32, 0x00000013u32, 0x00000014u32, 0x00000007u32, 0x0003003Eu32, 0x0000000Cu32, 0x00000012u32, 0x0004003Du32,
+    0x00000015u32, 0x00000018u32, 0x00000017u32, 0x00050041u32, 0x00000013u32, 0x00000019u32, 0x0000000Cu32, 0x00000018u32,
+    0x0004003Du32, 0x00000007u32, 0x0000001Au32, 0x00000019u32, 0x0003003Eu32, 0x00000014u32, 0x0000001Au32, 0x0004003Du32,
+    0x00000007u32, 0x00000022u32, 0x00000014u32, 0x00050051u32, 0x00000006u32, 0x00000025u32, 0x00000022u32, 0x00000000u32,
+    0x00050051u32, 0x00000006u32, 0x00000026u32, 0x00000022u32, 0x00000001u32, 0x00070050u32, 0x0000001Bu32, 0x00000027u32,
+    0x00000025u32, 0x00000026u32, 0x00000023u32, 0x00000024u32, 0x00050041u32, 0x00000028u32, 0x00000029u32, 0x00000020u32,
+    0x00000021u32, 0x0003003Eu32, 0x00000029u32, 0x00000027u32, 0x0004003Du32, 0x00000007u32, 0x0000002Cu32, 0x00000014u32,
+    0x0005008Eu32, 0x00000007u32, 0x0000002Du32, 0x0000002Cu32, 0x00000023u32, 0x00050050u32, 0x00000007u32, 0x0000002Eu32,
+    0x00000023u32, 0x00000023u32, 0x00050081u32, 0x00000007u32, 0x0000002Fu32, 0x0000002Du32, 0x0000002Eu32, 0x0003003Eu32,
+    0x0000002Bu32, 0x0000002Fu32, 0x000100FDu32, 0x00010038u32,
+]
+
+// Validated SPIR-V 1.6 bindless `Tex2d` + `SamplerId` fragment shader (`textureLod(tex[slot], samp[slot], uv, lod)`).
+priv const RTEST_BINDLESS_TEX_FRAG_SPV: [u32; 361] = [
+    0x07230203u32, 0x00010600u32, 0x0008000Bu32, 0x00000031u32, 0x00000000u32, 0x00020011u32, 0x00000001u32, 0x00020011u32,
+    0x000014B5u32, 0x00020011u32, 0x000014B6u32, 0x00020011u32, 0x000014BBu32, 0x0006000Bu32, 0x00000001u32, 0x4C534C47u32,
+    0x6474732Eu32, 0x3035342Eu32, 0x00000000u32, 0x0003000Eu32, 0x00000000u32, 0x00000001u32, 0x000A000Fu32, 0x00000004u32,
+    0x00000004u32, 0x6E69616Du32, 0x00000000u32, 0x00000009u32, 0x0000000Du32, 0x00000011u32, 0x0000001Eu32, 0x0000002Au32,
+    0x00030010u32, 0x00000004u32, 0x00000007u32, 0x00030003u32, 0x00000002u32, 0x000001CCu32, 0x00080004u32, 0x455F4C47u32,
+    0x6E5F5458u32, 0x6E756E6Fu32, 0x726F6669u32, 0x75715F6Du32, 0x66696C61u32, 0x00726569u32, 0x00040005u32, 0x00000004u32,
+    0x6E69616Du32, 0x00000000u32, 0x00050005u32, 0x00000009u32, 0x5F74756Fu32, 0x6F6C6F63u32, 0x00000072u32, 0x00050005u32,
+    0x0000000Du32, 0x65745F67u32, 0x72757478u32, 0x00007365u32, 0x00040005u32, 0x0000000Fu32, 0x68737550u32, 0x00000000u32,
+    0x00060006u32, 0x0000000Fu32, 0x00000000u32, 0x5F786574u32, 0x746F6C73u32, 0x00000000u32, 0x00060006u32, 0x0000000Fu32,
+    0x00000001u32, 0x706D6173u32, 0x6F6C735Fu32, 0x00000074u32, 0x00040006u32, 0x0000000Fu32, 0x00000002u32, 0x00646F6Cu32,
+    0x00050006u32, 0x0000000Fu32, 0x00000003u32, 0x6461705Fu32, 0x00000000u32, 0x00030005u32, 0x00000011u32, 0x00006370u32,
+    0x00050005u32, 0x0000001Eu32, 0x61735F67u32, 0x656C706Du32, 0x00007372u32, 0x00040005u32, 0x0000002Au32, 0x76755F76u32,
+    0x00000000u32, 0x00040047u32, 0x00000009u32, 0x0000001Eu32, 0x00000000u32, 0x00040047u32, 0x0000000Du32, 0x00000021u32,
+    0x00000000u32, 0x00040047u32, 0x0000000Du32, 0x00000022u32, 0x00000000u32, 0x00030047u32, 0x0000000Fu32, 0x00000002u32,
+    0x00050048u32, 0x0000000Fu32, 0x00000000u32, 0x00000023u32, 0x00000000u32, 0x00050048u32, 0x0000000Fu32, 0x00000001u32,
+    0x00000023u32, 0x00000004u32, 0x00050048u32, 0x0000000Fu32, 0x00000002u32, 0x00000023u32, 0x00000008u32, 0x00050048u32,
+    0x0000000Fu32, 0x00000003u32, 0x00000023u32, 0x0000000Cu32, 0x00030047u32, 0x00000017u32, 0x000014B4u32, 0x00030047u32,
+    0x00000019u32, 0x000014B4u32, 0x00030047u32, 0x0000001Au32, 0x000014B4u32, 0x00040047u32, 0x0000001Eu32, 0x00000021u32,
+    0x00000002u32, 0x00040047u32, 0x0000001Eu32, 0x00000022u32, 0x00000000u32, 0x00030047u32, 0x00000022u32, 0x000014B4u32,
+    0x00030047u32, 0x00000024u32, 0x000014B4u32, 0x00030047u32, 0x00000025u32, 0x000014B4u32, 0x00040047u32, 0x0000002Au32,
+    0x0000001Eu32, 0x00000000u32, 0x00020013u32, 0x00000002u32, 0x00030021u32, 0x00000003u32, 0x00000002u32, 0x00030016u32,
+    0x00000006u32, 0x00000020u32, 0x00040017u32, 0x00000007u32, 0x00000006u32, 0x00000004u32, 0x00040020u32, 0x00000008u32,
+    0x00000003u32, 0x00000007u32, 0x0004003Bu32, 0x00000008u32, 0x00000009u32, 0x00000003u32, 0x00090019u32, 0x0000000Au32,
+    0x00000006u32, 0x00000001u32, 0x00000000u32, 0x00000000u32, 0x00000000u32, 0x00000001u32, 0x00000000u32, 0x0003001Du32,
+    0x0000000Bu32, 0x0000000Au32, 0x00040020u32, 0x0000000Cu32, 0x00000000u32, 0x0000000Bu32, 0x0004003Bu32, 0x0000000Cu32,
+    0x0000000Du32, 0x00000000u32, 0x00040015u32, 0x0000000Eu32, 0x00000020u32, 0x00000000u32, 0x0006001Eu32, 0x0000000Fu32,
+    0x0000000Eu32, 0x0000000Eu32, 0x00000006u32, 0x0000000Eu32, 0x00040020u32, 0x00000010u32, 0x00000009u32, 0x0000000Fu32,
+    0x0004003Bu32, 0x00000010u32, 0x00000011u32, 0x00000009u32, 0x00040015u32, 0x00000012u32, 0x00000020u32, 0x00000001u32,
+    0x0004002Bu32, 0x00000012u32, 0x00000013u32, 0x00000000u32, 0x00040020u32, 0x00000014u32, 0x00000009u32, 0x0000000Eu32,
+    0x00040020u32, 0x00000018u32, 0x00000000u32, 0x0000000Au32, 0x0002001Au32, 0x0000001Bu32, 0x0003001Du32, 0x0000001Cu32,
+    0x0000001Bu32, 0x00040020u32, 0x0000001Du32, 0x00000000u32, 0x0000001Cu32, 0x0004003Bu32, 0x0000001Du32, 0x0000001Eu32,
+    0x00000000u32, 0x0004002Bu32, 0x00000012u32, 0x0000001Fu32, 0x00000001u32, 0x00040020u32, 0x00000023u32, 0x00000000u32,
+    0x0000001Bu32, 0x0003001Bu32, 0x00000026u32, 0x0000000Au32, 0x00040017u32, 0x00000028u32, 0x00000006u32, 0x00000002u32,
+    0x00040020u32, 0x00000029u32, 0x00000001u32, 0x00000028u32, 0x0004003Bu32, 0x00000029u32, 0x0000002Au32, 0x00000001u32,
+    0x0004002Bu32, 0x00000012u32, 0x0000002Cu32, 0x00000002u32, 0x00040020u32, 0x0000002Du32, 0x00000009u32, 0x00000006u32,
+    0x00050036u32, 0x00000002u32, 0x00000004u32, 0x00000000u32, 0x00000003u32, 0x000200F8u32, 0x00000005u32, 0x00050041u32,
+    0x00000014u32, 0x00000015u32, 0x00000011u32, 0x00000013u32, 0x0004003Du32, 0x0000000Eu32, 0x00000016u32, 0x00000015u32,
+    0x00040053u32, 0x0000000Eu32, 0x00000017u32, 0x00000016u32, 0x00050041u32, 0x00000018u32, 0x00000019u32, 0x0000000Du32,
+    0x00000017u32, 0x0004003Du32, 0x0000000Au32, 0x0000001Au32, 0x00000019u32, 0x00050041u32, 0x00000014u32, 0x00000020u32,
+    0x00000011u32, 0x0000001Fu32, 0x0004003Du32, 0x0000000Eu32, 0x00000021u32, 0x00000020u32, 0x00040053u32, 0x0000000Eu32,
+    0x00000022u32, 0x00000021u32, 0x00050041u32, 0x00000023u32, 0x00000024u32, 0x0000001Eu32, 0x00000022u32, 0x0004003Du32,
+    0x0000001Bu32, 0x00000025u32, 0x00000024u32, 0x00050056u32, 0x00000026u32, 0x00000027u32, 0x0000001Au32, 0x00000025u32,
+    0x0004003Du32, 0x00000028u32, 0x0000002Bu32, 0x0000002Au32, 0x00050041u32, 0x0000002Du32, 0x0000002Eu32, 0x00000011u32,
+    0x0000002Cu32, 0x0004003Du32, 0x00000006u32, 0x0000002Fu32, 0x0000002Eu32, 0x00070058u32, 0x00000007u32, 0x00000030u32,
+    0x00000027u32, 0x0000002Bu32, 0x00000002u32, 0x0000002Fu32, 0x0003003Eu32, 0x00000009u32, 0x00000030u32, 0x000100FDu32,
+    0x00010038u32,
+]
+
+priv fn rtest_words_to_le(words: [u32]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(words.len() * 4u64)
+    for i in 0u64..words.len() {
+        b.push_u32_le(words[i])
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn rtest_push_vec4(mut b: std.bytes.Bytes, v: [f32; 4]) {
+    b.push_u32_le(std.f32.to_bits(v[0]))
+    b.push_u32_le(std.f32.to_bits(v[1]))
+    b.push_u32_le(std.f32.to_bits(v[2]))
+    b.push_u32_le(std.f32.to_bits(v[3]))
+}
+
+priv fn rtest_push_tri(v0: [f32; 4], v1: [f32; 4], v2: [f32; 4], color: [f32; 4]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    rtest_push_vec4(mut b, v0)
+    rtest_push_vec4(mut b, v1)
+    rtest_push_vec4(mut b, v2)
+    rtest_push_vec4(mut b, color)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn rtest_push_tex(tex_slot: u32, samp_slot: u32, lod: f32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(16u64)
+    b.push_u32_le(tex_slot)
+    b.push_u32_le(samp_slot)
+    b.push_u32_le(std.f32.to_bits(lod))
+    b.push_u32_le(0u32)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn rtest_draw_tri(
+    vs: gpu.Shader,
+    fs: gpu.Shader,
+    color: gpu.Texture,
+    pipe_desc: gpu.RenderPipelineDesc,
+    pass_desc: gpu.RenderPassDesc,
+    push: [u8],
+) -> gpu.PassStats needs { gpu.Gpu } fails { gpu.Error } {
+    let pipe = gpu.Gpu.create_render_pipeline(vs, "main", fs, "main", pipe_desc)?
+    defer gpu.Gpu.destroy_render_pipeline(move pipe)
+
+    let enc = gpu.Gpu.begin_encoder(.Graphics)?
+    let pass = gpu.Gpu.begin_render(move enc, color, pass_desc)?
+    let res: Result<(), gpu.Error> = try {
+        gpu.Gpu.set_render_pipeline(mut pass, pipe)?
+        gpu.Gpu.push_render_constants(mut pass, push)?
+        gpu.Gpu.draw(mut pass, 3u32, 1u32, 0u32, 0u32)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    let enc2 = gpu.Gpu.end_render(move pass)?
+    match res {
+        .Ok(()) => ()
+        .Err(e) => { gpu.Gpu.discard_encoder(move enc2); fail e }
+    }
+    let cmd = gpu.Gpu.finish(move enc2)?
+    let fence = gpu.Gpu.submit(move cmd, [])?
+    gpu.Gpu.wait_fence(fence)?
+    gpu.Gpu.last_pass_stats()
+}
+
+priv fn rtest_draw_tri_depth(
+    vs: gpu.Shader,
+    fs: gpu.Shader,
+    color: gpu.Texture,
+    depth: gpu.Texture,
+    pipe_desc: gpu.RenderPipelineDesc,
+    pass_desc: gpu.RenderPassDesc,
+    push: [u8],
+) -> gpu.PassStats needs { gpu.Gpu } fails { gpu.Error } {
+    let pipe = gpu.Gpu.create_render_pipeline(vs, "main", fs, "main", pipe_desc)?
+    defer gpu.Gpu.destroy_render_pipeline(move pipe)
+
+    let enc = gpu.Gpu.begin_encoder(.Graphics)?
+    let pass = gpu.Gpu.begin_render_depth(move enc, color, depth, pass_desc)?
+    let res: Result<(), gpu.Error> = try {
+        gpu.Gpu.set_render_pipeline(mut pass, pipe)?
+        gpu.Gpu.push_render_constants(mut pass, push)?
+        gpu.Gpu.draw(mut pass, 3u32, 1u32, 0u32, 0u32)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    let enc2 = gpu.Gpu.end_render(move pass)?
+    match res {
+        .Ok(()) => ()
+        .Err(e) => { gpu.Gpu.discard_encoder(move enc2); fail e }
+    }
+    let cmd = gpu.Gpu.finish(move enc2)?
+    let fence = gpu.Gpu.submit(move cmd, [])?
+    gpu.Gpu.wait_fence(fence)?
+    gpu.Gpu.last_pass_stats()
+}
+
+priv fn rtest_assert_capsule_complete(
+    cap_dir: str,
+    expected_cause: str,
+    has_expected: bool,
+) needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError, std.Malformed, image.Error } {
+    let manifest = std.sys.Fs.read_text(std.path.join(cap_dir, "manifest.json"))?
+    let diagnostic = std.sys.Fs.read_text(std.path.join(cap_dir, "diagnostic.json"))?
+    let barriers = std.sys.Fs.read_text(std.path.join(cap_dir, "barriers.json"))?
+    let pipeline = std.sys.Fs.read_text(std.path.join(cap_dir, "pipeline.json"))?
+    assert (try std.json.Value.parse(manifest)) is .Ok(_)
+    assert (try std.json.Value.parse(diagnostic)) is .Ok(_)
+    assert (try std.json.Value.parse(barriers)) is .Ok(_)
+    assert (try std.json.Value.parse(pipeline)) is .Ok(_)
+    assert manifest.contains("\"schema_version\":1")
+    assert manifest.contains("\"verdict\":\"${expected_cause}\"")
+    assert diagnostic.contains("\"schema_version\":1")
+    assert diagnostic.contains("\"verified_cause\":\"${expected_cause}\"")
+    assert barriers.contains("\"schema_version\":1")
+    assert pipeline.contains("\"schema_version\":1")
+
+    let cmds = std.sys.Fs.read(std.path.join(cap_dir, "commands.bin"))?
+    assert cmds.len() >= 40u64 && cmds[0u64] == 'B' && cmds[1u64] == 'G' && cmds[2u64] == 'P' && cmds[3u64] == 'U'
+
+    assert std.sys.Fs.exists(std.path.join(cap_dir, "shaders/shader.blood"))?
+    let faults_j = std.sys.Fs.read_text(std.path.join(cap_dir, "shaders/shader.faults.json"))?
+    assert (try std.json.Value.parse(faults_j)) is .Ok(_)
+    let vspv = std.sys.Fs.read(std.path.join(cap_dir, "shaders/vertex.spv"))?
+    let fspv = std.sys.Fs.read(std.path.join(cap_dir, "shaders/fragment.spv"))?
+    assert vspv.len() >= 20u64 && fspv.len() >= 20u64
+    let push_b = std.sys.Fs.read(std.path.join(cap_dir, "buffers/push.bin"))?
+    assert push_b.len() > 0u64
+
+    let actual_png = std.sys.Fs.read(std.path.join(cap_dir, "actual.png"))?
+    let actual_img = image.decode(actual_png.view_of(), image.Caps.default())?
+    assert actual_img.w > 0u32 && actual_img.h > 0u32
+
+    if has_expected {
+        let exp_png = std.sys.Fs.read(std.path.join(cap_dir, "expected.png"))?
+        let diff_png = std.sys.Fs.read(std.path.join(cap_dir, "diff.png"))?
+        let exp_img = image.decode(exp_png.view_of(), image.Caps.default())?
+        let diff_img = image.decode(diff_png.view_of(), image.Caps.default())?
+        assert exp_img.w == actual_img.w && exp_img.h == actual_img.h
+        assert diff_img.w == actual_img.w && diff_img.h == actual_img.h
+    }
+}
+
+// =========================================================================
+// 1. CCW Winding + Reverse-Z Occlusion + Mipmapped Bindless Tex2d Suite
+// =========================================================================
+
+priv fn run_winding_reverse_z_mipmap_suite() needs { gpu.Gpu, Control, std.r#test.Asserts } fails { gpu.Error } {
+    let tri_vs_bytes = rtest_words_to_le(RTEST_TRI_VERT_SPV)
+    let col_fs_bytes = rtest_words_to_le(RTEST_COLOR_FRAG_SPV)
+    let vs = gpu.Gpu.compile_shader(.Spirv, tri_vs_bytes.view_of())?
+    defer gpu.Gpu.destroy_shader(move vs)
+    let fs = gpu.Gpu.compile_shader(.Spirv, col_fs_bytes.view_of())?
+    defer gpu.Gpu.destroy_shader(move fs)
+
+    let color = gpu.Gpu.create_texture(gpu.TextureDesc {
+        width: 32u32
+        height: 32u32
+        format: .Rgba8Unorm
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC)
+        memory: .DeviceLocal
+    })?
+    defer gpu.Gpu.destroy_texture(move color)
+
+    let depth = gpu.Gpu.create_texture(gpu.TextureDesc {
+        width: 32u32
+        height: 32u32
+        format: .Depth32Float
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT)
+        memory: .DeviceLocal
+    })?
+    defer gpu.Gpu.destroy_texture(move depth)
+
+    // --- A. Right-handed CCW winding under negative-height Vulkan viewport ---
+    let ccw_v0: [f32; 4] = [0.0f32, 0.5f32, 0.5f32, 1.0f32]
+    let ccw_v1: [f32; 4] = [-0.5f32, -0.5f32, 0.5f32, 1.0f32]
+    let ccw_v2: [f32; 4] = [0.5f32, -0.5f32, 0.5f32, 1.0f32]
+    let green: [f32; 4] = [0.0f32, 1.0f32, 0.0f32, 1.0f32]
+    let red: [f32; 4] = [1.0f32, 0.0f32, 0.0f32, 1.0f32]
+
+    let ccw_push = rtest_push_tri(ccw_v0, ccw_v1, ccw_v2, green)
+    let clear_zero = gpu.RenderPassDesc {
+        load: .Clear
+        store: .Store
+        clear: gpu.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 0.0f32 }
+    }
+
+    // CCW with CullMode.Back MUST be visible!
+    let _ = rtest_draw_tri(
+        vs, fs, color,
+        gpu.RenderPipelineDesc { color_format: .Rgba8Unorm, push_bytes: 64u32, cull: .Back },
+        clear_zero,
+        ccw_push.view_of(),
+    )?
+    let px_back = read_texture_rgba8(color)?
+    let cen_back = gpu.compute_rgba8_census(px_back.view_of())
+    assert cen_back.nonzero_pixels > 100u64
+    // Center pixel (16, 16) must be green
+    let mid = (16u64 * 32u64 + 16u64) * 4u64
+    assert px_back[mid] == 0u8 && px_back[mid + 1u64] == 255u8 && px_back[mid + 2u64] == 0u8 && px_back[mid + 3u64] == 255u8
+
+    // CCW with CullMode.Front MUST be culled!
+    let _ = rtest_draw_tri(
+        vs, fs, color,
+        gpu.RenderPipelineDesc { color_format: .Rgba8Unorm, push_bytes: 64u32, cull: .Front },
+        clear_zero,
+        ccw_push.view_of(),
+    )?
+    let px_front = read_texture_rgba8(color)?
+    assert gpu.compute_rgba8_census(px_front.view_of()).nonzero_pixels == 0u64
+
+    // Reversed CW with CullMode.Back MUST be culled!
+    let cw_push = rtest_push_tri(ccw_v0, ccw_v2, ccw_v1, green)
+    let _ = rtest_draw_tri(
+        vs, fs, color,
+        gpu.RenderPipelineDesc { color_format: .Rgba8Unorm, push_bytes: 64u32, cull: .Back },
+        clear_zero,
+        cw_push.view_of(),
+    )?
+    let px_cw = read_texture_rgba8(color)?
+    assert gpu.compute_rgba8_census(px_cw.view_of()).nonzero_pixels == 0u64
+
+    // --- B. Reverse-Z Depth32Float occlusion (near z = -2 occludes far z = -8 in BOTH draw orders) ---
+    let .Some(proj) = gpu.Transform.perspective_rh_reverse_z<gpu.View, gpu.Clip>(1.0471976f32, 1.0f32, 0.1f32, 100.0f32) else {
+        assert false
+        return
+    }
+    // Far red triangle at z = -8 (large in clip space)
+    let far0 = proj.project_point(gpu.Point.new<gpu.View>(0.0f32, 4.0f32, -8.0f32))
+    let far1 = proj.project_point(gpu.Point.new<gpu.View>(-4.0f32, -4.0f32, -8.0f32))
+    let far2 = proj.project_point(gpu.Point.new<gpu.View>(4.0f32, -4.0f32, -8.0f32))
+    // Near green triangle at z = -2 (smaller, centered)
+    let near0 = proj.project_point(gpu.Point.new<gpu.View>(0.0f32, 0.5f32, -2.0f32))
+    let near1 = proj.project_point(gpu.Point.new<gpu.View>(-0.5f32, -0.5f32, -2.0f32))
+    let near2 = proj.project_point(gpu.Point.new<gpu.View>(0.5f32, -0.5f32, -2.0f32))
+    // Confirm Reverse-Z invariant: near NDC z > far NDC z
+    assert (near0[2] / near0[3]) > (far0[2] / far0[3])
+
+    let far_push = rtest_push_tri(far0, far1, far2, red)
+    let near_push = rtest_push_tri(near0, near1, near2, green)
+
+    let revz_pipe = gpu.Gpu.create_render_pipeline(
+        vs, "main", fs, "main",
+        gpu.RenderPipelineDesc {
+            color_format: .Rgba8Unorm
+            depth_format: .Some(.Depth32Float)
+            push_bytes: 64u32
+            cull: .Back
+            depth_write: true
+            depth_compare: .GreaterEqual
+        },
+    )?
+    defer gpu.Gpu.destroy_render_pipeline(move revz_pipe)
+
+    let revz_pass = gpu.RenderPassDesc {
+        load: .Clear
+        store: .Store
+        clear: gpu.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 0.0f32 }
+        depth_load: .Clear
+        depth_store: .DontCare
+        depth_clear: 0.0f32
+    }
+
+    // Order 1: NEAR drawn FIRST, FAR drawn SECOND -> center must stay GREEN (far rejected by Reverse-Z!)
+    let enc1 = gpu.Gpu.begin_encoder(.Graphics)?
+    let p1 = gpu.Gpu.begin_render_depth(move enc1, color, depth, revz_pass)?
+    let o1: Result<(), gpu.Error> = try {
+        gpu.Gpu.set_render_pipeline(mut p1, revz_pipe)?
+        gpu.Gpu.push_render_constants(mut p1, near_push.view_of())?
+        gpu.Gpu.draw(mut p1, 3u32, 1u32, 0u32, 0u32)?
+        gpu.Gpu.push_render_constants(mut p1, far_push.view_of())?
+        gpu.Gpu.draw(mut p1, 3u32, 1u32, 0u32, 0u32)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    let enc1b = gpu.Gpu.end_render(move p1)?
+    match o1 {
+        .Ok(()) => ()
+        .Err(e) => { gpu.Gpu.discard_encoder(move enc1b); fail e }
+    }
+    let cmd1 = gpu.Gpu.finish(move enc1b)?
+    let f1 = gpu.Gpu.submit(move cmd1, [])?
+    gpu.Gpu.wait_fence(f1)?
+
+    let px_nf = read_texture_rgba8(color)?
+    assert px_nf[mid] == 0u8 && px_nf[mid + 1u64] == 255u8 && px_nf[mid + 2u64] == 0u8 && px_nf[mid + 3u64] == 255u8
+    // Outer pixel inside far triangle but outside near triangle (x=16, y=8) must be RED
+    let outer = (8u64 * 32u64 + 16u64) * 4u64
+    assert px_nf[outer] == 255u8 && px_nf[outer + 1u64] == 0u8 && px_nf[outer + 2u64] == 0u8 && px_nf[outer + 3u64] == 255u8
+
+    // Order 2: FAR drawn FIRST, NEAR drawn SECOND -> identical result!
+    let enc2 = gpu.Gpu.begin_encoder(.Graphics)?
+    let p2 = gpu.Gpu.begin_render_depth(move enc2, color, depth, revz_pass)?
+    let o2: Result<(), gpu.Error> = try {
+        gpu.Gpu.set_render_pipeline(mut p2, revz_pipe)?
+        gpu.Gpu.push_render_constants(mut p2, far_push.view_of())?
+        gpu.Gpu.draw(mut p2, 3u32, 1u32, 0u32, 0u32)?
+        gpu.Gpu.push_render_constants(mut p2, near_push.view_of())?
+        gpu.Gpu.draw(mut p2, 3u32, 1u32, 0u32, 0u32)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    let enc2b = gpu.Gpu.end_render(move p2)?
+    match o2 {
+        .Ok(()) => ()
+        .Err(e) => { gpu.Gpu.discard_encoder(move enc2b); fail e }
+    }
+    let cmd2 = gpu.Gpu.finish(move enc2b)?
+    let f2 = gpu.Gpu.submit(move cmd2, [])?
+    gpu.Gpu.wait_fence(f2)?
+
+    let px_fn = read_texture_rgba8(color)?
+    assert px_fn[mid] == 0u8 && px_fn[mid + 1u64] == 255u8 && px_fn[mid + 2u64] == 0u8 && px_fn[mid + 3u64] == 255u8
+    assert px_fn[outer] == 255u8 && px_fn[outer + 1u64] == 0u8 && px_fn[outer + 2u64] == 0u8 && px_fn[outer + 3u64] == 255u8
+
+    // --- C. Mipmap generation + bindless Tex2d + SamplerId sampling ---
+    let mip_tex = gpu.Gpu.create_texture(gpu.TextureDesc {
+        width: 16u32
+        height: 16u32
+        format: .Rgba8Unorm
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_COPY_SRC | gpu.TEX_COPY_DST | gpu.TEX_SAMPLED)
+        memory: .DeviceLocal
+        mip_levels: 5u32
+    })?
+    defer gpu.Gpu.destroy_texture(move mip_tex)
+    assert mip_tex.tex2d().is_valid()
+
+    // Upload 16x16 red/blue checkerboard to mip 0
+    let .Some(up_layout) = gpu.RowLayout.new(16u32, 16u32, 4u32, gpu.WEBGPU_ROW_ALIGN) else {
+        assert false
+        return
+    }
+    let stage = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: up_layout.total_bytes()
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_WRITE | gpu.BUF_COPY_SRC)
+        memory: .HostUpload
+    })?
+    defer gpu.Gpu.destroy_buffer(move stage)
+
+    let host_px: Vec<u8> = Vec.filled<u8>(up_layout.total_bytes(), 0u8)
+    for y in 0u64..16u64 {
+        let row_off = y * up_layout.aligned_bpr()
+        for x in 0u64..16u64 {
+            let p = row_off + x * 4u64
+            if ((x + y) & 1u64) == 0u64 {
+                host_px[p] = 255u8
+                host_px[p + 1u64] = 0u8
+                host_px[p + 2u64] = 0u8
+                host_px[p + 3u64] = 255u8
+            } else {
+                host_px[p] = 0u8
+                host_px[p + 1u64] = 0u8
+                host_px[p + 2u64] = 255u8
+                host_px[p + 3u64] = 255u8
+            }
+        }
+    }
+    gpu.Gpu.write_buffer(mut stage, 0u64, host_px.view_of())?
+
+    let up_enc = gpu.Gpu.begin_encoder(.Transfer)?
+    let up_res: Result<(), gpu.Error> = try {
+        gpu.Gpu.copy_buf_to_tex(mut up_enc, stage, 0u64, up_layout, mip_tex)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    match up_res {
+        .Ok(()) => ()
+        .Err(e) => { gpu.Gpu.discard_encoder(move up_enc); fail e }
+    }
+    let up_cmd = gpu.Gpu.finish(move up_enc)?
+    let up_fence = gpu.Gpu.submit(move up_cmd, [])?
+    gpu.Gpu.wait_fence(up_fence)?
+
+    // Generate full mip chain (16 -> 8 -> 4 -> 2 -> 1) via vkCmdBlitImage + sync2
+    Control.generate_mipmaps(mip_tex)?
+
+    // Verify mip 4 (1x1) averaged the red/blue checkerboard to purple (~127, 0, ~127, 255)
+    let mip4 = read_texture_mip_rgba8(mip_tex, 4u32)?
+    assert mip4.len() == 4u64
+    assert mip4[0u64] >= 120u8 && mip4[0u64] <= 135u8
+    assert mip4[1u64] == 0u8
+    assert mip4[2u64] >= 120u8 && mip4[2u64] <= 135u8
+    assert mip4[3u64] == 255u8
+
+    // Sample mip 4 bindlessly via `Tex2d` + `SamplerId` with `max_anisotropy: 4`
+    let samp = gpu.Gpu.create_sampler(gpu.SamplerDesc {
+        min_filter: .Linear
+        mag_filter: .Linear
+        mip_filter: .Linear
+        address_u: .ClampToEdge
+        address_v: .ClampToEdge
+        max_anisotropy: 4u8
+    })?
+    defer gpu.Gpu.destroy_sampler(move samp)
+    assert samp.id().is_valid()
+
+    let fsq_vs_bytes = rtest_words_to_le(RTEST_FSQ_UV_VERT_SPV)
+    let btex_fs_bytes = rtest_words_to_le(RTEST_BINDLESS_TEX_FRAG_SPV)
+    let fsq_vs = gpu.Gpu.compile_shader(.Spirv, fsq_vs_bytes.view_of())?
+    defer gpu.Gpu.destroy_shader(move fsq_vs)
+    let btex_fs = gpu.Gpu.compile_shader(.Spirv, btex_fs_bytes.view_of())?
+    defer gpu.Gpu.destroy_shader(move btex_fs)
+
+    let tex_push_lod4 = rtest_push_tex(mip_tex.tex2d().slot, samp.id().slot, 4.0f32)
+    let _ = rtest_draw_tri(
+        fsq_vs, btex_fs, color,
+        gpu.RenderPipelineDesc { color_format: .Rgba8Unorm, push_bytes: 16u32, cull: .None },
+        clear_zero,
+        tex_push_lod4.view_of(),
+    )?
+    let sampled_lod4 = read_texture_rgba8(color)?
+    assert sampled_lod4[mid] >= 120u8 && sampled_lod4[mid] <= 135u8
+    assert sampled_lod4[mid + 1u64] == 0u8
+    assert sampled_lod4[mid + 2u64] >= 120u8 && sampled_lod4[mid + 2u64] <= 135u8
+    assert sampled_lod4[mid + 3u64] == 255u8
+
+    assert Control.validation_errors() == 0u64
+    assert Control.validation_warnings() == 0u64
+}
+
+// =========================================================================
+// 2. Broken-Draw Replay Corpus + Deterministic Failure Capsules Suite
+// =========================================================================
+
+priv fn run_broken_draw_case(
+    tag: str,
+    case_name: str,
+    expected_cause: str,
+    vs: gpu.Shader,
+    fs: gpu.Shader,
+    vs_bytes: Vec<u8>,
+    fs_bytes: Vec<u8>,
+    color: gpu.Texture,
+    depth: gpu.Texture,
+    use_depth: bool,
+    pipe_desc: gpu.RenderPipelineDesc,
+    pass_desc: gpu.RenderPassDesc,
+    push: Vec<u8>,
+    clip_verts: Vec<[f32; 4]>,
+    expected_rgba8: Vec<u8>,
+) needs { gpu.Gpu, Control, std.sys.Fs, std.r#test.Asserts } fails { gpu.Error, image.Error, std.sys.IoError, std.Malformed } {
+    let test_name = "${tag}-${case_name}"
+    let cap_dir = gpu.capsule_dir_path(test_name, 1u64, 0u32)
+    std.sys.Fs.remove_tree(cap_dir)?
+
+    let has_expected = expected_rgba8.len() > 0u64
+    let sample_barriers: Vec<gpu.Sync2Barrier> = [
+        gpu.Sync2Barrier {
+            resource_id: 1u64
+            is_image: true
+            src_stages: gpu.STAGE_NONE
+            dst_stages: gpu.STAGE_FRAGMENT
+            src_access: gpu.ACCESS_NONE
+            dst_access: gpu.ACCESS_COLOR_WRITE
+            old_layout: .Undefined
+            new_layout: .ColorAttachment
+            src_queue: .Graphics
+            dst_queue: .Graphics
+            is_queue_handoff: false
+        },
+    ]
+
+    // Run 1
+    let stats1 = if use_depth {
+        rtest_draw_tri_depth(vs, fs, color, depth, pipe_desc, pass_desc, push.view_of())?
+    } else {
+        rtest_draw_tri(vs, fs, color, pipe_desc, pass_desc, push.view_of())?
+    }
+    let diag1 = diagnose_blank_draw(
+        vs, fs, color,
+        BlankDrawInfo {
+            test_name: test_name.clone()
+            frame: 1u64
+            pass_name: "geometry"
+            draw_index: 0u32
+            shader_name: "${case_name}.blood"
+            shader_source: "// synthetic broken-draw test: ${case_name}\n"
+            vs_spirv: vs_bytes.clone()
+            fs_spirv: fs_bytes.clone()
+            pipeline: pipe_desc
+            pass_desc
+            push_bytes: push.clone()
+            vertex_count: 3u32
+            clip_vertices: clip_verts.clone()
+            observed_stats: stats1
+            barriers: sample_barriers.clone()
+            expected_rgba8: expected_rgba8.clone()
+        },
+        gpu.FaultTable.new(),
+    )?
+    assert diag1.verified_cause == expected_cause
+    assert diag1.observed_facts.visible_samples == 0u64
+    assert diag1.replay_capsule == cap_dir
+    rtest_assert_capsule_complete(cap_dir, expected_cause, has_expected)?
+
+    let run1_diag_json = std.sys.Fs.read_text(std.path.join(cap_dir, "diagnostic.json"))?
+    let run1_pipe_json = std.sys.Fs.read_text(std.path.join(cap_dir, "pipeline.json"))?
+    let run1_barr_json = std.sys.Fs.read_text(std.path.join(cap_dir, "barriers.json"))?
+    let run1_rd_json = diag1.to_json()
+
+    // Run 2 (determinism verification)
+    let stats2 = if use_depth {
+        rtest_draw_tri_depth(vs, fs, color, depth, pipe_desc, pass_desc, push.view_of())?
+    } else {
+        rtest_draw_tri(vs, fs, color, pipe_desc, pass_desc, push.view_of())?
+    }
+    let diag2 = diagnose_blank_draw(
+        vs, fs, color,
+        BlankDrawInfo {
+            test_name: test_name.clone()
+            frame: 1u64
+            pass_name: "geometry"
+            draw_index: 0u32
+            shader_name: "${case_name}.blood"
+            shader_source: "// synthetic broken-draw test: ${case_name}\n"
+            vs_spirv: vs_bytes.clone()
+            fs_spirv: fs_bytes.clone()
+            pipeline: pipe_desc
+            pass_desc
+            push_bytes: push.clone()
+            vertex_count: 3u32
+            clip_vertices: clip_verts.clone()
+            observed_stats: stats2
+            barriers: sample_barriers.clone()
+            expected_rgba8: expected_rgba8.clone()
+        },
+        gpu.FaultTable.new(),
+    )?
+    assert diag2.verified_cause == expected_cause
+    rtest_assert_capsule_complete(cap_dir, expected_cause, has_expected)?
+
+    let run2_diag_json = std.sys.Fs.read_text(std.path.join(cap_dir, "diagnostic.json"))?
+    let run2_pipe_json = std.sys.Fs.read_text(std.path.join(cap_dir, "pipeline.json"))?
+    let run2_barr_json = std.sys.Fs.read_text(std.path.join(cap_dir, "barriers.json"))?
+    let run2_rd_json = diag2.to_json()
+
+    assert run1_diag_json == run2_diag_json
+    assert run1_pipe_json == run2_pipe_json
+    assert run1_barr_json == run2_barr_json
+    assert run1_rd_json == run2_rd_json
+}
+
+priv fn run_broken_draw_corpus_suite(tag: str) needs { gpu.Gpu, Control, std.sys.Fs, std.r#test.Asserts } fails { gpu.Error, image.Error, std.sys.IoError, std.Malformed } {
+    let vs_bytes = rtest_words_to_le(RTEST_TRI_VERT_SPV)
+    let col_bytes = rtest_words_to_le(RTEST_COLOR_FRAG_SPV)
+    let blk_bytes = rtest_words_to_le(RTEST_BLACK_ZERO_FRAG_SPV)
+
+    let vs = gpu.Gpu.compile_shader(.Spirv, vs_bytes.view_of())?
+    defer gpu.Gpu.destroy_shader(move vs)
+    let col_fs = gpu.Gpu.compile_shader(.Spirv, col_bytes.view_of())?
+    defer gpu.Gpu.destroy_shader(move col_fs)
+    let blk_fs = gpu.Gpu.compile_shader(.Spirv, blk_bytes.view_of())?
+    defer gpu.Gpu.destroy_shader(move blk_fs)
+
+    let color = gpu.Gpu.create_texture(gpu.TextureDesc {
+        width: 32u32
+        height: 32u32
+        format: .Rgba8Unorm
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC)
+        memory: .DeviceLocal
+    })?
+    defer gpu.Gpu.destroy_texture(move color)
+
+    let depth = gpu.Gpu.create_texture(gpu.TextureDesc {
+        width: 32u32
+        height: 32u32
+        format: .Depth32Float
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT)
+        memory: .DeviceLocal
+    })?
+    defer gpu.Gpu.destroy_texture(move depth)
+
+    let green: [f32; 4] = [0.0f32, 1.0f32, 0.0f32, 1.0f32]
+    let clear_zero = gpu.RenderPassDesc {
+        load: .Clear
+        store: .Store
+        clear: gpu.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 0.0f32 }
+    }
+
+    // Case 1: backface_culled (reversed CW triangle with CullMode.Back; also supply expected.png for diff.png test)
+    let cw0: [f32; 4] = [0.0f32, 0.5f32, 0.5f32, 1.0f32]
+    let cw1: [f32; 4] = [0.5f32, -0.5f32, 0.5f32, 1.0f32]
+    let cw2: [f32; 4] = [-0.5f32, -0.5f32, 0.5f32, 1.0f32]
+    let expected_px: Vec<u8> = Vec.filled<u8>(32u64 * 32u64 * 4u64, 255u8)
+    run_broken_draw_case(
+        tag, "backface-culled", "backface_culled",
+        vs, col_fs, vs_bytes, col_bytes,
+        color, depth, false,
+        gpu.RenderPipelineDesc { color_format: .Rgba8Unorm, push_bytes: 64u32, cull: .Back },
+        clear_zero,
+        rtest_push_tri(cw0, cw1, cw2, green),
+        [cw0, cw1, cw2],
+        expected_px,
+    )?
+
+    // Case 2: behind_camera (projected from view z = +5.0 so clip w = -5.0 <= 0)
+    let .Some(proj) = gpu.Transform.perspective_rh_reverse_z<gpu.View, gpu.Clip>(1.0471976f32, 1.0f32, 0.1f32, 100.0f32) else {
+        assert false
+        return
+    }
+    let bh0 = proj.project_point(gpu.Point.new<gpu.View>(0.0f32, 1.0f32, 5.0f32))
+    let bh1 = proj.project_point(gpu.Point.new<gpu.View>(-1.0f32, -1.0f32, 5.0f32))
+    let bh2 = proj.project_point(gpu.Point.new<gpu.View>(1.0f32, -1.0f32, 5.0f32))
+    run_broken_draw_case(
+        tag, "behind-camera", "behind_camera",
+        vs, col_fs, vs_bytes, col_bytes,
+        color, depth, false,
+        gpu.RenderPipelineDesc { color_format: .Rgba8Unorm, push_bytes: 64u32, cull: .Back },
+        clear_zero,
+        rtest_push_tri(bh0, bh1, bh2, green),
+        [bh0, bh1, bh2],
+        [],
+    )?
+
+    // Case 3: depth_rejected (front-facing CCW triangle at Reverse-Z z=0.5 with GreaterEqual against depth_clear=1.0)
+    let ccw0: [f32; 4] = [0.0f32, 0.5f32, 0.5f32, 1.0f32]
+    let ccw1: [f32; 4] = [-0.5f32, -0.5f32, 0.5f32, 1.0f32]
+    let ccw2: [f32; 4] = [0.5f32, -0.5f32, 0.5f32, 1.0f32]
+    run_broken_draw_case(
+        tag, "depth-rejected", "depth_rejected",
+        vs, col_fs, vs_bytes, col_bytes,
+        color, depth, true,
+        gpu.RenderPipelineDesc {
+            color_format: .Rgba8Unorm
+            depth_format: .Some(.Depth32Float)
+            push_bytes: 64u32
+            cull: .Back
+            depth_write: true
+            depth_compare: .GreaterEqual
+        },
+        gpu.RenderPassDesc {
+            load: .Clear
+            store: .Store
+            clear: gpu.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 0.0f32 }
+            depth_load: .Clear
+            depth_store: .DontCare
+            depth_clear: 1.0f32
+        },
+        rtest_push_tri(ccw0, ccw1, ccw2, green),
+        [ccw0, ccw1, ccw2],
+        [],
+    )?
+
+    // Case 4: constant_black_or_zero_alpha (front-facing CCW triangle outputting (0, 0, 0, 0))
+    run_broken_draw_case(
+        tag, "black-zero-alpha", "constant_black_or_zero_alpha",
+        vs, blk_fs, vs_bytes, blk_bytes,
+        color, depth, false,
+        gpu.RenderPipelineDesc { color_format: .Rgba8Unorm, push_bytes: 64u32, cull: .Back },
+        clear_zero,
+        rtest_push_tri(ccw0, ccw1, ccw2, green),
+        [ccw0, ccw1, ccw2],
+        [],
+    )?
+
+    assert Control.validation_errors() == 0u64
+    assert Control.validation_warnings() == 0u64
+}
+
+// =========================================================================
+// Live GPU test entry points (RTX 3080 discrete + Mesa llvmpipe)
+// =========================================================================
+
+test "Vulkan 1.3 discrete GPU: CCW winding, Reverse-Z depth occlusion, and mipmapped bindless Tex2d" {
+    let cfg = Config { enable_validation: true, prefer_software: false, enable_fault_buffer: true }
+    provide { Sys, Gpu.Vulkan(cfg) } {
+        run_winding_reverse_z_mipmap_suite()?
+    }
+}
+
+test "Vulkan 1.3 Mesa llvmpipe: CCW winding, Reverse-Z depth occlusion, and mipmapped bindless Tex2d" {
+    let cfg = Config { enable_validation: true, prefer_software: true, enable_fault_buffer: true }
+    provide { Sys, Gpu.Vulkan(cfg) } {
+        run_winding_reverse_z_mipmap_suite()?
+    }
+}
+
+test "Vulkan 1.3 discrete GPU: 4-probe Active Diagnostic Replay corpus and deterministic failure capsules" {
+    let cfg = Config { enable_validation: true, prefer_software: false, enable_fault_buffer: true }
+    provide { std.sys.Host, Sys, Gpu.Vulkan(cfg) } {
+        run_broken_draw_corpus_suite("rtx")?
+    }
+}
+
+test "Vulkan 1.3 Mesa llvmpipe: 4-probe Active Diagnostic Replay corpus and deterministic failure capsules" {
+    let cfg = Config { enable_validation: true, prefer_software: true, enable_fault_buffer: true }
+    provide { std.sys.Host, Sys, Gpu.Vulkan(cfg) } {
+        run_broken_draw_corpus_suite("llvmpipe")?
+    }
+}
+
+// =========================================================================
+// 3. Compile-Fail Phantom Type Suite (`pkg/gpu/spaces.blood` via blood check)
+// =========================================================================
+
+priv fn run_compile_check(dir: str, db_name: str, rel_file: str) -> (bool, str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/usr/bin/env")
+    std.sys.in_dir(mut cmd, dir)
+    std.sys.arg(mut cmd, "BLOOD_STD_STORE=0")
+    std.sys.arg(mut cmd, "/tmp/blood-dev")
+    std.sys.arg(mut cmd, "check")
+    std.sys.arg(mut cmd, "--db")
+    std.sys.arg(mut cmd, std.path.join(dir, db_name))
+    std.sys.arg(mut cmd, rel_file)
+    let out = std.sys.Process.run_status(cmd)?
+    let ok = out.status is std.sys.Exit.Code { code: 0u8 }
+    (ok, "${out.stdout}${out.stderr}")
+}
+
+test "Compile-fail: Color<Srgb> in linear ops, reversed Transform.then, and Normal in map_dir" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-gpu-cf-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let root = tmp.path()
+        let src_dir = std.path.join(root, "src")
+        std.sys.Fs.make_dir_all(src_dir)?
+
+        // Copy live `pkg/gpu/spaces.blood` verbatim into the isolated compile-fail test package.
+        let spaces_bytes = std.sys.Fs.read("pkg/gpu/spaces.blood")?
+        std.sys.Fs.write(std.path.join(src_dir, "spaces.blood"), spaces_bytes)?
+
+        let pkg_text = "Package { name: \"gpu_cf\", src: \"src\", caps: [] }\n"
+        std.sys.Fs.write(std.path.join(root, "package.blood"), std.bytes.of_str(pkg_text))?
+
+        let prelude_text = "namespace std\npub enum Option<T> { Some(T), None }\npub trait Eq {}\npub trait Show {}\npub fn std.f32.sqrt(x: f32) -> f32 { x }\npub fn std.f32.is_finite(x: f32) -> bool { x == x }\npub fn std.f32.sin_cos(x: f32) -> (f32, f32) { (x, x) }\npub fn std.f32.tan(x: f32) -> f32 { x }\npub fn std.f32.pow(a: f32, b: f32) -> f32 { a * b }\npub const std.f32.PI: f32 = 3.14159265f32\npub fn std.f64.is_finite(x: f64) -> bool { x == x }\n"
+        std.sys.Fs.write(std.path.join(src_dir, "prelude.blood"), std.bytes.of_str(prelude_text))?
+
+        // Positive control: well-typed usage must pass `blood check`.
+        let good_src = "namespace gpu\npub fn ok_spaces(a: Color<Srgb>, b: Color<Linear>, wv: Transform<World, View>, vc: Transform<View, Clip>, d: Direction<Model>, mw: Transform<Model, World>) -> (Color<Linear>, PremulColor<Linear>, Transform<World, Clip>, Direction<World>) {\n    let lin = a.to_linear()\n    (b.add(lin), lin.premul(), wv.then(vc), mw.map_dir(d))\n}\n"
+        std.sys.Fs.write(std.path.join(src_dir, "good.blood"), std.bytes.of_str(good_src))?
+        let (good_ok, good_msg) = run_compile_check(root, "db-good", "src/good.blood")?
+        if !good_ok { std.sys.Stdio.eprintln("positive control failed: ${good_msg}") }
+        assert good_ok
+
+        // Negative 1a: passing `Color<Srgb>` to `Color<Linear>.add` must fail with `type_mismatch`.
+        let bad_add_src = "namespace gpu\npub fn bad_color_add(a: Color<Srgb>, b: Color<Linear>) -> Color<Linear> { b.add(a) }\n"
+        std.sys.Fs.write(std.path.join(src_dir, "bad_add.blood"), std.bytes.of_str(bad_add_src))?
+        let (add_ok, add_msg) = run_compile_check(root, "db-add", "src/bad_add.blood")?
+        assert !add_ok && add_msg.contains("type_mismatch")
+
+        // Negative 1b: calling `.premul()` on `Color<Srgb>` must fail with `type_mismatch`.
+        let bad_premul_src = "namespace gpu\npub fn bad_color_premul(a: Color<Srgb>) -> PremulColor<Linear> { a.premul() }\n"
+        std.sys.Fs.write(std.path.join(src_dir, "bad_premul.blood"), std.bytes.of_str(bad_premul_src))?
+        let (premul_ok, premul_msg) = run_compile_check(root, "db-premul", "src/bad_premul.blood")?
+        assert !premul_ok && premul_msg.contains("type_mismatch")
+
+        // Negative 2: reversed transform composition `Transform<View, Clip>.then(Transform<World, View>)` must fail.
+        let bad_then_src = "namespace gpu\npub fn bad_then(vc: Transform<View, Clip>, wv: Transform<World, View>) -> Transform<World, Clip> { vc.then(wv) }\n"
+        std.sys.Fs.write(std.path.join(src_dir, "bad_then.blood"), std.bytes.of_str(bad_then_src))?
+        let (then_ok, then_msg) = run_compile_check(root, "db-then", "src/bad_then.blood")?
+        assert !then_ok && then_msg.contains("type_mismatch")
+
+        // Negative 3: passing `Normal<Model>` to `Transform<Model, World>.map_dir` must fail.
+        let bad_norm_src = "namespace gpu\npub fn bad_norm(mw: Transform<Model, World>, n: Normal<Model>) -> Direction<World> { mw.map_dir(n) }\n"
+        std.sys.Fs.write(std.path.join(src_dir, "bad_norm.blood"), std.bytes.of_str(bad_norm_src))?
+        let (norm_ok, norm_msg) = run_compile_check(root, "db-norm", "src/bad_norm.blood")?
+        assert !norm_ok && norm_msg.contains("type_mismatch")
+    }
+}

@@ -6,12 +6,11 @@ Docs: [`AGENTS.md`](AGENTS.md) · [`gpu-platform.md`](../../docs/design/gpu-plat
 
 ## Active Goal
 
-Slice 1 complete (bindless `pkg/gpu`, compiler `BIR -> SPIR-V 1.6` + `@grad` + `OpAtomicUMin` faults, Linux C23 `gpu.vulkan` 1.3, Twin Rung 1 SDF OKLab ΔE `0.0000` vs Three.js WebGPU). Next: Slice 2 lit 3D PBR + bindless mipmapped textures + Reverse-Z + Active Diagnostic Hypothesis Replay.
+Slice 2 complete (lit 3D PBR `twin-02-pbr`, bindless mipmaps, Reverse-Z, Active Diagnostic Hypothesis Replay, failure capsules; OKLab ΔE `0.0003`, `0.055 ms` GPU / `0.019 ms` CPU vs Three.js `0.360 ms` / `1.30 ms`). Next: Slice 3 (250k+ GPU-driven indirect instances + async compute + 4-way command-recording shootout).
 
 ## Open Defects
 
-- Warm `BIR -> SPIR-V 1.6` compile time is ~21–29 ms under `--dev` unoptimized compiler build; measure under release self-build to confirm `< 1 ms` budget.
-- `gpu.DriverToken.make_fence` emits one `lex_make_constructor` lint advice (`make` vs `new`); schedule rename in Slice 2 cleanup.
+- Warm `BIR -> SPIR-V 1.6` compile time is ~25–29 ms under `--dev` unoptimized compiler build; measure under release self-build to confirm `< 1 ms` budget.
 
 ## Unverified
 
@@ -31,6 +30,6 @@ Slice 1 complete (bindless `pkg/gpu`, compiler `BIR -> SPIR-V 1.6` + `@grad` + `
 - [x] Slice 1B: `compiler/` `@vertex`/`@fragment`/`@compute` check, `@grad`, `BIR -> SPIR-V 1.6`, deterministic `OpAtomicUMin` fault pass (`spirv-val` clean).
 - [x] Slice 1C: `gpu.vulkan` Linux C23 Vulkan 1.3 backend (lazy loader, BDA, bindless table, `dynamicRendering`, `synchronization2`, timeline semaphores, offscreen PNG + XCB, timestamps).
 - [x] Slice 1D: Twin Rung 1 (raymarched SDF + `@grad` vs. Three.js TSL: OKLab ΔE `0.0000`, `0.017 ms` CPU vs `0.48 ms` JS) + deterministic `NormalizeZero`/`SliceOob` fault corpus (5/5 byte-identical on RTX 3080 & `llvmpipe`).
-- [ ] Slice 2: Lit 3D PBR + bindless mipmapped textures + Reverse-Z + Active Diagnostic Hypothesis Replay + failure capsules (Twin Rung 2 vs. Three.js PBR).
+- [x] Slice 2: Lit 3D PBR + bindless mipmapped textures + Reverse-Z + Active Diagnostic Hypothesis Replay + failure capsules (Twin Rung 2 vs. Three.js PBR: OKLab ΔE `0.0003`, `0.055 ms` GPU vs `0.360 ms`, `0.019 ms` CPU vs `1.30 ms` JS, `17.8 MB` vs `32.5 MB` VRAM, `0` validation errors on RTX 3080 & `llvmpipe`).
 - [ ] Slice 3: 250k+ GPU-driven indirect instances + async compute + 4-way command-recording shootout (Twin Rung 3 vs. Three.js `InstancedMesh`).
 - [ ] Slice 4: `< 1 ms` live shader hot-reload + 2×2 quad / workgroup CPU tracer CLI + optional mesh/subgroup/ray-query capability extensions.

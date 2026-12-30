@@ -336,7 +336,7 @@ pub fn ReplayProbes.infer_cause(facts: ObservedFacts, probes: ReplayProbes) -> s
     if facts.visible_samples > 0u64 { return "ok" }
     if probes.cull_none_visible_samples > 0u64 { return "backface_culled" }
     if probes.depth_always_visible_samples > 0u64 { return "depth_rejected" }
-    if probes.solid_color_visible_samples > 0u64 { return "fragment_output_invisible" }
+    if probes.solid_color_visible_samples > 0u64 { return "constant_black_or_zero_alpha" }
     "clipped_or_offscreen"
 }
 

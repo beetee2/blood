@@ -1,0 +1,17 @@
+/// `twin_02_pbr`: Blood + Vulkan 1.3 lit 3D PBR showcase & benchmark
+/// (Cook-Torrance GGX, bindless mipmapped textures, Reverse-Z depth, BDA vertex pulling)
+/// matching `bench/gpu/twin-02-pbr/three/index.html`.
+Package {
+    name: "twin_02_pbr"
+    src: "."
+    entry: "twin_02_pbr.main"
+    caps: [.Env, .Fs, .Stdio, .Clock, .Process]
+    deps: [
+        Dep { name: "gpu" },
+        Dep { name: "gpu.vulkan", allow_ffi: true },
+        Dep { name: "image" },
+    ]
+    batches: [
+        Batch { name: "twin_02_pbr", include: ["bench/gpu/twin-02-pbr/blood/*.blood"] }
+    ]
+}

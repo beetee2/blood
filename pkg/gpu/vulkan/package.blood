@@ -14,7 +14,7 @@ Package {
     name: "gpu.vulkan"
     src: "."
     caps: []
-    test_caps: [.Env, .Fs, .Stdio]
+    test_caps: [.Env, .Fs, .Process, .Stdio]
     deps: [Dep { name: "gpu" }, Dep { name: "image" }]
     ffi: Ffi {
         symbols: ["blood_vk_*"]

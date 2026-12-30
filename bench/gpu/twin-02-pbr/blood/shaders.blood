@@ -1,0 +1,394 @@
+/// Canonical Blood GPU PBR shaders (`@vertex vs_pbr`, `@fragment fs_pbr`) and shared CPU
+/// reference shading (`shade_pbr_linear`) for Twin Rung 2 (`twin-02-pbr`).
+///
+/// Compiled to SPIR-V 1.6 via:
+///   blood build --emit spirv twin_02_pbr.vs_pbr -o /tmp/twin02-spv/vs_pbr.spv
+///   blood build --emit spirv twin_02_pbr.fs_pbr -o /tmp/twin02-spv/fs_pbr.spv
+///   blood build --dev --emit spirv twin_02_pbr.fs_pbr -o /tmp/twin02-spv/fs_pbr_dev.spv
+namespace twin_02_pbr
+
+// ---------------------------------------------------------------------------
+// Push-constant & vertex-output ABI structs (scalar block layout, 80 B <= 128 B)
+// ---------------------------------------------------------------------------
+
+/// Inline 80-byte push-constant payload for lit 3D PBR drawing with BDA vertex pulling
+/// and bindless mipmapped texture sampling.
+@repr(C)
+@derive(Copy)
+pub struct PbrPush {
+    pub vertices: gpu.Slice<f32>
+    pub transforms: gpu.Slice<f32>
+    pub albedo_tex: gpu.Tex2d
+    pub sampler_id: gpu.SamplerId
+    pub use_tex: u32
+    pub draw_offset: u32
+    pub base_color: [f32; 4]
+    pub metalness: f32
+    pub roughness: f32
+    pub _pad0: f32
+    pub _pad1: f32
+}
+
+/// Vertex-to-fragment interpolated PBR surface attributes.
+@repr(C)
+@derive(Copy)
+pub struct PbrVsOut {
+    @builtin(clip_pos) pub clip_pos: [f32; 4]
+    @location(0) pub world_pos: [f32; 3]
+    @location(1) pub world_normal: [f32; 3]
+    @location(2) pub uv: [f32; 2]
+}
+
+// ---------------------------------------------------------------------------
+// CPU fallback definitions for GPU math, BDA slice, and bindless texture intrinsics
+// (`compiler/spirv/lower_bir.blood` lowers calls to `gpu_*` directly to SPIR-V
+//  GLSL.std.450, PhysicalStorageBuffer64, and bindless DescriptorIndexing ops.)
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn gpu_sqrt(x: f32) -> f32 {
+    if x <= 0.0f32 { 0.0f32 } else { std.f32.sqrt(x) }
+}
+
+@inline
+priv fn gpu_exp2(x: f32) -> f32 {
+    std.f32.pow(2.0f32, x)
+}
+
+@inline
+priv fn gpu_pow(x: f32, y: f32) -> f32 {
+    std.f32.pow(x, y)
+}
+
+@inline
+priv fn gpu_min(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+@inline
+priv fn gpu_max(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+@inline
+priv fn gpu_clamp(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+@inline
+priv fn gpu_mix(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+@inline
+priv fn gpu_dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+@inline
+priv fn gpu_length(v: [f32; 3]) -> f32 {
+    gpu_sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+}
+
+@inline
+priv fn gpu_normalize(v: [f32; 3]) -> [f32; 3] {
+    let l = gpu_length(v)
+    if l <= 1.0e-20f32 { [0.0f32, 1.0f32, 0.0f32] } else { [v[0] / l, v[1] / l, v[2] / l] }
+}
+
+/// CPU stub for BDA `Slice<f32>` element load (lowered to guarded `PhysicalStorageBuffer` load in SPIR-V).
+priv fn gpu_slice_load_f32(s: gpu.Slice<f32>, idx: u32) -> f32 {
+    let _ = s
+    let _ = idx
+    0.0f32
+}
+
+/// CPU stub for bindless 2D texture sampling (lowered to `OpImageSampleImplicitLod` in SPIR-V).
+priv fn gpu_tex_sample(tex_slot: u32, sampler_slot: u32, uv: [f32; 2]) -> [f32; 4] {
+    let _ = tex_slot
+    let _ = sampler_slot
+    let _ = uv
+    [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+}
+
+// ---------------------------------------------------------------------------
+// Pure vector & Cook-Torrance GGX PBR shading (shared verbatim CPU + SPIR-V)
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn add3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+@inline
+priv fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+@inline
+priv fn mul3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] * b[0], a[1] * b[1], a[2] * b[2]]
+}
+
+@inline
+priv fn scale3(v: [f32; 3], s: f32) -> [f32; 3] {
+    [v[0] * s, v[1] * s, v[2] * s]
+}
+
+@inline
+priv fn mix3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [
+        gpu_mix(a[0], b[0], t),
+        gpu_mix(a[1], b[1], t),
+        gpu_mix(a[2], b[2], t),
+    ]
+}
+
+/// Exact IEC 61966-2-1 piecewise linear-to-sRGB transfer per channel.
+priv fn linear_to_srgb_ch(c_in: f32) -> f32 {
+    let c = gpu_clamp(c_in, 0.0f32, 1.0f32)
+    if c <= 0.0031308f32 {
+        c * 12.92f32
+    } else {
+        gpu_pow(gpu_max(c, 0.0031308f32), 1.0f32 / 2.4f32) * 1.055f32 - 0.055f32
+    }
+}
+
+/// Analytic DFG approximation (Lazarov / Karis) matching Three.js r186 `DFGLUT`.
+priv fn dfg_approx(roughness: f32, dot_nv: f32) -> [f32; 2] {
+    let rx = roughness * -1.0f32 + 1.0f32
+    let ry = roughness * -0.0275f32 + 0.0425f32
+    let rz = roughness * -0.572f32 + 1.04f32
+    let rw = roughness * 0.022f32 - 0.04f32
+    let a004 = gpu_min(rx * rx, gpu_exp2(-9.28f32 * dot_nv)) * rx + ry
+    [-1.04f32 * a004 + rz, 1.04f32 * a004 + rw]
+}
+
+/// Evaluates one analytical directional light under Three.js r186 `MeshStandardNodeMaterial`
+/// (Cook-Torrance GGX, Smith-Correlated visibility, Epic Schlick Fresnel, glTF fresnel_mix
+/// diffuse energy conservation, and Turquin multi-scattering specular compensation).
+priv fn eval_dir_light(
+    n: [f32; 3],
+    v: [f32; 3],
+    dot_nv: f32,
+    light_dir: [f32; 3],
+    light_color: [f32; 3],
+    diffuse_color: [f32; 3],
+    f0: [f32; 3],
+    alpha: f32,
+    ms_comp: [f32; 3],
+) -> [f32; 3] {
+    let inv_pi = 0.31830988618f32
+    let dot_nl = gpu_clamp(gpu_dot(n, light_dir), 0.0f32, 1.0f32)
+    if dot_nl <= 0.0f32 {
+        return [0.0f32, 0.0f32, 0.0f32]
+    }
+    let irradiance = scale3(light_color, dot_nl)
+
+    let h_sum = add3(light_dir, v)
+    let h_len = gpu_length(h_sum)
+    let h = if h_len > 1.0e-6f32 { scale3(h_sum, 1.0f32 / h_len) } else { n }
+    let dot_nh = gpu_clamp(gpu_dot(n, h), 0.0f32, 1.0f32)
+    let dot_vh = gpu_clamp(gpu_dot(v, h), 0.0f32, 1.0f32)
+
+    // Epic SIGGRAPH '13 Schlick Fresnel approximation (exact match to Three.js F_Schlick).
+    let fresnel_t = gpu_exp2((-5.55473f32 * dot_vh - 6.98316f32) * dot_vh)
+    let f_dielectric = 0.04f32 * (1.0f32 - fresnel_t) + fresnel_t
+    let f_spec: [f32; 3] = [
+        f0[0] * (1.0f32 - fresnel_t) + fresnel_t,
+        f0[1] * (1.0f32 - fresnel_t) + fresnel_t,
+        f0[2] * (1.0f32 - fresnel_t) + fresnel_t,
+    ]
+
+    // GGX NDF (D_GGX)
+    let a2 = alpha * alpha
+    let d_denom = dot_nh * dot_nh * (a2 - 1.0f32) + 1.0f32
+    let d_ggx = (a2 / gpu_max(d_denom * d_denom, 1.0e-10f32)) * inv_pi
+
+    // Height-correlated Smith visibility (V_GGX_SmithCorrelated)
+    let gv = dot_nl * gpu_sqrt(gpu_max(a2 + (1.0f32 - a2) * dot_nv * dot_nv, 1.0e-10f32))
+    let gl = dot_nv * gpu_sqrt(gpu_max(a2 + (1.0f32 - a2) * dot_nl * dot_nl, 1.0e-10f32))
+    let v_ggx = 0.5f32 / gpu_max(gv + gl, 1.0e-6f32)
+
+    // Direct diffuse (glTF fresnel_mix: dielectric interface reflection subtracted)
+    let direct_diff = mul3(irradiance, scale3(diffuse_color, inv_pi * (1.0f32 - f_dielectric)))
+    // Direct specular with multi-scattering compensation
+    let spec_brdf = scale3(f_spec, v_ggx * d_ggx)
+    let direct_spec = mul3(mul3(irradiance, spec_brdf), ms_comp)
+    add3(direct_diff, direct_spec)
+}
+
+/// Shared Cook-Torrance GGX PBR shading function executed identically on Vulkan GPU and CPU reference.
+/// Inputs (`albedo`, lights) are strictly linear RGB; output is IEC 61966-2-1 sRGB RGBA.
+pub fn shade_pbr_linear(
+    albedo: [f32; 3],
+    metalness: f32,
+    roughness_in: f32,
+    world_pos: [f32; 3],
+    world_normal: [f32; 3],
+    cam_pos: [f32; 3],
+) -> [f32; 4] {
+    let inv_pi = 0.31830988618f32
+    let n_len = gpu_length(world_normal)
+    let n = if n_len > 1.0e-6f32 { scale3(world_normal, 1.0f32 / n_len) } else { [0.0f32, 1.0f32, 0.0f32] }
+    let v_raw = sub3(cam_pos, world_pos)
+    let v_len = gpu_length(v_raw)
+    let v = if v_len > 1.0e-6f32 { scale3(v_raw, 1.0f32 / v_len) } else { [0.0f32, 0.0f32, 1.0f32] }
+    let dot_nv = gpu_clamp(gpu_dot(n, v), 0.0f32, 1.0f32)
+
+    let roughness = gpu_clamp(roughness_in, 0.0525f32, 1.0f32)
+    let alpha = roughness * roughness
+
+    let diffuse_color = scale3(albedo, 1.0f32 - metalness)
+    let f0 = mix3([0.04f32, 0.04f32, 0.04f32], albedo, metalness)
+
+    // Multi-scattering energy compensation (Turquin / Fdez-Aguera) matching Three.js r186.
+    let fab = dfg_approx(roughness, dot_nv)
+    let ess = gpu_clamp(fab[0] + fab[1], 1.0e-4f32, 1.0f32)
+    let inv_ess_minus_1 = (1.0f32 / ess) - 1.0f32
+    let ms_comp: [f32; 3] = [
+        f0[0] * inv_ess_minus_1 + 1.0f32,
+        f0[1] * inv_ess_minus_1 + 1.0f32,
+        f0[2] * inv_ess_minus_1 + 1.0f32,
+    ]
+
+    // Key light: dir = normalize(0.6, 0.85, 0.55), linear (1.0, 0.96, 0.90) * 3.0
+    let key_dir = gpu_normalize([0.6f32, 0.85f32, 0.55f32])
+    let key_col: [f32; 3] = [3.0f32, 2.88f32, 2.70f32]
+    let lit_key = eval_dir_light(n, v, dot_nv, key_dir, key_col, diffuse_color, f0, alpha, ms_comp)
+
+    // Fill light: dir = normalize(-0.7, 0.45, 0.4), linear (0.55, 0.72, 1.0) * 0.9
+    let fill_dir = gpu_normalize([-0.7f32, 0.45f32, 0.4f32])
+    let fill_col: [f32; 3] = [0.495f32, 0.648f32, 0.90f32]
+    let lit_fill = eval_dir_light(n, v, dot_nv, fill_dir, fill_col, diffuse_color, f0, alpha, ms_comp)
+
+    // Hemisphere ambient: mix(ground(0.10,0.09,0.08), sky(0.22,0.30,0.44), n.y*0.5+0.5) * 0.6
+    let hemi_w = gpu_clamp(n[1] * 0.5f32 + 0.5f32, 0.0f32, 1.0f32)
+    let hemi_irr = mix3(
+        [0.06f32, 0.054f32, 0.048f32],
+        [0.132f32, 0.180f32, 0.264f32],
+        hemi_w,
+    )
+    let fss_ess_d = 0.04f32 * fab[0] + fab[1]
+    let ems = 1.0f32 - ess
+    let favg_d = 0.04f32 + 0.96f32 * 0.047619f32
+    let fms_d = (fss_ess_d * favg_d) / gpu_max(1.0f32 - ems * favg_d, 1.0e-4f32)
+    let scatter_d = gpu_clamp(fss_ess_d + fms_d * ems, 0.0f32, 1.0f32)
+    let indirect_diff = mul3(hemi_irr, scale3(diffuse_color, inv_pi * (1.0f32 - scatter_d)))
+
+    let col = add3(add3(lit_key, lit_fill), indirect_diff)
+    [
+        linear_to_srgb_ch(col[0]),
+        linear_to_srgb_ch(col[1]),
+        linear_to_srgb_ch(col[2]),
+        1.0f32,
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Entry points: `@vertex vs_pbr` & `@fragment fs_pbr`
+// ---------------------------------------------------------------------------
+
+/// BDA vertex-pulling PBR vertex shader (vertex_stride = 0; pulls 8 floats/vertex from `push.vertices`
+/// and per-draw MVP/Model/NormalMat from `push.transforms` at `push.draw_offset`).
+@vertex
+pub fn vs_pbr(push: PbrPush, @builtin(vertex_id) vid: u32) -> PbrVsOut {
+    let vbase = vid * 8u32
+    let px = gpu_slice_load_f32(push.vertices, vbase)
+    let py = gpu_slice_load_f32(push.vertices, vbase + 1u32)
+    let pz = gpu_slice_load_f32(push.vertices, vbase + 2u32)
+    let nx = gpu_slice_load_f32(push.vertices, vbase + 3u32)
+    let ny = gpu_slice_load_f32(push.vertices, vbase + 4u32)
+    let nz = gpu_slice_load_f32(push.vertices, vbase + 5u32)
+    let u = gpu_slice_load_f32(push.vertices, vbase + 6u32)
+    let v = gpu_slice_load_f32(push.vertices, vbase + 7u32)
+
+    let tb = push.draw_offset
+    // Column-major MVP (floats 0..16)
+    let mvp0 = gpu_slice_load_f32(push.transforms, tb)
+    let mvp1 = gpu_slice_load_f32(push.transforms, tb + 1u32)
+    let mvp2 = gpu_slice_load_f32(push.transforms, tb + 2u32)
+    let mvp3 = gpu_slice_load_f32(push.transforms, tb + 3u32)
+    let mvp4 = gpu_slice_load_f32(push.transforms, tb + 4u32)
+    let mvp5 = gpu_slice_load_f32(push.transforms, tb + 5u32)
+    let mvp6 = gpu_slice_load_f32(push.transforms, tb + 6u32)
+    let mvp7 = gpu_slice_load_f32(push.transforms, tb + 7u32)
+    let mvp8 = gpu_slice_load_f32(push.transforms, tb + 8u32)
+    let mvp9 = gpu_slice_load_f32(push.transforms, tb + 9u32)
+    let mvp10 = gpu_slice_load_f32(push.transforms, tb + 10u32)
+    let mvp11 = gpu_slice_load_f32(push.transforms, tb + 11u32)
+    let mvp12 = gpu_slice_load_f32(push.transforms, tb + 12u32)
+    let mvp13 = gpu_slice_load_f32(push.transforms, tb + 13u32)
+    let mvp14 = gpu_slice_load_f32(push.transforms, tb + 14u32)
+    let mvp15 = gpu_slice_load_f32(push.transforms, tb + 15u32)
+
+    let cx = mvp0 * px + mvp4 * py + mvp8 * pz + mvp12
+    let cy = mvp1 * px + mvp5 * py + mvp9 * pz + mvp13
+    let cz = mvp2 * px + mvp6 * py + mvp10 * pz + mvp14
+    let cw = mvp3 * px + mvp7 * py + mvp11 * pz + mvp15
+
+    // Column-major Model matrix (floats 16..32)
+    let mb = tb + 16u32
+    let m0 = gpu_slice_load_f32(push.transforms, mb)
+    let m1 = gpu_slice_load_f32(push.transforms, mb + 1u32)
+    let m2 = gpu_slice_load_f32(push.transforms, mb + 2u32)
+    let m4 = gpu_slice_load_f32(push.transforms, mb + 4u32)
+    let m5 = gpu_slice_load_f32(push.transforms, mb + 5u32)
+    let m6 = gpu_slice_load_f32(push.transforms, mb + 6u32)
+    let m8 = gpu_slice_load_f32(push.transforms, mb + 8u32)
+    let m9 = gpu_slice_load_f32(push.transforms, mb + 9u32)
+    let m10 = gpu_slice_load_f32(push.transforms, mb + 10u32)
+    let m12 = gpu_slice_load_f32(push.transforms, mb + 12u32)
+    let m13 = gpu_slice_load_f32(push.transforms, mb + 13u32)
+    let m14 = gpu_slice_load_f32(push.transforms, mb + 14u32)
+
+    let wx = m0 * px + m4 * py + m8 * pz + m12
+    let wy = m1 * px + m5 * py + m9 * pz + m13
+    let wz = m2 * px + m6 * py + m10 * pz + m14
+
+    // Column-major 3x3 NormalTransform (floats 32..41)
+    let nb = tb + 32u32
+    let n0 = gpu_slice_load_f32(push.transforms, nb)
+    let n1 = gpu_slice_load_f32(push.transforms, nb + 1u32)
+    let n2 = gpu_slice_load_f32(push.transforms, nb + 2u32)
+    let n3 = gpu_slice_load_f32(push.transforms, nb + 3u32)
+    let n4 = gpu_slice_load_f32(push.transforms, nb + 4u32)
+    let n5 = gpu_slice_load_f32(push.transforms, nb + 5u32)
+    let n6 = gpu_slice_load_f32(push.transforms, nb + 6u32)
+    let n7 = gpu_slice_load_f32(push.transforms, nb + 7u32)
+    let n8 = gpu_slice_load_f32(push.transforms, nb + 8u32)
+
+    let wnx = n0 * nx + n3 * ny + n6 * nz
+    let wny = n1 * nx + n4 * ny + n7 * nz
+    let wnz = n2 * nx + n5 * ny + n8 * nz
+
+    PbrVsOut {
+        clip_pos: [cx, cy, cz, cw]
+        world_pos: [wx, wy, wz]
+        world_normal: [wnx, wny, wnz]
+        uv: [u, v]
+    }
+}
+
+/// Bindless mipmapped Cook-Torrance GGX PBR fragment shader.
+@fragment
+pub fn fs_pbr(
+    push: PbrPush,
+    @location(0) world_pos: [f32; 3],
+    @location(1) world_normal: [f32; 3],
+    @location(2) uv: [f32; 2],
+) -> [f32; 4] {
+    let cb = push.draw_offset + 44u32
+    let cam_pos: [f32; 3] = [
+        gpu_slice_load_f32(push.transforms, cb),
+        gpu_slice_load_f32(push.transforms, cb + 1u32),
+        gpu_slice_load_f32(push.transforms, cb + 2u32),
+    ]
+    let albedo: [f32; 3] = if push.use_tex != 0u32 {
+        let s = gpu_tex_sample(push.albedo_tex.slot, push.sampler_id.slot, uv)
+        [s[0], s[1], s[2]]
+    } else {
+        [push.base_color[0], push.base_color[1], push.base_color[2]]
+    }
+    shade_pbr_linear(albedo, push.metalness, push.roughness, world_pos, world_normal, cam_pos)
+}

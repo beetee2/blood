@@ -248,6 +248,7 @@ int32_t blood_vk_create_texture(
     uint32_t *out_storage_slot
 );
 void    blood_vk_destroy_texture(uint64_t dev, uint64_t tex_handle);
+int32_t blood_vk_generate_mipmaps(uint64_t dev, uint64_t tex_handle);
 
 int32_t blood_vk_create_sampler(
     uint64_t dev,
@@ -293,9 +294,21 @@ int32_t blood_vk_copy_buf_to_tex(
     uint32_t width, uint32_t height, uint32_t bpp, uint64_t aligned_bpr,
     uint64_t dst_tex
 );
+int32_t blood_vk_copy_buf_to_tex_mip(
+    uint64_t dev, uint64_t enc,
+    uint64_t src_buf, uint64_t src_off,
+    uint32_t width, uint32_t height, uint32_t bpp, uint64_t aligned_bpr,
+    uint64_t dst_tex, uint32_t mip_level
+);
 int32_t blood_vk_copy_tex_to_buf(
     uint64_t dev, uint64_t enc,
     uint64_t src_tex,
+    uint64_t dst_buf, uint64_t dst_off,
+    uint32_t width, uint32_t height, uint32_t bpp, uint64_t aligned_bpr
+);
+int32_t blood_vk_copy_tex_mip_to_buf(
+    uint64_t dev, uint64_t enc,
+    uint64_t src_tex, uint32_t mip_level,
     uint64_t dst_buf, uint64_t dst_off,
     uint32_t width, uint32_t height, uint32_t bpp, uint64_t aligned_bpr
 );

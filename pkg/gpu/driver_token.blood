@@ -46,7 +46,7 @@ pub fn DriverToken.issuer(tok: DriverToken) -> u64 { tok.issuer }
 
 /// Mints a `Fence` stamped with this backend's `issuer` epoch.
 @inline @budget(max_heap_allocs: 0)
-pub fn DriverToken.make_fence(tok: DriverToken, device_gen: u64, serial: u64) -> Fence {
+pub fn DriverToken.new_fence(tok: DriverToken, device_gen: u64, serial: u64) -> Fence {
     lease_fence(tok.issuer, device_gen, serial)
 }
 
