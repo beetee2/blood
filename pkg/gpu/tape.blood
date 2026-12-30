@@ -1,0 +1,289 @@
+/// Pure-Blood dense `@repr(C)` GPU command tape (`caps: []`, zero FFI).
+///
+/// Preallocates a flat packet array (`TapePacket`, 32 B exact) and an inline push-constant byte
+/// arena (`push_arena`). Steady-state recording (`clear`, `record_*`, views) runs strictly under
+/// `@budget(max_heap_allocs: 0)` and fails closed returning `false` if preallocated capacity would
+/// be exceeded. Backends (e.g. `gpu.vulkan.Control.replay_render_tape`) replay the entire tape in
+/// one single FFI crossing with zero per-draw FFI or mutex overhead.
+namespace gpu
+
+/// Exact byte size of `TapePacket` (verified by `static_assert` in `vk_linux.c`).
+pub const TAPE_PACKET_BYTES: u64 = 32u64
+
+/// Opcode tags stored in `TapePacket.op` (must match `BLOOD_VK_TAPE_OP_*` in `vk_linux.h`).
+pub const TAPE_OP_SET_PIPELINE: u32 = 1u32
+pub const TAPE_OP_PUSH_CONSTANTS: u32 = 2u32
+pub const TAPE_OP_SET_INDEX_BUF: u32 = 3u32
+pub const TAPE_OP_DRAW: u32 = 4u32
+pub const TAPE_OP_DRAW_INDEXED: u32 = 5u32
+pub const TAPE_OP_DRAW_INDEXED_INDIRECT: u32 = 6u32
+pub const TAPE_OP_DRAW_INDEXED_INDIRECT_COUNT: u32 = 7u32
+
+/// Sentinel stored in `TapePacket.e` for `TAPE_OP_DRAW_INDEXED_INDIRECT_COUNT` when both
+/// `offset` and `count_offset` are zero (requires 0 bytes from `push_arena`).
+pub const TAPE_OFFSET_ZERO_SENTINEL: u32 = 0xFFFF_FFFFu32
+
+/// Dense 32-byte `@repr(C)` command packet shared byte-for-byte with native backend replay loops.
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct TapePacket {
+    pub op: u32 = 0u32
+    pub a: u32 = 0u32
+    pub b: u32 = 0u32
+    pub c: u32 = 0u32
+    pub d: u32 = 0u32
+    pub e: u32 = 0u32
+    pub handle_lo: u32 = 0u32
+    pub handle_hi: u32 = 0u32
+}
+
+/// Preallocated dense render command tape + inline push-constant arena.
+/// Only `CommandTape.with_capacity` allocates on the heap; all steady-state recording and replay
+/// accessors carry `@budget(max_heap_allocs: 0)`.
+pub struct CommandTape {
+    priv packets: Vec<TapePacket>
+    priv packet_len: u64
+    priv push_arena: Vec<u8>
+    priv push_len: u64
+}
+
+/// Allocates a `CommandTape` with fixed capacities `max_packets` and `max_push_bytes`.
+pub fn CommandTape.with_capacity(max_packets: u64, max_push_bytes: u64) -> CommandTape {
+    CommandTape {
+        packets: Vec.filled<TapePacket>(max_packets, TapePacket {})
+        packet_len: 0u64
+        push_arena: Vec.filled<u8>(max_push_bytes, 0u8)
+        push_len: 0u64
+    }
+}
+
+/// Resets packet and push-arena cursors to zero without freeing or reallocating backing storage.
+@inline @budget(max_heap_allocs: 0)
+pub fn CommandTape.clear(mut t: CommandTape) {
+    t.packet_len = 0u64
+    t.push_len = 0u64
+}
+
+/// Number of recorded `TapePacket` entries currently in the tape.
+@inline @budget(max_heap_allocs: 0)
+pub fn CommandTape.len(t: CommandTape) -> u64 { t.packet_len }
+
+/// Maximum number of `TapePacket` entries this tape can hold without reallocating.
+@inline @budget(max_heap_allocs: 0)
+pub fn CommandTape.capacity(t: CommandTape) -> u64 { t.packets.len() }
+
+/// Returns `true` when zero packets have been recorded since creation or the last `clear`.
+@inline @budget(max_heap_allocs: 0)
+pub fn CommandTape.is_empty(t: CommandTape) -> bool { t.packet_len == 0u64 }
+
+/// Number of bytes currently used in the inline push-constant arena.
+@inline @budget(max_heap_allocs: 0)
+pub fn CommandTape.push_bytes_len(t: CommandTape) -> u64 { t.push_len }
+
+/// Maximum byte capacity of the inline push-constant arena.
+@inline @budget(max_heap_allocs: 0)
+pub fn CommandTape.push_bytes_capacity(t: CommandTape) -> u64 { t.push_arena.len() }
+
+/// Read-only slice of the recorded `TapePacket` stream (`0..t.len()`).
+@inline @budget(max_heap_allocs: 0)
+pub fn CommandTape.packets_view(t: CommandTape) -> [TapePacket] {
+    t.packets[0u64..t.packet_len]
+}
+
+/// Read-only slice of the populated inline push-constant byte arena (`0..t.push_bytes_len()`).
+@inline @budget(max_heap_allocs: 0)
+pub fn CommandTape.push_arena_view(t: CommandTape) -> [u8] {
+    t.push_arena[0u64..t.push_len]
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn tape_lo(v: u64) -> u32 { (v & 0xFFFF_FFFFu64).to_u32() }
+
+@inline @budget(max_heap_allocs: 0)
+priv fn tape_hi(v: u64) -> u32 { (v >> 32u64).to_u32() }
+
+@inline @budget(max_heap_allocs: 0)
+priv fn tape_push_packet(mut t: CommandTape, pkt: TapePacket) -> bool {
+    if t.packet_len >= t.packets.len() { return false }
+    t.packets[t.packet_len] = pkt
+    t.packet_len += 1u64
+    true
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn tape_write_u64_le(mut dst: Vec<u8>, off: u64, v: u64) {
+    dst[off + 0u64] = (v & 0xFFu64).to_u8()
+    dst[off + 1u64] = ((v >> 8u64) & 0xFFu64).to_u8()
+    dst[off + 2u64] = ((v >> 16u64) & 0xFFu64).to_u8()
+    dst[off + 3u64] = ((v >> 24u64) & 0xFFu64).to_u8()
+    dst[off + 4u64] = ((v >> 32u64) & 0xFFu64).to_u8()
+    dst[off + 5u64] = ((v >> 40u64) & 0xFFu64).to_u8()
+    dst[off + 6u64] = ((v >> 48u64) & 0xFFu64).to_u8()
+    dst[off + 7u64] = ((v >> 56u64) & 0xFFu64).to_u8()
+}
+
+/// Records a graphics pipeline bind (`pipeline_raw` obtained from the owning backend, e.g. `Control.pipeline_raw`).
+@budget(max_heap_allocs: 0)
+pub fn CommandTape.record_set_pipeline(mut t: CommandTape, pipeline_raw: u64) -> bool {
+    if pipeline_raw == 0u64 { return false }
+    tape_push_packet(mut t, TapePacket {
+        op: TAPE_OP_SET_PIPELINE
+        handle_lo: tape_lo(pipeline_raw)
+        handle_hi: tape_hi(pipeline_raw)
+    })
+}
+
+/// Copies `bytes` (`<= MAX_PUSH_BYTES`, 4-byte aligned) into `push_arena` and records a push-constant update.
+@budget(max_heap_allocs: 0)
+pub fn CommandTape.record_push_constants(mut t: CommandTape, bytes: [u8]) -> bool {
+    let n = bytes.len()
+    if n > MAX_PUSH_BYTES || (n & 3u64) != 0u64 { return false }
+    if t.packet_len >= t.packets.len() { return false }
+    let cap = t.push_arena.len()
+    if n > cap || t.push_len > cap - n { return false }
+    if t.push_len > 0xFFFF_FFFEu64 { return false }
+    let off = t.push_len
+    let i: u64 = 0u64
+    while i < n {
+        t.push_arena[off + i] = bytes[i]
+        i += 1u64
+    }
+    t.push_len = off + n
+    t.packets[t.packet_len] = TapePacket {
+        op: TAPE_OP_PUSH_CONSTANTS
+        a: off.to_u32()
+        b: n.to_u32()
+    }
+    t.packet_len += 1u64
+    true
+}
+
+/// Records an index buffer bind (`buf_raw` obtained from the owning backend, e.g. `Control.buffer_raw`).
+@budget(max_heap_allocs: 0)
+pub fn CommandTape.record_set_index_buffer(
+    mut t: CommandTape,
+    buf_raw: u64,
+    format: IndexFormat,
+    offset: u64,
+    size: u64,
+) -> bool {
+    if buf_raw == 0u64 { return false }
+    let elem_sz = format.byte_size()
+    if (offset % elem_sz) != 0u64 || (size % elem_sz) != 0u64 { return false }
+    let fmt_u32: u32 = match format { .U16 => 0u32, .U32 => 1u32 }
+    tape_push_packet(mut t, TapePacket {
+        op: TAPE_OP_SET_INDEX_BUF
+        a: fmt_u32
+        b: tape_lo(offset)
+        c: tape_hi(offset)
+        d: tape_lo(size)
+        e: tape_hi(size)
+        handle_lo: tape_lo(buf_raw)
+        handle_hi: tape_hi(buf_raw)
+    })
+}
+
+/// Records a non-indexed draw (`vkCmdDraw`).
+@budget(max_heap_allocs: 0)
+pub fn CommandTape.record_draw(
+    mut t: CommandTape,
+    vertices: u32,
+    instances: u32,
+    first_vertex: u32,
+    first_instance: u32,
+) -> bool {
+    tape_push_packet(mut t, TapePacket {
+        op: TAPE_OP_DRAW
+        a: vertices
+        b: instances
+        c: first_vertex
+        d: first_instance
+    })
+}
+
+/// Records an indexed draw (`vkCmdDrawIndexed`).
+@budget(max_heap_allocs: 0)
+pub fn CommandTape.record_draw_indexed(
+    mut t: CommandTape,
+    indices: u32,
+    instances: u32,
+    first_index: u32,
+    base_vertex: i32,
+    first_instance: u32,
+) -> bool {
+    tape_push_packet(mut t, TapePacket {
+        op: TAPE_OP_DRAW_INDEXED
+        a: indices
+        b: instances
+        c: first_index
+        d: base_vertex.to_u32()
+        e: first_instance
+    })
+}
+
+/// Records an indirect indexed draw (`vkCmdDrawIndexedIndirect`).
+@budget(max_heap_allocs: 0)
+pub fn CommandTape.record_draw_indexed_indirect(
+    mut t: CommandTape,
+    indirect_raw: u64,
+    offset: u64,
+    draw_count: u32,
+    stride: u32,
+) -> bool {
+    if indirect_raw == 0u64 { return false }
+    if (offset & 3u64) != 0u64 || (stride & 3u32) != 0u32 { return false }
+    tape_push_packet(mut t, TapePacket {
+        op: TAPE_OP_DRAW_INDEXED_INDIRECT
+        a: tape_lo(offset)
+        b: tape_hi(offset)
+        c: draw_count
+        d: stride
+        handle_lo: tape_lo(indirect_raw)
+        handle_hi: tape_hi(indirect_raw)
+    })
+}
+
+/// Records a GPU-counted indirect indexed draw (`vkCmdDrawIndexedIndirectCount`).
+/// Zero `(offset, count_offset)` consumes zero push-arena bytes; non-zero 64-bit offsets are
+/// stored as 16 inline bytes in `push_arena` (failing closed if arena capacity is insufficient).
+@budget(max_heap_allocs: 0)
+pub fn CommandTape.record_draw_indexed_indirect_count(
+    mut t: CommandTape,
+    indirect_raw: u64,
+    offset: u64,
+    count_raw: u64,
+    count_offset: u64,
+    max_draw_count: u32,
+    stride: u32,
+) -> bool {
+    if indirect_raw == 0u64 || count_raw == 0u64 { return false }
+    if (offset & 3u64) != 0u64 || (count_offset & 3u64) != 0u64 || (stride & 3u32) != 0u32 { return false }
+    if t.packet_len >= t.packets.len() { return false }
+
+    let off_ref: u32 = if offset == 0u64 && count_offset == 0u64 {
+        TAPE_OFFSET_ZERO_SENTINEL
+    } else {
+        let cap = t.push_arena.len()
+        if cap < 16u64 || t.push_len > cap - 16u64 || t.push_len >= TAPE_OFFSET_ZERO_SENTINEL.to_u64() {
+            return false
+        }
+        let off = t.push_len
+        tape_write_u64_le(mut t.push_arena, off, offset)
+        tape_write_u64_le(mut t.push_arena, off + 8u64, count_offset)
+        t.push_len = off + 16u64
+        off.to_u32()
+    }
+
+    t.packets[t.packet_len] = TapePacket {
+        op: TAPE_OP_DRAW_INDEXED_INDIRECT_COUNT
+        a: tape_lo(count_raw)
+        b: tape_hi(count_raw)
+        c: max_draw_count
+        d: stride
+        e: off_ref
+        handle_lo: tape_lo(indirect_raw)
+        handle_hi: tape_hi(indirect_raw)
+    }
+    t.packet_len += 1u64
+    true
+}

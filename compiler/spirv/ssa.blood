@@ -229,6 +229,7 @@ pub enum SpirvInstKind {
     // Device-scope relaxed atomics
     AtomicIAdd { ptr: u32, val: u32 }
     AtomicUMin { ptr: u32, val: u32 }
+    AtomicUMax { ptr: u32, val: u32 }
     AtomicLoad { ptr: u32 }
     AtomicStore { ptr: u32, val: u32 }
 
@@ -480,7 +481,8 @@ pub fn inst_reads(kind: SpirvInstKind) -> Vec<u32> {
         SpirvInstKind.ConvertUToPtr { addr } => [addr]
         SpirvInstKind.ConvertPtrToU { ptr } | SpirvInstKind.Load { ptr, .. } | SpirvInstKind.AtomicLoad { ptr } => [ptr]
         SpirvInstKind.Store { ptr, val, .. } | SpirvInstKind.AtomicIAdd { ptr, val }
-        | SpirvInstKind.AtomicUMin { ptr, val } | SpirvInstKind.AtomicStore { ptr, val } => [ptr, val]
+        | SpirvInstKind.AtomicUMin { ptr, val } | SpirvInstKind.AtomicUMax { ptr, val }
+        | SpirvInstKind.AtomicStore { ptr, val } => [ptr, val]
         SpirvInstKind.Select { cond, true_val, false_val } => [cond, true_val, false_val]
         SpirvInstKind.CompositeExtract { composite, .. } => [composite]
         SpirvInstKind.CompositeInsert { elem, composite, .. } => [elem, composite]

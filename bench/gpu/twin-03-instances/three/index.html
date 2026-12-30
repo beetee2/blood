@@ -1,0 +1,342 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>twin-03-instances — Three.js WebGPU Compute + InstancedMesh Reference Twin</title>
+  <link rel="icon" href="data:,">
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #000;
+    }
+    canvas {
+      display: block;
+      width: 1920px;
+      height: 1080px;
+    }
+  </style>
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "/vendor/three/build/three.webgpu.js",
+      "three/webgpu": "/vendor/three/build/three.webgpu.js",
+      "three/tsl": "/vendor/three/build/three.tsl.js"
+    }
+  }
+  </script>
+</head>
+<body>
+  <script type="module">
+    import * as THREE from 'three/webgpu';
+    import {
+      Fn,
+      If,
+      Return,
+      float,
+      uint,
+      vec3,
+      vec4,
+      uniform,
+      storage,
+      instanceIndex,
+      positionGeometry,
+      normalGeometry,
+      varying,
+      sin,
+      cos,
+      exp,
+      sqrt,
+      pow,
+      clamp,
+      max,
+      mix,
+      dot,
+      length,
+      normalize,
+      select,
+    } from 'three/tsl';
+
+    const WIDTH = 1920;
+    const HEIGHT = 1080;
+
+    // Exact locked grid constants: 500 x 500 = 250,000 instances (2,000,000 triangles)
+    const N_X = 500;
+    const N_Z = 500;
+    const COUNT = N_X * N_Z;
+
+    const params = new URLSearchParams(window.location.search);
+    const hasTimeParam = params.has('time');
+    const isStaticParam = params.get('static') === '1' || params.get('static') === 'true';
+    const hasStaticGlobal = typeof window.__STATIC_TIME__ === 'number';
+    const fixedTime = hasTimeParam
+      ? Number(params.get('time'))
+      : hasStaticGlobal
+        ? window.__STATIC_TIME__
+        : isStaticParam
+          ? 0.0
+          : null;
+
+    const uTime = uniform(fixedTime !== null ? fixedTime : 0.0);
+
+    // Exact IEC 61966-2-1 sRGB encode (JS scalar helper for canvas clear color)
+    function srgbEncodeScalar(c) {
+      const clamped = Math.min(Math.max(c, 0.0), 1.0);
+      return clamped <= 0.0031308
+        ? clamped * 12.92
+        : 1.055 * Math.pow(clamped, 1.0 / 2.4) - 0.055;
+    }
+
+    // Exact IEC 61966-2-1 sRGB encode per channel (TSL)
+    const srgbChannel = Fn(([cIn]) => {
+      const c = clamp(cIn, 0.0, 1.0);
+      const low = c.mul(12.92);
+      const high = pow(max(c, float(0.0031308)), float(1.0 / 2.4)).mul(1.055).sub(0.055);
+      return select(c.lessThanEqual(0.0031308), low, high);
+    });
+
+    // Unit flat-shaded octahedron: 24 vertices, 24 indices = 8 CCW outward triangles
+    function buildOctahedron() {
+      const pY = [0, 1, 0];
+      const nY = [0, -1, 0];
+      const pX = [1, 0, 0];
+      const nX = [-1, 0, 0];
+      const pZ = [0, 0, 1];
+      const nZ = [0, 0, -1];
+
+      const faces = [
+        // Top 4
+        [pY, pZ, pX],
+        [pY, pX, nZ],
+        [pY, nZ, nX],
+        [pY, nX, pZ],
+        // Bottom 4
+        [nY, pX, pZ],
+        [nY, nZ, pX],
+        [nY, nX, nZ],
+        [nY, pZ, nX],
+      ];
+
+      const positions = new Float32Array(24 * 3);
+      const normals = new Float32Array(24 * 3);
+      const indices = new Uint16Array(24);
+
+      let vOff = 0;
+      for (let f = 0; f < faces.length; f++) {
+        const [p0, p1, p2] = faces[f];
+        const e1x = p1[0] - p0[0];
+        const e1y = p1[1] - p0[1];
+        const e1z = p1[2] - p0[2];
+        const e2x = p2[0] - p0[0];
+        const e2y = p2[1] - p0[1];
+        const e2z = p2[2] - p0[2];
+
+        const cx = e1y * e2z - e1z * e2y;
+        const cy = e1z * e2x - e1x * e2z;
+        const cz = e1x * e2y - e1y * e2x;
+        const len = Math.hypot(cx, cy, cz);
+        const nx = cx / len;
+        const ny = cy / len;
+        const nz = cz / len;
+
+        // Verify strictly outward face normal: dot(n, p0 + p1 + p2) > 0
+        const sumX = p0[0] + p1[0] + p2[0];
+        const sumY = p0[1] + p1[1] + p2[1];
+        const sumZ = p0[2] + p1[2] + p2[2];
+        const outwardDot = nx * sumX + ny * sumY + nz * sumZ;
+        if (!(outwardDot > 0.0)) {
+          throw new Error(`Octahedron face ${f} normal is not outward (dot=${outwardDot})`);
+        }
+
+        const verts = [p0, p1, p2];
+        for (let k = 0; k < 3; k++) {
+          const v = verts[k];
+          const base = vOff * 3;
+          positions[base] = v[0];
+          positions[base + 1] = v[1];
+          positions[base + 2] = v[2];
+          normals[base] = nx;
+          normals[base + 1] = ny;
+          normals[base + 2] = nz;
+          indices[vOff] = vOff;
+          vOff++;
+        }
+      }
+
+      const geom = new THREE.BufferGeometry();
+      geom.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+      geom.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+      geom.setIndex(new THREE.BufferAttribute(indices, 1));
+      return geom;
+    }
+
+    async function init() {
+      const renderer = new THREE.WebGPURenderer({ antialias: false });
+      renderer.setPixelRatio(1);
+      renderer.setSize(WIDTH, HEIGHT, false);
+      renderer.toneMapping = THREE.NoToneMapping;
+      renderer.outputColorSpace = THREE.LinearSRGBColorSpace;
+      document.body.appendChild(renderer.domElement);
+
+      await renderer.init();
+
+      const scene = new THREE.Scene();
+
+      // Clear canvas with exact IEC 61966-2-1 sRGB-encoded bg_linear = (0.03, 0.05, 0.09)
+      const bgLinear = [0.03, 0.05, 0.09];
+      const bgSrgb = bgLinear.map(srgbEncodeScalar);
+      scene.background = new THREE.Color().setRGB(
+        bgSrgb[0],
+        bgSrgb[1],
+        bgSrgb[2],
+        THREE.LinearSRGBColorSpace
+      );
+
+      const camera = new THREE.PerspectiveCamera(48, WIDTH / HEIGHT, 0.5, 450.0);
+      camera.position.set(0.0, 42.0, 95.0);
+      camera.up.set(0.0, 1.0, 0.0);
+      camera.lookAt(0.0, 0.0, -10.0);
+      camera.updateMatrixWorld();
+
+      // StorageInstancedBufferAttribute holding vec4(bx, y, bz, s) for all 250,000 instances
+      const instancePosScaleAttr = new THREE.StorageInstancedBufferAttribute(COUNT, 4);
+      const instancePosScaleStorage = storage(instancePosScaleAttr, 'vec4', COUNT);
+
+      // WebGPU compute shader updating all 250,000 instances every frame
+      const updateInstances = Fn(() => {
+        If(instanceIndex.greaterThanEqual(uint(COUNT)), () => {
+          Return();
+        });
+
+        const ix = float(instanceIndex.mod(uint(N_X)));
+        const iz = float(instanceIndex.div(uint(N_X)));
+        const bx = ix.sub(249.5);
+        const bz = iz.sub(249.5);
+
+        const dist = sqrt(bx.mul(bx).add(bz.mul(bz)));
+        const y = float(2.4)
+          .mul(sin(dist.mul(0.08).sub(uTime.mul(2.2))))
+          .mul(exp(dist.mul(-0.0025)))
+          .add(
+            float(0.6)
+              .mul(cos(bx.mul(0.11).add(uTime.mul(1.5))))
+              .mul(sin(bz.mul(0.11).sub(uTime.mul(1.3))))
+          );
+        const s = float(0.28).add(float(0.08).mul(sin(dist.mul(0.12).add(uTime.mul(1.8)))));
+
+        instancePosScaleStorage.element(instanceIndex).assign(vec4(bx, y, bz, s));
+      })().compute(COUNT, [256]).setName('UpdateInstances250k');
+
+      // Per-instance storage attribute read in vertex shader
+      const instPosScale = instancePosScaleStorage.toAttribute();
+      const worldPosNode = instPosScale.xyz.add(positionGeometry.mul(instPosScale.w));
+
+      const tColor = clamp(instPosScale.y.add(2.5).div(5.0), 0.0, 1.0);
+      const albedoNode = mix(vec3(0.08, 0.24, 0.58), vec3(0.92, 0.42, 0.16), tColor);
+
+      const vWorldPos = varying(worldPosNode, 'vWorldPos');
+      const vNormal = varying(normalGeometry, 'vNormal');
+      const vAlbedo = varying(albedoNode, 'vAlbedo');
+
+      const shadeFragment = Fn(() => {
+        const bgLin = vec3(0.03, 0.05, 0.09);
+        const eye = vec3(0.0, 42.0, 95.0);
+        const lightDir = normalize(vec3(0.55, 0.80, 0.45));
+
+        const n = normalize(vNormal);
+        const ndotl = max(dot(n, lightDir), 0.0);
+        const hemi = mix(
+          vec3(0.08, 0.10, 0.14),
+          vec3(0.20, 0.28, 0.42),
+          n.y.mul(0.5).add(0.5)
+        );
+
+        const lit = vAlbedo.mul(hemi.add(vec3(1.0, 0.96, 0.90).mul(ndotl.mul(1.35))));
+
+        const camD = length(vWorldPos.sub(eye));
+        const fog = float(1.0).sub(exp(camD.mul(camD).mul(-0.000018)));
+        const fogged = mix(lit, bgLin, fog);
+
+        // Reinhard tone map
+        const mapped = fogged.div(fogged.add(vec3(1.0, 1.0, 1.0)));
+
+        // Exact IEC 61966-2-1 sRGB encode
+        const srgb = vec3(
+          srgbChannel(mapped.x),
+          srgbChannel(mapped.y),
+          srgbChannel(mapped.z)
+        );
+
+        return vec4(srgb, 1.0);
+      });
+
+      const geometry = buildOctahedron();
+      const material = new THREE.MeshBasicNodeMaterial();
+      material.positionNode = worldPosNode;
+      material.colorNode = shadeFragment();
+
+      const instancedMesh = new THREE.InstancedMesh(geometry, material, COUNT);
+      instancedMesh.name = 'OctahedronWave250k';
+      instancedMesh.frustumCulled = false;
+
+      // Initialize identity matrices once so instanceMatrix is valid if referenced internally
+      const mArr = instancedMesh.instanceMatrix.array;
+      for (let i = 0; i < COUNT; i++) {
+        const off = i * 16;
+        mArr[off] = 1.0;
+        mArr[off + 5] = 1.0;
+        mArr[off + 10] = 1.0;
+        mArr[off + 15] = 1.0;
+      }
+      instancedMesh.instanceMatrix.needsUpdate = true;
+
+      scene.add(instancedMesh);
+
+      window.renderer = renderer;
+      window.scene = scene;
+      window.camera = camera;
+      window.instancedMesh = instancedMesh;
+      window.uTime = uTime;
+      window.__BG_SRGB_FLOAT__ = bgSrgb;
+      window.__BACKEND__ = renderer.backend?.constructor?.name ?? 'unknown';
+      console.log(
+        'twin-03-instances backend:',
+        window.__BACKEND__,
+        'isWebGPU:',
+        Boolean(renderer.backend?.isWebGPUBackend),
+        'count:',
+        COUNT,
+        'triangles:',
+        COUNT * 8
+      );
+
+      const startMs = performance.now();
+
+      function renderFrame(nowMs) {
+        if (fixedTime !== null) {
+          uTime.value = fixedTime;
+        } else {
+          uTime.value = (nowMs - startMs) * 0.001;
+        }
+
+        renderer.compute(updateInstances);
+        renderer.render(scene, camera);
+
+        if (!window.__READY__) {
+          window.__READY__ = true;
+        }
+        requestAnimationFrame(renderFrame);
+      }
+
+      requestAnimationFrame(renderFrame);
+    }
+
+    init().catch((err) => {
+      console.error('twin-03-instances init failed:', err);
+      window.__ERROR__ = String(err && err.stack ? err.stack : err);
+    });
+  </script>
+</body>
+</html>

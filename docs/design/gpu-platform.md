@@ -98,14 +98,19 @@ The Blood runtime hazard tracker consumes `ShaderAccessSummary` plus the declara
 
 ## 5. Command Recording & Submission Shootout Architecture
 
-No single command-recording pattern is assumed fastest across all draw counts and hardware. The runtime interface stays decoupled from the recording implementation so Slices 1 and 3 empirically benchmark four paths on real discrete Vulkan hardware:
+No single command-recording pattern is assumed fastest across all draw counts and hardware. Slice 3 empirically benchmarked all four recording paths on discrete Vulkan 1.3 hardware (**NVIDIA GeForce RTX 3080**, `1920x1080` Reverse-Z `Depth32Float`, unit octahedra, identical `vs_instance`/`fs_instance`, pixel-for-pixel verified at `100` draws with `0 B` diff and `0` validation errors):
 
-1. **Direct native C23 recording:** Each pass operation invokes the thin C23 shim directly.
-2. **Dense Blood command tapes:** Worker threads record cache-aligned `@repr(C)` command packets into pre-allocated `@budget(max_heap_allocs: 0)` Blood buffers, run the barrier solver over the stream, and cross FFI once per command buffer into a tight C23 replay loop.
-3. **Parallel multi-threaded recording:** `std.tasks` workers record secondary/primary command buffers concurrently using one `VkCommandPool` per worker thread.
-4. **GPU-driven indirect execution:** Compute culling/LOD compacts draw records into a GPU buffer and submits via `vkCmdDrawIndexedIndirectCount` or `vkCmdDispatchIndirect`.
+| Draw Count | Path 1: Direct C23 (`draw_indexed`) CPU / GPU | Path 2: Dense Blood `CommandTape` CPU / GPU | Path 3: 8-Worker MT `VkCommandPool`s CPU / GPU | Path 4a: GPU Indirect (`N` draws) CPU / GPU | Path 4b: GPU Cull + Compact (`drawCount=1`) CPU / GPU | Empirical Winner |
+|---:|---:|---:|---:|---:|---:|---|
+| **`100`** | `0.031` / `0.019 ms` | **`0.025` / `0.018 ms`** | `0.131` / `0.049 ms` | `0.038` / `0.022 ms` | `0.045` / `0.023 ms` | **Path 2 (`CommandTape`)** — 24% lower CPU than Direct C23; amortizes FFI & mutex with zero thread overhead. |
+| **`10,000`** | `0.351` / `0.476 ms` | `0.274` / `0.476 ms` | `0.175` / `0.510 ms` | **`0.030` / `0.109 ms`** | **`0.077` / `0.046 ms`** | **Path 4 (`IndirectCount`)** — 11.7× faster CPU & 4.4× faster GPU than Direct (Path 3 wins CPU-only passes by 2.0× over Direct / 1.57× over Tape). |
+| **`250,000`** | `8.449` / `11.684 ms` | `6.700` / `11.875 ms` | `1.320` / `11.777 ms` | **`0.085` / `2.236 ms`** | **`0.051` / `0.258 ms`** | **Path 4 (`IndirectCount`)** — 99× faster CPU (Path 4a) and 166× faster CPU / 45× faster GPU when frustum-culled + compacted (Path 4b, `93,660` visible). |
 
-Keep the winning path (or workload-threshold dispatch between measured winners) documented with hardware timestamp receipts.
+### Locked-in workload-threshold dispatch policy
+
+1. **Default CPU-driven passes (`< ~4,000` draws):** Use **Path 2 (Dense Blood `@repr(C)` `CommandTape` + single-FFI `Control.replay_render_tape`)**. It runs strictly under `@budget(max_heap_allocs: 0)` and beats per-draw Direct C23 by ~24–28% across every tier by collapsing `N` FFI/mutex crossings into one tight replay loop.
+2. **Large non-indirect CPU-driven passes (`>= ~4,000` discrete draws that cannot be GPU-generated):** Use **Path 3 (`Control.submit_mt_draws_depth` with per-worker `VkCommandPool` secondary CBs)**. Thread + pool setup (~`0.11 ms`) amortizes past ~4k draws and yields `1.57×–5.1×` CPU speedup over single-threaded recording (`6.4×` over Direct C23 at `250k`).
+3. **High-count instanced/culled workloads (`>= ~1,000` objects or any frustum/LOD-culled scene):** Use **Path 4 (`AsyncCompute` cull/compaction -> `VK_KHR_timeline_semaphore` -> `vkCmdDrawIndexedIndirectCount`)**. Constant `O(1)` CPU cost (`0.03–0.08 ms`) and dramatic GPU front-end savings (`2.24 ms` for 250k discrete indirect draws; `0.258 ms` when compacted into 1 instanced indirect draw).
 
 ## 6. Raw Linux Vulkan 1.3+ Backend (`gpu.vulkan`)
 

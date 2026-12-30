@@ -114,6 +114,7 @@ priv fn is_gpu_builtin_intrinsic(cname: str, arity: u64) -> bool {
     // BDA Slice / MutSlice & fault helpers
     if (leaf == "gpu_slice_load_f32" || leaf == "gpu_slice_load_u32") && arity == 2u64 { return true }
     if (leaf == "gpu_mut_slice_store_f32" || leaf == "gpu_mut_slice_store_u32") && arity == 3u64 { return true }
+    if (leaf == "gpu_atomic_add_u32" || leaf == "gpu_atomic_max_u32") && arity == 3u64 { return true }
     if leaf == "gpu_fault_buf_addr" && arity == 0u64 { return true }
 
     // Bindless texture & storage image helpers
@@ -1849,6 +1850,55 @@ priv fn lower_bir_function(
 
                         cur_bb_id = bb_after
                         insts = []
+                    }
+                    // 3b. BDA guarded `MutSlice<u32>` atomics: `gpu_atomic_add_u32(slice, idx, val) -> u32`, `gpu_atomic_max_u32(slice, idx, val) -> u32`
+                    else if (leaf == "gpu_atomic_add_u32" || leaf == "gpu_atomic_max_u32") && arg_ids.len() == 3u64 {
+                        let is_add = leaf == "gpu_atomic_add_u32"
+                        let slice_val = arg_ids[0]
+                        let idx32 = lb_to_u32(mut cx, mut insts, arg_ids[1], arg_tys[1])
+                        let op_val = lb_to_u32(mut cx, mut insts, arg_ids[2], arg_tys[2])
+                        let addr = lb_emit(mut cx, mut insts, u64_ty, SpirvInstKind.CompositeExtract { composite: slice_val, index: 0u32 })
+                        let count = lb_emit(mut cx, mut insts, u32_ty, SpirvInstKind.CompositeExtract { composite: slice_val, index: 1u32 })
+                        insts.push(SpirvInst {
+                            id: 0u32, ty: void_ty,
+                            kind: SpirvInstKind.SliceBoundsCheck { index: idx32, count },
+                            loc: Option.Some(SpirvDebugLoc { file: cx.source_file.clone(), line: line_no, col: 0u32 }),
+                        })
+                        let tmp_ptr = lb_emit(mut cx, mut insts, cx.spv.ty_ptr(SpirvStorageClass.Function, u32_ty), SpirvInstKind.Variable { storage: SpirvStorageClass.Function })
+                        let def_val = lb_emit(mut cx, mut insts, u32_ty, SpirvInstKind.ConstU32 { value: 0u32 })
+                        insts.push(SpirvInst { id: 0u32, ty: void_ty, kind: SpirvInstKind.Store { ptr: tmp_ptr, val: def_val } })
+                        let in_bounds = lb_emit(mut cx, mut insts, bool_ty, SpirvInstKind.ULessThan { lhs: idx32, rhs: count })
+                        let c0_64 = lb_emit(mut cx, mut insts, u64_ty, SpirvInstKind.ConstU64 { value: 0u64 })
+                        let non_null = lb_emit(mut cx, mut insts, bool_ty, SpirvInstKind.INotEqual { lhs: addr, rhs: c0_64 })
+                        let safe = lb_emit(mut cx, mut insts, bool_ty, SpirvInstKind.LogicalAnd { lhs: in_bounds, rhs: non_null })
+
+                        let bb_ok = cx.spv.fresh_id()
+                        let bb_after = cx.spv.fresh_id()
+                        spv_blocks.push(SpirvBlock {
+                            id: cur_bb_id, insts,
+                            term: SpirvTerm.SelectionMergeBranch { merge_bb: bb_after, cond: safe, true_bb: bb_ok, false_bb: bb_after },
+                        })
+                        let ok_insts: Vec<SpirvInst> = []
+                        let idx64 = lb_emit(mut cx, mut ok_insts, u64_ty, SpirvInstKind.UConvert { src: idx32 })
+                        let c4_64 = lb_emit(mut cx, mut ok_insts, u64_ty, SpirvInstKind.ConstU64 { value: 4u64 })
+                        let byte_off = lb_emit(mut cx, mut ok_insts, u64_ty, SpirvInstKind.IMul { lhs: idx64, rhs: c4_64 })
+                        let elem_addr = lb_emit(mut cx, mut ok_insts, u64_ty, SpirvInstKind.IAdd { lhs: addr, rhs: byte_off })
+                        let blk_ty = lb_bda_elem_block(mut cx, false)
+                        let blk_ptr = lb_emit(mut cx, mut ok_insts, cx.spv.ty_ptr(SpirvStorageClass.PhysicalStorageBuffer, blk_ty), SpirvInstKind.ConvertUToPtr { addr: elem_addr })
+                        let c0_32 = lb_emit(mut cx, mut ok_insts, u32_ty, SpirvInstKind.ConstU32 { value: 0u32 })
+                        let e_ptr = lb_emit(mut cx, mut ok_insts, cx.spv.ty_ptr(SpirvStorageClass.PhysicalStorageBuffer, u32_ty), SpirvInstKind.AccessChain { base: blk_ptr, indices: [c0_32] })
+                        let prev_val = lb_emit(
+                            mut cx, mut ok_insts, u32_ty,
+                            if is_add { SpirvInstKind.AtomicIAdd { ptr: e_ptr, val: op_val } }
+                            else { SpirvInstKind.AtomicUMax { ptr: e_ptr, val: op_val } },
+                        )
+                        ok_insts.push(SpirvInst { id: 0u32, ty: void_ty, kind: SpirvInstKind.Store { ptr: tmp_ptr, val: prev_val } })
+                        spv_blocks.push(SpirvBlock { id: bb_ok, insts: ok_insts, term: SpirvTerm.Branch { target: bb_after } })
+
+                        cur_bb_id = bb_after
+                        insts = []
+                        let res = lb_emit(mut cx, mut insts, u32_ty, SpirvInstKind.Load { ptr: tmp_ptr })
+                        reg_map.insert(dst, res)
                     }
                     // 4. Fault buffer address helper
                     else if leaf == "gpu_fault_buf_addr" && arg_ids.len() == 0u64 {

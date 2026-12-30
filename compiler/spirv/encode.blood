@@ -157,6 +157,7 @@ priv const OP_ATOMIC_LOAD: u32 = 227u32
 priv const OP_ATOMIC_STORE: u32 = 228u32
 priv const OP_ATOMIC_I_ADD: u32 = 234u32
 priv const OP_ATOMIC_U_MIN: u32 = 237u32
+priv const OP_ATOMIC_U_MAX: u32 = 239u32
 priv const OP_PHI: u32 = 245u32
 priv const OP_LOOP_MERGE: u32 = 246u32
 priv const OP_SELECTION_MERGE: u32 = 247u32
@@ -422,7 +423,8 @@ pub fn encode_spirv_words(m: SpirvModule) -> Result<Vec<u32>, str> {
                 }
                 match inst.kind {
                     SpirvInstKind.AtomicIAdd { .. } | SpirvInstKind.AtomicUMin { .. }
-                    | SpirvInstKind.AtomicLoad { .. } | SpirvInstKind.AtomicStore { .. } => {
+                    | SpirvInstKind.AtomicUMax { .. } | SpirvInstKind.AtomicLoad { .. }
+                    | SpirvInstKind.AtomicStore { .. } => {
                         need_atomic_consts = true
                         need_u32_extra = true
                         if inst.ty.to_u64() < m.types.len() {
@@ -908,6 +910,7 @@ pub fn encode_spirv_words(m: SpirvModule) -> Result<Vec<u32>, str> {
                     SpirvInstKind.ImageWrite { image, coord, texel } => emit_op(mut body, OP_IMAGE_WRITE, [image, coord, texel])
                     SpirvInstKind.AtomicIAdd { ptr, val } => emit_op(mut body, OP_ATOMIC_I_ADD, [rty, rid, ptr, st.scope_device_id, st.sem_relaxed_id, val])
                     SpirvInstKind.AtomicUMin { ptr, val } => emit_op(mut body, OP_ATOMIC_U_MIN, [rty, rid, ptr, st.scope_device_id, st.sem_relaxed_id, val])
+                    SpirvInstKind.AtomicUMax { ptr, val } => emit_op(mut body, OP_ATOMIC_U_MAX, [rty, rid, ptr, st.scope_device_id, st.sem_relaxed_id, val])
                     SpirvInstKind.AtomicLoad { ptr } => emit_op(mut body, OP_ATOMIC_LOAD, [rty, rid, ptr, st.scope_device_id, st.sem_relaxed_id])
                     SpirvInstKind.AtomicStore { ptr, val } => emit_op(mut body, OP_ATOMIC_STORE, [ptr, st.scope_device_id, st.sem_relaxed_id, val])
                     SpirvInstKind.FunctionCall { callee, args } => {

@@ -254,7 +254,8 @@ pub fn extract_access_summary(m: SpirvModule, entry_idx: u64) -> ShaderAccessSum
                                 field_flags.insert(fi, prev | ACCESS_WRITE)
                             }
                         }
-                        SpirvInstKind.AtomicIAdd { ptr, .. } | SpirvInstKind.AtomicUMin { ptr, .. } | SpirvInstKind.AtomicStore { ptr, .. } => {
+                        SpirvInstKind.AtomicIAdd { ptr, .. } | SpirvInstKind.AtomicUMin { ptr, .. }
+                        | SpirvInstKind.AtomicUMax { ptr, .. } | SpirvInstKind.AtomicStore { ptr, .. } => {
                             if id_field.lookup(ptr) is Option.Some(fi) {
                                 let prev = field_flags.lookup(fi) ?? 0u32
                                 field_flags.insert(fi, prev | ACCESS_READ | ACCESS_WRITE | ACCESS_ATOMIC)

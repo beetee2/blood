@@ -97,9 +97,33 @@ enum {
 enum { BLOOD_VK_FILTER_NEAREST = 0u, BLOOD_VK_FILTER_LINEAR = 1u };
 enum { BLOOD_VK_ADDR_CLAMP_TO_EDGE = 0u, BLOOD_VK_ADDR_REPEAT = 1u, BLOOD_VK_ADDR_MIRRORED_REPEAT = 2u };
 
-#define BLOOD_VK_INVALID_SLOT      0xFFFFFFFFu
-#define BLOOD_VK_MAX_PUSH_BYTES    128u
-#define BLOOD_VK_FAULT_RING_SLOTS  16u
+#define BLOOD_VK_INVALID_SLOT              0xFFFFFFFFu
+#define BLOOD_VK_MAX_PUSH_BYTES            128u
+#define BLOOD_VK_FAULT_RING_SLOTS          16u
+#define BLOOD_VK_TAPE_OFFSET_ZERO_SENTINEL 0xFFFFFFFFu
+
+// `gpu.TapePacket` opcodes matching `pkg/gpu/tape.blood`.
+enum {
+    BLOOD_VK_TAPE_OP_SET_PIPELINE                = 1u,
+    BLOOD_VK_TAPE_OP_PUSH_CONSTANTS              = 2u,
+    BLOOD_VK_TAPE_OP_SET_INDEX_BUF               = 3u,
+    BLOOD_VK_TAPE_OP_DRAW                        = 4u,
+    BLOOD_VK_TAPE_OP_DRAW_INDEXED                = 5u,
+    BLOOD_VK_TAPE_OP_DRAW_INDEXED_INDIRECT       = 6u,
+    BLOOD_VK_TAPE_OP_DRAW_INDEXED_INDIRECT_COUNT = 7u,
+};
+
+// Matches `gpu.TapePacket` (32 B) in `pkg/gpu/tape.blood` byte-for-byte.
+typedef struct BloodVkTapePacket {
+    uint32_t op;
+    uint32_t a;
+    uint32_t b;
+    uint32_t c;
+    uint32_t d;
+    uint32_t e;
+    uint32_t handle_lo;
+    uint32_t handle_hi;
+} BloodVkTapePacket;
 
 typedef struct BloodVkConfig {
     uint32_t enable_validation;
@@ -204,6 +228,24 @@ typedef struct BloodVkSamplerDesc {
     uint32_t address_v;
     uint32_t max_anisotropy;
 } BloodVkSamplerDesc;
+
+// Matches `RawMtDrawDesc` (112 B) in `pkg/gpu/vulkan/vulkan.blood` byte-for-byte.
+typedef struct BloodVkMtDrawDesc {
+    uint64_t              color_tex;
+    uint64_t              depth_tex;
+    uint64_t              pipeline;
+    uint64_t              index_buf;
+    uint64_t              index_offset;
+    uint32_t              index_format;
+    uint32_t              count_per_draw;
+    uint32_t              first_index;
+    int32_t               base_vertex;
+    uint32_t              draw_count;
+    uint32_t              worker_count;
+    uint32_t              push_stride;
+    uint32_t              first_instance_base;
+    BloodVkRenderPassDesc pass;
+} BloodVkMtDrawDesc;
 
 // --- Device lifecycle & queries ---
 int32_t  blood_vk_create_device(const BloodVkConfig *cfg, uint64_t *out_dev);
@@ -340,6 +382,24 @@ int32_t blood_vk_draw_indexed_indirect_count(
     uint64_t indirect_buf, uint64_t offset,
     uint64_t count_buf, uint64_t count_offset,
     uint32_t max_draw_count, uint32_t stride
+);
+int32_t blood_vk_replay_render_tape(
+    uint64_t dev,
+    uint64_t enc,
+    const BloodVkTapePacket *packets,
+    size_t packet_count,
+    const uint8_t *push_arena,
+    size_t push_arena_len
+);
+int32_t blood_vk_submit_mt_draws(
+    uint64_t dev,
+    const BloodVkMtDrawDesc *desc,
+    const uint8_t *push_data,
+    size_t push_data_len,
+    const uint64_t *wait_serials,
+    size_t wait_count,
+    uint64_t *out_serial,
+    uint64_t *out_cpu_record_submit_ns
 );
 int32_t blood_vk_end_render(uint64_t dev, uint64_t enc);
 

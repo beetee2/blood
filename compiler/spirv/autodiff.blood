@@ -64,7 +64,8 @@ priv fn validate_differentiable(m: SpirvModule, func: SpirvFunc) -> Result<(), A
                 SpirvInstKind.ImageWrite { .. } => {
                     return Result.Err(ad_err("@grad/@jacobian cannot differentiate side-effecting ImageWrite", inst.id, inst.loc))
                 }
-                SpirvInstKind.AtomicIAdd { .. } | SpirvInstKind.AtomicUMin { .. } | SpirvInstKind.AtomicStore { .. } => {
+                SpirvInstKind.AtomicIAdd { .. } | SpirvInstKind.AtomicUMin { .. }
+                | SpirvInstKind.AtomicUMax { .. } | SpirvInstKind.AtomicStore { .. } => {
                     return Result.Err(ad_err("@grad/@jacobian cannot differentiate side-effecting atomic operation", inst.id, inst.loc))
                 }
                 SpirvInstKind.Phi { .. } => {

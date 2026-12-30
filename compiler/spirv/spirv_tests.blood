@@ -1270,3 +1270,295 @@ test "spirv: BIR compute shader with gpu_slice_load_f32 + gpu_normalize + fault 
     assert compiled.fault_sites_json.contains("\"draw_id_offset\":48")
     assert_spirv_val("bir_bda_compute_fault", compiled.spv_bytes)
 }
+
+/// 10. End-to-end BIR `@compute(256, 1, 1)` culling kernel using `gpu_slice_load_u32`,
+///     `gpu_atomic_add_u32`, `gpu_atomic_max_u32`, `gpu_mut_slice_store_u32`, and
+///     `gpu_mut_slice_store_f32` PLUS `@vertex` shader using `@builtin(instance_id)` +
+///     `@builtin(vertex_id)`, validated through `/usr/bin/spirv-val --target-env vulkan1.3`.
+test "spirv: BIR @compute(256,1,1) gpu_atomic_add_u32 culling + @vertex @builtin(instance_id) pass spirv-val" {
+    // --- 10a. @compute(256, 1, 1) culling kernel with gpu_atomic_add_u32 & gpu_atomic_max_u32 ---
+    let bm = compiler.empty_module()
+    // defs:
+    // 0 = cull_cs, 1 = gpu_slice_load_u32, 2 = gpu_atomic_add_u32, 3 = gpu_atomic_max_u32,
+    // 4 = gpu_mut_slice_store_u32, 5 = gpu_mut_slice_store_f32,
+    // 6 = gpu.Slice, 7 = gpu.MutSlice, 8 = CullPush
+    bm.refs = [
+        compiler.BirRef.Callee { sym: compiler.SymbolHash { a: 300u64, b: 0u64, c: 0u64, d: 0u64 } },
+        compiler.BirRef.Callee { sym: compiler.SymbolHash { a: 301u64, b: 0u64, c: 0u64, d: 0u64 } },
+        compiler.BirRef.Callee { sym: compiler.SymbolHash { a: 302u64, b: 0u64, c: 0u64, d: 0u64 } },
+        compiler.BirRef.Callee { sym: compiler.SymbolHash { a: 303u64, b: 0u64, c: 0u64, d: 0u64 } },
+        compiler.BirRef.Callee { sym: compiler.SymbolHash { a: 304u64, b: 0u64, c: 0u64, d: 0u64 } },
+        compiler.BirRef.Callee { sym: compiler.SymbolHash { a: 305u64, b: 0u64, c: 0u64, d: 0u64 } },
+        compiler.BirRef.Layout { id: compiler.LayoutHash { a: 306u64, b: 0u64, c: 0u64, d: 0u64 } },
+        compiler.BirRef.Layout { id: compiler.LayoutHash { a: 307u64, b: 0u64, c: 0u64, d: 0u64 } },
+        compiler.BirRef.Layout { id: compiler.LayoutHash { a: 308u64, b: 0u64, c: 0u64, d: 0u64 } },
+    ]
+    bm.names = [
+        compiler.BirName { def: 0u32, name: "cull.cull_cs" },
+        compiler.BirName { def: 1u32, name: "cull.gpu_slice_load_u32" },
+        compiler.BirName { def: 2u32, name: "cull.gpu_atomic_add_u32" },
+        compiler.BirName { def: 3u32, name: "cull.gpu_atomic_max_u32" },
+        compiler.BirName { def: 4u32, name: "cull.gpu_mut_slice_store_u32" },
+        compiler.BirName { def: 5u32, name: "cull.gpu_mut_slice_store_f32" },
+        compiler.BirName { def: 6u32, name: "gpu.Slice" },
+        compiler.BirName { def: 7u32, name: "gpu.MutSlice" },
+        compiler.BirName { def: 8u32, name: "cull.CullPush" },
+    ]
+    // types: 0=Unit, 1=f32, 2=u32, 3=u64, 4=bool, 5=simd<u32,3>, 6=Slice, 7=MutSlice, 8=CullPush
+    bm.types = [
+        compiler.BirTypeNode.Unit,
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.F32 },
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U32 },
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U64 },
+        compiler.BirTypeNode.Bool,
+        compiler.BirTypeNode.Simd { lane: compiler.BirScalar.U32, width: 3u32 },
+        compiler.BirTypeNode.Struct { def: 6u32 },
+        compiler.BirTypeNode.Struct { def: 7u32 },
+        compiler.BirTypeNode.Struct { def: 8u32 },
+    ]
+    let slice_fields: Vec<compiler.BirField> = [
+        compiler.BirField { name: "addr", ty: 3u32 },
+        compiler.BirField { name: "count", ty: 2u32 },
+        compiler.BirField { name: "flags", ty: 2u32 },
+    ]
+    bm.structs = [
+        compiler.BirStructDef { def: 6u32, fields: slice_fields.clone(), field_ranges: [Option.None, Option.None, Option.None], repr: compiler.BirRepr.C { nopad: false }, copy: true },
+        compiler.BirStructDef { def: 7u32, fields: slice_fields, field_ranges: [Option.None, Option.None, Option.None], repr: compiler.BirRepr.C { nopad: false }, copy: true },
+        compiler.BirStructDef {
+            def: 8u32,
+            fields: [
+                compiler.BirField { name: "flags_in", ty: 6u32 },
+                compiler.BirField { name: "indirect_out", ty: 7u32 },
+                compiler.BirField { name: "count_out", ty: 7u32 },
+                compiler.BirField { name: "depth_out", ty: 7u32 },
+            ],
+            field_ranges: [Option.None, Option.None, Option.None, Option.None],
+            repr: compiler.BirRepr.C { nopad: false },
+            copy: true,
+        },
+    ]
+    bm.struct_order = [6u32, 7u32, 8u32]
+
+    // @compute(256, 1, 1) fn cull_cs(push: CullPush, @builtin(global_id) gid: simd<u32, 3>) {
+    //   let id = gid[0]
+    //   let visible = gpu_slice_load_u32(push.flags_in, id)
+    //   if visible != 0u32 {
+    //     let slot = gpu_atomic_add_u32(push.count_out, 0u32, 1u32)
+    //     let _ = gpu_atomic_max_u32(push.count_out, 1u32, id)
+    //     gpu_mut_slice_store_u32(push.indirect_out, slot * 5u32, 3u32)
+    //     gpu_mut_slice_store_f32(push.depth_out, slot, 1.0f32)
+    //   }
+    // }
+    let cull_fn = compiler.BirFunction {
+        def: 0u32, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: [
+            compiler.BirParam { name: "push", slot: 0u32, ty: 8u32, convention: compiler.ParamConvention.Read },
+            compiler.BirParam { name: "gid", slot: 1u32, ty: 5u32, convention: compiler.ParamConvention.Read },
+        ],
+        return_type: 0u32,
+        slots: [
+            compiler.BirSlot { id: 0u32, name: "push", ty: 8u32, kind: compiler.BirSlotKind.ParamValue },
+            compiler.BirSlot { id: 1u32, name: "gid", ty: 5u32, kind: compiler.BirSlotKind.ParamValue },
+        ],
+        reg_types: [
+            2u32, 2u32, 6u32, 2u32, 4u32, // 0:0u32, 1:id, 2:flags_in, 3:visible, 4:visible!=0
+            2u32, 7u32, 2u32, 2u32,       // 5:1u32, 6:count_out, 7:slot, 8:prev_max
+            2u32, 2u32, 2u32, 7u32, 0u32, // 9:5u32, 10:slot*5, 11:3u32, 12:indirect_out, 13:()
+            1u32, 7u32, 0u32, 0u32,       // 14:1.0f32, 15:depth_out, 16:(), 17:()
+        ],
+        blocks: [
+            compiler.BirBlock {
+                id: 0u32, label: "entry", loop_origin: Option.None,
+                insts: [
+                    t_bi(compiler.BirOp.Const { dst: 0u32, value: compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.U32, bits: 0u64 } }),
+                    t_bi(compiler.BirOp.LoadPlace { dst: 1u32, place: compiler.BirPlace { root: 1u32, projections: [compiler.BirProj.Index { index: 0u32, elem_ty: 2u32, bounds: compiler.Bounds.Proved }] } }),
+                    t_bi(compiler.BirOp.LoadPlace { dst: 2u32, place: compiler.BirPlace { root: 0u32, projections: [compiler.BirProj.Field { field_idx: 0u64, field_ty: 6u32 }] } }),
+                    t_bi(compiler.BirOp.Call { dst: 3u32, callee: 1u32, args: [
+                        compiler.BirCallArg.ByValue { reg: 2u32, convention: compiler.ParamConvention.Read },
+                        compiler.BirCallArg.ByValue { reg: 1u32, convention: compiler.ParamConvention.Read },
+                    ] }, 10u32),
+                    t_bi(compiler.BirOp.Binary { dst: 4u32, operand_ty: 2u32, op: compiler.BirBinOp.Ne, lhs: 3u32, rhs: 0u32 }),
+                ],
+                term: compiler.BirTerminator.Branch { cond: 4u32, then_bb: 1u32, else_bb: 2u32, weights: Option.None },
+            },
+            compiler.BirBlock {
+                id: 1u32, label: "visible", loop_origin: Option.None,
+                insts: [
+                    t_bi(compiler.BirOp.Const { dst: 5u32, value: compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.U32, bits: 1u64 } }),
+                    t_bi(compiler.BirOp.LoadPlace { dst: 6u32, place: compiler.BirPlace { root: 0u32, projections: [compiler.BirProj.Field { field_idx: 2u64, field_ty: 7u32 }] } }),
+                    t_bi(compiler.BirOp.Call { dst: 7u32, callee: 2u32, args: [
+                        compiler.BirCallArg.ByValue { reg: 6u32, convention: compiler.ParamConvention.Read },
+                        compiler.BirCallArg.ByValue { reg: 0u32, convention: compiler.ParamConvention.Read },
+                        compiler.BirCallArg.ByValue { reg: 5u32, convention: compiler.ParamConvention.Read },
+                    ] }, 12u32),
+                    t_bi(compiler.BirOp.Call { dst: 8u32, callee: 3u32, args: [
+                        compiler.BirCallArg.ByValue { reg: 6u32, convention: compiler.ParamConvention.Read },
+                        compiler.BirCallArg.ByValue { reg: 5u32, convention: compiler.ParamConvention.Read },
+                        compiler.BirCallArg.ByValue { reg: 1u32, convention: compiler.ParamConvention.Read },
+                    ] }, 13u32),
+                    t_bi(compiler.BirOp.Const { dst: 9u32, value: compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.U32, bits: 5u64 } }),
+                    t_bi(compiler.BirOp.Binary { dst: 10u32, operand_ty: 2u32, op: compiler.BirBinOp.IntMulWrap, lhs: 7u32, rhs: 9u32 }),
+                    t_bi(compiler.BirOp.Const { dst: 11u32, value: compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.U32, bits: 3u64 } }),
+                    t_bi(compiler.BirOp.LoadPlace { dst: 12u32, place: compiler.BirPlace { root: 0u32, projections: [compiler.BirProj.Field { field_idx: 1u64, field_ty: 7u32 }] } }),
+                    t_bi(compiler.BirOp.Call { dst: 13u32, callee: 4u32, args: [
+                        compiler.BirCallArg.ByValue { reg: 12u32, convention: compiler.ParamConvention.Read },
+                        compiler.BirCallArg.ByValue { reg: 10u32, convention: compiler.ParamConvention.Read },
+                        compiler.BirCallArg.ByValue { reg: 11u32, convention: compiler.ParamConvention.Read },
+                    ] }, 14u32),
+                    t_bi(compiler.BirOp.Const { dst: 14u32, value: compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.F32, bits: 1.0f32.to_bits().to_u64() } }),
+                    t_bi(compiler.BirOp.LoadPlace { dst: 15u32, place: compiler.BirPlace { root: 0u32, projections: [compiler.BirProj.Field { field_idx: 3u64, field_ty: 7u32 }] } }),
+                    t_bi(compiler.BirOp.Call { dst: 16u32, callee: 5u32, args: [
+                        compiler.BirCallArg.ByValue { reg: 15u32, convention: compiler.ParamConvention.Read },
+                        compiler.BirCallArg.ByValue { reg: 7u32, convention: compiler.ParamConvention.Read },
+                        compiler.BirCallArg.ByValue { reg: 14u32, convention: compiler.ParamConvention.Read },
+                    ] }, 15u32),
+                ],
+                term: compiler.BirTerminator.Jump { target: 2u32 },
+            },
+            compiler.BirBlock {
+                id: 2u32, label: "done", loop_origin: Option.None,
+                insts: [
+                    t_bi(compiler.BirOp.Const { dst: 17u32, value: compiler.BirLiteral.Unit }),
+                ],
+                term: compiler.BirTerminator.Return { value: 17u32, origin: Option.None },
+            },
+        ],
+        uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+    }
+    bm.functions = [compiler.BirFunctionEntry { def: 0u32, function: cull_fn }]
+    bm.entry = 0u32
+
+    let cull_opts_rel = ShaderCompileOptions {
+        entry_name: "main",
+        stage: SpirvStage.Compute { x: 256u32, y: 1u32, z: 1u32 },
+        param_bindings: [Option.None, Option.Some(blood.ShaderBinding.Builtin { kind: blood.ShaderBuiltin.GlobalId })],
+        instrument_faults: false,
+        shader_id: 41u32,
+        source_file: "cull_atomic.blood",
+    }
+    let cull_rel = match compile_shader_from_bir(bm, 0u32, cull_opts_rel) {
+        Result.Ok(c) => c
+        Result.Err(es) => { assert false && es.len() == 0u64; return }
+    }
+    assert cull_rel.access_summary.push_size == 64u32
+    assert cull_rel.access_summary.accesses.len() == 4u64
+    assert (cull_rel.access_summary.accesses[2].access_flags & ACCESS_ATOMIC) != 0u32
+    assert cull_rel.access_json.contains("\"atomic\":true")
+    assert_spirv_val("bir_cull_atomic_rel", cull_rel.spv_bytes)
+
+    let cull_opts_dev = ShaderCompileOptions {
+        entry_name: "main",
+        stage: SpirvStage.Compute { x: 256u32, y: 1u32, z: 1u32 },
+        param_bindings: [Option.None, Option.Some(blood.ShaderBinding.Builtin { kind: blood.ShaderBuiltin.GlobalId })],
+        instrument_faults: true,
+        shader_id: 42u32,
+        source_file: "cull_atomic.blood",
+    }
+    let cull_dev = match compile_shader_from_bir(bm, 0u32, cull_opts_dev) {
+        Result.Ok(c) => c
+        Result.Err(es) => { assert false && es.len() == 0u64; return }
+    }
+    // 5 guarded slice ops (load_u32, atomic_add_u32, atomic_max_u32, store_u32, store_f32) -> 5 SliceOob sites!
+    assert cull_dev.fault_sites.sites.len() == 5u64
+    assert_spirv_val("bir_cull_atomic_dev", cull_dev.spv_bytes)
+
+    // --- 10b. @vertex shader using @builtin(vertex_id) + @builtin(instance_id) ---
+    let vm = compiler.empty_module()
+    // defs: 0 = inst_vs, 1 = VsPush, 2 = VsOut
+    vm.refs = [
+        compiler.BirRef.Callee { sym: compiler.SymbolHash { a: 400u64, b: 0u64, c: 0u64, d: 0u64 } },
+        compiler.BirRef.Layout { id: compiler.LayoutHash { a: 401u64, b: 0u64, c: 0u64, d: 0u64 } },
+        compiler.BirRef.Layout { id: compiler.LayoutHash { a: 402u64, b: 0u64, c: 0u64, d: 0u64 } },
+    ]
+    vm.names = [
+        compiler.BirName { def: 0u32, name: "inst.inst_vs" },
+        compiler.BirName { def: 1u32, name: "inst.VsPush" },
+        compiler.BirName { def: 2u32, name: "inst.VsOut" },
+    ]
+    // types: 0=f32, 1=u32, 2=simd<f32,4>, 3=VsPush, 4=VsOut
+    vm.types = [
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.F32 },
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U32 },
+        compiler.BirTypeNode.Simd { lane: compiler.BirScalar.F32, width: 4u32 },
+        compiler.BirTypeNode.Struct { def: 1u32 },
+        compiler.BirTypeNode.Struct { def: 2u32 },
+    ]
+    vm.structs = [
+        compiler.BirStructDef {
+            def: 1u32,
+            fields: [compiler.BirField { name: "scale", ty: 0u32 }],
+            field_ranges: [Option.None],
+            repr: compiler.BirRepr.C { nopad: false },
+            copy: true,
+        },
+        compiler.BirStructDef {
+            def: 2u32,
+            fields: [
+                compiler.BirField { name: "pos", ty: 2u32 },
+                compiler.BirField { name: "color", ty: 2u32 },
+            ],
+            field_ranges: [Option.None, Option.None],
+            repr: compiler.BirRepr.C { nopad: false },
+            copy: true,
+        },
+    ]
+    vm.struct_order = [1u32, 2u32]
+
+    let vs_fn = compiler.BirFunction {
+        def: 0u32, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: [
+            compiler.BirParam { name: "push", slot: 0u32, ty: 3u32, convention: compiler.ParamConvention.Read },
+            compiler.BirParam { name: "vid", slot: 1u32, ty: 1u32, convention: compiler.ParamConvention.Read },
+            compiler.BirParam { name: "iid", slot: 2u32, ty: 1u32, convention: compiler.ParamConvention.Read },
+        ],
+        return_type: 4u32,
+        slots: [
+            compiler.BirSlot { id: 0u32, name: "push", ty: 3u32, kind: compiler.BirSlotKind.ParamValue },
+            compiler.BirSlot { id: 1u32, name: "vid", ty: 1u32, kind: compiler.BirSlotKind.ParamValue },
+            compiler.BirSlot { id: 2u32, name: "iid", ty: 1u32, kind: compiler.BirSlotKind.ParamValue },
+        ],
+        reg_types: [1u32, 1u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 2u32, 2u32, 4u32],
+        blocks: [compiler.BirBlock {
+            id: 0u32, label: "entry", loop_origin: Option.None,
+            insts: [
+                t_bi(compiler.BirOp.LoadPlace { dst: 0u32, place: compiler.BirPlace { root: 1u32, projections: [] } }),
+                t_bi(compiler.BirOp.LoadPlace { dst: 1u32, place: compiler.BirPlace { root: 2u32, projections: [] } }),
+                t_bi(compiler.BirOp.Cast { dst: 2u32, src_ty: 1u32, dst_ty: 0u32, kind: compiler.BirCastKind.IntToFloatUnsigned, src: 0u32 }),
+                t_bi(compiler.BirOp.Cast { dst: 3u32, src_ty: 1u32, dst_ty: 0u32, kind: compiler.BirCastKind.IntToFloatUnsigned, src: 1u32 }),
+                t_bi(compiler.BirOp.LoadPlace { dst: 4u32, place: compiler.BirPlace { root: 0u32, projections: [compiler.BirProj.Field { field_idx: 0u64, field_ty: 0u32 }] } }),
+                t_bi(compiler.BirOp.Binary { dst: 5u32, operand_ty: 0u32, op: compiler.BirBinOp.FloatMul, lhs: 3u32, rhs: 4u32 }),
+                t_bi(compiler.BirOp.Const { dst: 6u32, value: compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.F32, bits: 0.0f32.to_bits().to_u64() } }),
+                t_bi(compiler.BirOp.Const { dst: 7u32, value: compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.F32, bits: 1.0f32.to_bits().to_u64() } }),
+                t_bi(compiler.BirOp.MakeTuple { dst: 8u32, ty: 2u32, elems: [2u32, 5u32, 6u32, 7u32] }),
+                t_bi(compiler.BirOp.MakeTuple { dst: 9u32, ty: 2u32, elems: [5u32, 6u32, 7u32, 7u32] }),
+                t_bi(compiler.BirOp.MakeStruct { dst: 10u32, struct_hash: 2u32, fields: [8u32, 9u32] }),
+            ],
+            term: compiler.BirTerminator.Return { value: 10u32, origin: Option.None },
+        }],
+        uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+    }
+    vm.functions = [compiler.BirFunctionEntry { def: 0u32, function: vs_fn }]
+    vm.entry = 0u32
+
+    let vs_opts = ShaderCompileOptions {
+        entry_name: "main",
+        stage: SpirvStage.Vertex,
+        param_bindings: [
+            Option.None,
+            Option.Some(blood.ShaderBinding.Builtin { kind: blood.ShaderBuiltin.VertexId }),
+            Option.Some(blood.ShaderBinding.Builtin { kind: blood.ShaderBuiltin.InstanceId }),
+        ],
+        ret_field_bindings: [
+            Option.Some(blood.ShaderBinding.Builtin { kind: blood.ShaderBuiltin.ClipPos }),
+            Option.Some(blood.ShaderBinding.Location { index: 0u32 }),
+        ],
+        instrument_faults: false,
+        shader_id: 43u32,
+        source_file: "inst_vert.blood",
+    }
+    let vs_compiled = match compile_shader_from_bir(vm, 0u32, vs_opts) {
+        Result.Ok(c) => c
+        Result.Err(es) => { assert false && es.len() == 0u64; return }
+    }
+    assert_spirv_val("bir_vertex_instance_id", vs_compiled.spv_bytes)
+}

@@ -1,0 +1,18 @@
+/// `twin_03_instances`: Blood + Vulkan 1.3 250,000 GPU-driven indirect instances
+/// (`AsyncCompute` -> `Graphics` timeline sync, frustum/AABB culling, 4-way command-recording shootout)
+/// matching `bench/gpu/twin-03-instances/three/index.html`.
+Package {
+    name: "twin_03_instances"
+    src: "."
+    entry: "twin_03_instances.main"
+    caps: [.Env, .Fs, .Stdio, .Clock, .Process]
+    deps: [
+        Dep { name: "gpu" },
+        Dep { name: "gpu.vulkan", allow_ffi: true },
+        Dep { name: "image" },
+        Dep { name: "math" },
+    ]
+    batches: [
+        Batch { name: "twin_03_instances", include: ["bench/gpu/twin-03-instances/blood/*.blood"] }
+    ]
+}

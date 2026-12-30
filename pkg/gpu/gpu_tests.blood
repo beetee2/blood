@@ -1137,3 +1137,79 @@ test "TargetCensus, ClipBounds, infer_verified_cause, and CapsuleInput JSON buil
     let cmd_b = cap_in.commands_bytes()
     assert cmd_b.len() == 40u64 && cmd_b[0u64] == 'B' && cmd_b[1u64] == 'G' && cmd_b[2u64] == 'P' && cmd_b[3u64] == 'U'
 }
+
+// =========================================================================
+// tape.blood tests
+// =========================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn tape_zero_alloc_frame(mut tape: CommandTape, push16: [u8; 16]) -> bool {
+    tape.clear()
+    if !tape.record_set_pipeline(0x0001_0000_0000_0007u64) { return false }
+    if !tape.record_set_index_buffer(0x0002_0000_0000_0003u64, .U32, 16u64, 4096u64) { return false }
+    let i: u32 = 0u32
+    while i < 8u32 {
+        if !tape.record_push_constants(push16) { return false }
+        if !tape.record_draw_indexed(36u32, 1u32, 0u32, -2i32, i) { return false }
+        i += 1u32
+    }
+    if !tape.record_draw(3u32, 1u32, 0u32, 0u32) { return false }
+    if !tape.record_draw_indexed_indirect(0x0003_0000_0000_0005u64, 20u64, 4u32, 20u32) { return false }
+    if !tape.record_draw_indexed_indirect_count(0x0003_0000_0000_0005u64, 0u64, 0x0004_0000_0000_0006u64, 0u64, 100u32, 20u32) { return false }
+    if !tape.record_draw_indexed_indirect_count(0x0003_0000_0000_0005u64, 40u64, 0x0004_0000_0000_0006u64, 4u64, 64u32, 20u32) { return false }
+    tape.len() == 22u64 && tape.push_bytes_len() == 8u64 * 16u64 + 16u64
+}
+
+test "CommandTape enforces 32-byte @repr(C) TapePacket ABI, zero-alloc recording, and fail-closed capacity" {
+    assert std.mem.size_of<TapePacket>() == TAPE_PACKET_BYTES
+
+    let tape = CommandTape.with_capacity(24u64, 256u64)
+    assert tape.is_empty() && tape.len() == 0u64 && tape.capacity() == 24u64
+    assert tape.push_bytes_len() == 0u64 && tape.push_bytes_capacity() == 256u64
+
+    let push16: [u8; 16] = [
+        1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+        9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+    ]
+    for _ in 0u64..16u64 {
+        assert tape_zero_alloc_frame(mut tape, push16)
+    }
+
+    let pkts = tape.packets_view()
+    assert pkts.len() == 22u64
+    assert pkts[0].op == TAPE_OP_SET_PIPELINE && pkts[0].handle_lo == 7u32 && pkts[0].handle_hi == 0x0001_0000u32
+    assert pkts[1].op == TAPE_OP_SET_INDEX_BUF && pkts[1].a == 1u32 && pkts[1].b == 16u32 && pkts[1].d == 4096u32
+    assert pkts[2].op == TAPE_OP_PUSH_CONSTANTS && pkts[2].a == 0u32 && pkts[2].b == 16u32
+    assert pkts[3].op == TAPE_OP_DRAW_INDEXED && pkts[3].a == 36u32 && pkts[3].d == (-2i32).to_u32() && pkts[3].e == 0u32
+    assert pkts[18].op == TAPE_OP_DRAW && pkts[18].a == 3u32
+    assert pkts[19].op == TAPE_OP_DRAW_INDEXED_INDIRECT && pkts[19].a == 20u32 && pkts[19].c == 4u32
+    assert pkts[20].op == TAPE_OP_DRAW_INDEXED_INDIRECT_COUNT && pkts[20].e == TAPE_OFFSET_ZERO_SENTINEL && pkts[20].c == 100u32
+    assert pkts[21].op == TAPE_OP_DRAW_INDEXED_INDIRECT_COUNT && pkts[21].e == 128u32 && pkts[21].c == 64u32
+    let arena = tape.push_arena_view()
+    assert arena.len() == 144u64
+    assert arena[0u64] == 1u8 && arena[15u64] == 16u8
+    assert std.bytes.load_u64_le(arena, 128u64) == 40u64
+    assert std.bytes.load_u64_le(arena, 136u64) == 4u64
+
+    // Reject unaligned / oversized push constants and zero handles cleanly.
+    let small = CommandTape.with_capacity(2u64, 16u64)
+    assert !small.record_set_pipeline(0u64)
+    assert !small.record_set_index_buffer(0u64, .U32, 0u64, 16u64)
+    assert !small.record_set_index_buffer(1u64, .U32, 2u64, 16u64)
+    assert !small.record_push_constants([1u8, 2u8, 3u8])
+    let too_big: [u8; 132] = [0u8; 132]
+    assert !small.record_push_constants(too_big)
+    // Fail closed when push arena is exhausted without growing or corrupting packet_len.
+    assert small.record_push_constants(push16)
+    assert !small.record_push_constants(push16)
+    assert small.len() == 1u64 && small.push_bytes_len() == 16u64
+    // Fail closed when packet capacity is exhausted.
+    assert small.record_draw(3u32, 1u32, 0u32, 0u32)
+    assert !small.record_draw(3u32, 1u32, 0u32, 0u32)
+    assert small.len() == 2u64
+    // Zero-offset indirect-count works even with 0 push-arena capacity.
+    let zero_arena = CommandTape.with_capacity(1u64, 0u64)
+    assert zero_arena.record_draw_indexed_indirect_count(1u64, 0u64, 2u64, 0u64, 16u32, 20u32)
+    zero_arena.clear()
+    assert !zero_arena.record_draw_indexed_indirect_count(1u64, 20u64, 2u64, 0u64, 16u32, 20u32)
+}

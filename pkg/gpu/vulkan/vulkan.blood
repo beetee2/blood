@@ -37,6 +37,28 @@ pub linear struct Window {
     priv raw: u64
 }
 
+/// Configuration for multi-threaded per-worker `VkCommandPool` secondary command buffer recording.
+@derive(Eq, Show)
+pub struct MtDrawConfig {
+    pub pass_desc: gpu.RenderPassDesc = gpu.RenderPassDesc {}
+    pub index_format: gpu.IndexFormat = .U32
+    pub index_offset: u64 = 0u64
+    pub indices_per_draw: u32 = 0u32
+    pub first_index: u32 = 0u32
+    pub base_vertex: i32 = 0i32
+    pub first_instance_base: u32 = 0u32
+    pub draw_count: u32 = 0u32
+    pub worker_count: u32 = 4u32
+    pub push_stride: u32 = 0u32
+}
+
+/// Result returned by `Control.submit_mt_draws` / `Control.submit_mt_draws_depth`.
+@derive(Copy, Eq, Show)
+pub struct MtDrawResult {
+    pub fence: gpu.Fence
+    pub cpu_record_submit_ns: u64
+}
+
 // ---------------------------------------------------------------------------
 // Private C23 ABI structs (verified by `static_assert` in `vk_linux.c`)
 // ---------------------------------------------------------------------------
@@ -152,6 +174,24 @@ priv struct RawSamplerDesc {
     max_anisotropy: u32
 }
 
+@repr(C)
+priv struct RawMtDrawDesc {
+    color_tex: u64
+    depth_tex: u64
+    pipeline: u64
+    index_buf: u64
+    index_offset: u64
+    index_format: u32
+    count_per_draw: u32
+    first_index: u32
+    base_vertex: i32
+    draw_count: u32
+    worker_count: u32
+    push_stride: u32
+    first_instance_base: u32
+    pass: RawRenderPassDesc
+}
+
 // ---------------------------------------------------------------------------
 // Narrow `extern service` binding `blood_vk_*` symbols in `vk_linux.c`
 // ---------------------------------------------------------------------------
@@ -254,6 +294,13 @@ pub shareable extern service Sys {
         dev: u64, enc: u64, indirect: u64, offset: u64,
         count_buf: u64, count_offset: u64, max_draw_count: u32, stride: u32,
     ) -> i32 = "blood_vk_draw_indexed_indirect_count"
+    priv fn replay_render_tape(
+        dev: u64, enc: u64, packets: [gpu.TapePacket], push_arena: [u8],
+    ) -> i32 = "blood_vk_replay_render_tape"
+    priv fn submit_mt_draws(
+        dev: u64, mut desc: RawMtDrawDesc, push_data: [u8], waits: [u64],
+        mut out_serial: u64, mut out_cpu_ns: u64,
+    ) -> i32 = "blood_vk_submit_mt_draws"
     priv fn end_render(dev: u64, enc: u64) -> i32 = "blood_vk_end_render"
 
     priv fn submit(dev: u64, cmd: u64, waits: [u64], mut out_serial: u64) -> i32 = "blood_vk_submit"
@@ -458,6 +505,26 @@ pub service Control {
     fn generate_mipmaps(tex: gpu.Texture) fails { gpu.Error }
     fn copy_buf_to_tex_mip(mut e: gpu.Encoder, src: gpu.Buffer, src_off: u64, layout: gpu.RowLayout, dst: gpu.Texture, mip_level: u32) fails { gpu.Error }
     fn copy_tex_mip_to_buf(mut e: gpu.Encoder, src: gpu.Texture, mip_level: u32, dst: gpu.Buffer, dst_off: u64, layout: gpu.RowLayout) fails { gpu.Error }
+    fn pipeline_raw(p: gpu.Pipeline) -> u64 fails { gpu.Error }
+    fn buffer_raw(b: gpu.Buffer) -> u64 fails { gpu.Error }
+    fn replay_render_tape(mut pass: gpu.RenderPass, tape: gpu.CommandTape) fails { gpu.Error }
+    fn submit_mt_draws(
+        color: gpu.Texture,
+        pipe: gpu.Pipeline,
+        index_buf: gpu.Buffer,
+        config: MtDrawConfig,
+        push_data: [u8],
+        wait_fences: [gpu.Fence],
+    ) -> MtDrawResult fails { gpu.Error }
+    fn submit_mt_draws_depth(
+        color: gpu.Texture,
+        depth: gpu.Texture,
+        pipe: gpu.Pipeline,
+        index_buf: gpu.Buffer,
+        config: MtDrawConfig,
+        push_data: [u8],
+        wait_fences: [gpu.Fence],
+    ) -> MtDrawResult fails { gpu.Error }
     fn create_window(title: str, width: u32, height: u32) -> Window fails { gpu.Error }
     fn poll_window(win: Window) -> bool
     fn present_texture(win: Window, tex: gpu.Texture) fails { gpu.Error }
@@ -576,6 +643,133 @@ pub layer Gpu.Vulkan(config: Config): gpu.Gpu, Control needs { Sys } fails { gpu
             sess.dev, eraw, traw, mip_level, draw, dst_off,
             layout.width(), layout.height(), layout.bytes_per_pixel(), layout.aligned_bpr(),
         ))?
+    }
+
+    fn pipeline_raw(p: gpu.Pipeline) -> u64 fails { gpu.Error } {
+        let .Some(praw) = sess.tok.borrow_pipeline(p) else { fail .InvalidHandle }
+        praw
+    }
+
+    fn buffer_raw(b: gpu.Buffer) -> u64 fails { gpu.Error } {
+        let .Some(braw) = sess.tok.borrow_buffer(b) else { fail .InvalidHandle }
+        braw
+    }
+
+    fn replay_render_tape(mut pass: gpu.RenderPass, tape: gpu.CommandTape) fails { gpu.Error } {
+        let .Some((eraw, _)) = sess.tok.borrow_render_pass(pass) else { fail .InvalidHandle }
+        vk_check(Sys.replay_render_tape(sess.dev, eraw, tape.packets_view(), tape.push_arena_view()))?
+    }
+
+    fn submit_mt_draws(
+        color: gpu.Texture,
+        pipe: gpu.Pipeline,
+        index_buf: gpu.Buffer,
+        config: MtDrawConfig,
+        push_data: [u8],
+        wait_fences: [gpu.Fence],
+    ) -> MtDrawResult fails { gpu.Error } {
+        let .Some(craw) = sess.tok.borrow_texture(color) else { fail .InvalidHandle }
+        let .Some(praw) = sess.tok.borrow_pipeline(pipe) else { fail .InvalidHandle }
+        let .Some(iraw) = sess.tok.borrow_buffer(index_buf) else { fail .InvalidHandle }
+        let raw_desc = RawMtDrawDesc {
+            color_tex: craw
+            depth_tex: 0u64
+            pipeline: praw
+            index_buf: iraw
+            index_offset: config.index_offset
+            index_format: enc_index_format(config.index_format)
+            count_per_draw: config.indices_per_draw
+            first_index: config.first_index
+            base_vertex: config.base_vertex
+            draw_count: config.draw_count
+            worker_count: config.worker_count
+            push_stride: config.push_stride
+            first_instance_base: config.first_instance_base
+            pass: encode_render_pass_desc(config.pass_desc)
+        }
+        let serial: u64 = 0u64
+        let cpu_ns: u64 = 0u64
+        if wait_fences.len() <= 16u64 {
+            let stack_waits: [u64; 16] = [0u64; 16]
+            let n = wait_fences.len()
+            for i in 0u64..n {
+                let .Some((_, s)) = sess.tok.fence_parts(wait_fences[i]) else { fail .InvalidHandle }
+                stack_waits[i] = s
+            }
+            vk_check(Sys.submit_mt_draws(
+                sess.dev, mut raw_desc, push_data, stack_waits[0u64..n], mut serial, mut cpu_ns,
+            ))?
+        } else {
+            let heap_waits: Vec<u64> = Vec.with_capacity<u64>(wait_fences.len())
+            for i in 0u64..wait_fences.len() {
+                let .Some((_, s)) = sess.tok.fence_parts(wait_fences[i]) else { fail .InvalidHandle }
+                heap_waits.push(s)
+            }
+            vk_check(Sys.submit_mt_draws(
+                sess.dev, mut raw_desc, push_data, heap_waits.view_of(), mut serial, mut cpu_ns,
+            ))?
+        }
+        MtDrawResult {
+            fence: sess.tok.new_fence(Sys.device_gen(sess.dev), serial)
+            cpu_record_submit_ns: cpu_ns
+        }
+    }
+
+    fn submit_mt_draws_depth(
+        color: gpu.Texture,
+        depth: gpu.Texture,
+        pipe: gpu.Pipeline,
+        index_buf: gpu.Buffer,
+        config: MtDrawConfig,
+        push_data: [u8],
+        wait_fences: [gpu.Fence],
+    ) -> MtDrawResult fails { gpu.Error } {
+        let .Some(craw) = sess.tok.borrow_texture(color) else { fail .InvalidHandle }
+        let .Some(draw) = sess.tok.borrow_texture(depth) else { fail .InvalidHandle }
+        let .Some(praw) = sess.tok.borrow_pipeline(pipe) else { fail .InvalidHandle }
+        let .Some(iraw) = sess.tok.borrow_buffer(index_buf) else { fail .InvalidHandle }
+        let raw_desc = RawMtDrawDesc {
+            color_tex: craw
+            depth_tex: draw
+            pipeline: praw
+            index_buf: iraw
+            index_offset: config.index_offset
+            index_format: enc_index_format(config.index_format)
+            count_per_draw: config.indices_per_draw
+            first_index: config.first_index
+            base_vertex: config.base_vertex
+            draw_count: config.draw_count
+            worker_count: config.worker_count
+            push_stride: config.push_stride
+            first_instance_base: config.first_instance_base
+            pass: encode_render_pass_desc(config.pass_desc)
+        }
+        let serial: u64 = 0u64
+        let cpu_ns: u64 = 0u64
+        if wait_fences.len() <= 16u64 {
+            let stack_waits: [u64; 16] = [0u64; 16]
+            let n = wait_fences.len()
+            for i in 0u64..n {
+                let .Some((_, s)) = sess.tok.fence_parts(wait_fences[i]) else { fail .InvalidHandle }
+                stack_waits[i] = s
+            }
+            vk_check(Sys.submit_mt_draws(
+                sess.dev, mut raw_desc, push_data, stack_waits[0u64..n], mut serial, mut cpu_ns,
+            ))?
+        } else {
+            let heap_waits: Vec<u64> = Vec.with_capacity<u64>(wait_fences.len())
+            for i in 0u64..wait_fences.len() {
+                let .Some((_, s)) = sess.tok.fence_parts(wait_fences[i]) else { fail .InvalidHandle }
+                heap_waits.push(s)
+            }
+            vk_check(Sys.submit_mt_draws(
+                sess.dev, mut raw_desc, push_data, heap_waits.view_of(), mut serial, mut cpu_ns,
+            ))?
+        }
+        MtDrawResult {
+            fence: sess.tok.new_fence(Sys.device_gen(sess.dev), serial)
+            cpu_record_submit_ns: cpu_ns
+        }
     }
 
     fn create_window(title: str, width: u32, height: u32) -> Window fails { gpu.Error } {
