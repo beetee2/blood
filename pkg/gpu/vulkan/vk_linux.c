@@ -151,19 +151,44 @@ typedef struct xcb_client_message_event_t {
     } data;
 } xcb_client_message_event_t;
 
+typedef struct xcb_configure_notify_event_t {
+    uint8_t      response_type;
+    uint8_t      pad0;
+    uint16_t     sequence;
+    xcb_window_t event;
+    xcb_window_t window;
+    xcb_window_t above_sibling;
+    int16_t      x;
+    int16_t      y;
+    uint16_t     width;
+    uint16_t     height;
+    uint16_t     border_width;
+    uint8_t      override_redirect;
+    uint8_t      pad1;
+} xcb_configure_notify_event_t;
+
 enum {
-    BLOOD_XCB_COPY_FROM_PARENT     = 0u,
+    BLOOD_XCB_COPY_FROM_PARENT          = 0u,
     BLOOD_XCB_WINDOW_CLASS_INPUT_OUTPUT = 1u,
-    BLOOD_XCB_CW_BACK_PIXEL        = 2u,
-    BLOOD_XCB_CW_EVENT_MASK        = 2048u,
-    BLOOD_XCB_EVENT_MASK_KEY_PRESS = 1u,
-    BLOOD_XCB_EVENT_MASK_STRUCTURE = 131072u,
-    BLOOD_XCB_PROP_MODE_REPLACE    = 0u,
-    BLOOD_XCB_ATOM_STRING          = 31u,
-    BLOOD_XCB_ATOM_WM_NAME         = 39u,
-    BLOOD_XCB_ATOM_ATOM            = 4u,
-    BLOOD_XCB_KEY_PRESS            = 2u,
-    BLOOD_XCB_CLIENT_MESSAGE       = 33u,
+    BLOOD_XCB_CW_BACK_PIXEL             = 2u,
+    BLOOD_XCB_CW_EVENT_MASK             = 2048u,
+    BLOOD_XCB_EVENT_MASK_KEY_PRESS      = 1u,
+    BLOOD_XCB_EVENT_MASK_KEY_RELEASE    = 2u,
+    BLOOD_XCB_EVENT_MASK_BUTTON_PRESS   = 4u,
+    BLOOD_XCB_EVENT_MASK_BUTTON_RELEASE = 8u,
+    BLOOD_XCB_EVENT_MASK_POINTER_MOTION = 64u,
+    BLOOD_XCB_EVENT_MASK_STRUCTURE      = 131072u,
+    BLOOD_XCB_PROP_MODE_REPLACE         = 0u,
+    BLOOD_XCB_ATOM_STRING               = 31u,
+    BLOOD_XCB_ATOM_WM_NAME              = 39u,
+    BLOOD_XCB_ATOM_ATOM                 = 4u,
+    BLOOD_XCB_KEY_PRESS                 = 2u,
+    BLOOD_XCB_KEY_RELEASE               = 3u,
+    BLOOD_XCB_BUTTON_PRESS              = 4u,
+    BLOOD_XCB_BUTTON_RELEASE            = 5u,
+    BLOOD_XCB_MOTION_NOTIFY             = 6u,
+    BLOOD_XCB_CONFIGURE_NOTIFY          = 22u,
+    BLOOD_XCB_CLIENT_MESSAGE            = 33u,
 };
 
 typedef VkFlags VkXcbSurfaceCreateFlagsKHR;
@@ -5863,6 +5888,7 @@ struct wl_proxy;
 struct wl_registry;
 struct wl_compositor;
 struct wl_seat;
+struct wl_pointer;
 struct wl_keyboard;
 struct xdg_wm_base;
 struct xdg_surface;
@@ -5933,6 +5959,7 @@ typedef struct BloodVkWlFns {
     const struct blood_wl_interface *compositor_iface;
     const struct blood_wl_interface *surface_iface;
     const struct blood_wl_interface *seat_iface;
+    const struct blood_wl_interface *pointer_iface;
     const struct blood_wl_interface *keyboard_iface;
 } BloodVkWlFns;
 
@@ -5942,8 +5969,11 @@ enum {
     BLOOD_WL_COMPOSITOR_CREATE_SURFACE   = 0u,
     BLOOD_WL_SURFACE_DESTROY             = 0u,
     BLOOD_WL_SURFACE_COMMIT              = 6u,
+    BLOOD_WL_SEAT_GET_POINTER            = 0u,
     BLOOD_WL_SEAT_GET_KEYBOARD           = 1u,
+    BLOOD_WL_SEAT_CAP_POINTER            = 1u,
     BLOOD_WL_SEAT_CAP_KEYBOARD           = 2u,
+    BLOOD_WL_POINTER_RELEASE             = 1u,
     BLOOD_WL_KEYBOARD_RELEASE            = 0u,
     BLOOD_WL_MARSHAL_FLAG_DESTROY        = 1u,
     BLOOD_XDG_WM_BASE_DESTROY            = 0u,
@@ -5956,6 +5986,50 @@ enum {
     BLOOD_XDG_TOPLEVEL_SET_TITLE         = 2u,
     BLOOD_XDG_TOPLEVEL_SET_APP_ID        = 3u,
     BLOOD_EVDEV_KEY_ESC                  = 1u,
+    BLOOD_EVDEV_KEY_1                    = 2u,
+    BLOOD_EVDEV_KEY_2                    = 3u,
+    BLOOD_EVDEV_KEY_3                    = 4u,
+    BLOOD_EVDEV_KEY_4                    = 5u,
+    BLOOD_EVDEV_KEY_TAB                  = 15u,
+    BLOOD_EVDEV_KEY_Q                    = 16u,
+    BLOOD_EVDEV_KEY_W                    = 17u,
+    BLOOD_EVDEV_KEY_E                    = 18u,
+    BLOOD_EVDEV_KEY_R                    = 19u,
+    BLOOD_EVDEV_KEY_P                    = 25u,
+    BLOOD_EVDEV_KEY_A                    = 30u,
+    BLOOD_EVDEV_KEY_S                    = 31u,
+    BLOOD_EVDEV_KEY_D                    = 32u,
+    BLOOD_EVDEV_KEY_H                    = 35u,
+    BLOOD_EVDEV_KEY_N                    = 49u,
+    BLOOD_EVDEV_KEY_SPACE                = 57u,
+    BLOOD_EVDEV_KEY_UP                   = 103u,
+    BLOOD_EVDEV_KEY_LEFT                 = 105u,
+    BLOOD_EVDEV_KEY_RIGHT                = 106u,
+    BLOOD_EVDEV_KEY_DOWN                 = 108u,
+    BLOOD_EVDEV_BTN_LEFT                 = 0x110u,
+    BLOOD_EVDEV_BTN_RIGHT                = 0x111u,
+    BLOOD_EVDEV_BTN_MIDDLE               = 0x112u,
+    // Blood `WindowInput` bitmasks (shared across Wayland + XCB)
+    BLOOD_WIN_KEY_W                      = 1u << 0u,
+    BLOOD_WIN_KEY_S                      = 1u << 1u,
+    BLOOD_WIN_KEY_A                      = 1u << 2u,
+    BLOOD_WIN_KEY_D                      = 1u << 3u,
+    BLOOD_WIN_KEY_Q                      = 1u << 4u,
+    BLOOD_WIN_KEY_E                      = 1u << 5u,
+    BLOOD_WIN_KEY_UP                     = 1u << 6u,
+    BLOOD_WIN_KEY_DOWN                   = 1u << 7u,
+    BLOOD_WIN_KEY_LEFT                   = 1u << 8u,
+    BLOOD_WIN_KEY_RIGHT                  = 1u << 9u,
+    BLOOD_WIN_PRESS_SPACE                = 1u << 0u,
+    BLOOD_WIN_PRESS_R                    = 1u << 1u,
+    BLOOD_WIN_PRESS_P                    = 1u << 2u,
+    BLOOD_WIN_PRESS_TAB                  = 1u << 3u,
+    BLOOD_WIN_PRESS_N                    = 1u << 4u,
+    BLOOD_WIN_PRESS_H                    = 1u << 5u,
+    BLOOD_WIN_PRESS_1                    = 1u << 6u,
+    BLOOD_WIN_PRESS_2                    = 1u << 7u,
+    BLOOD_WIN_PRESS_3                    = 1u << 8u,
+    BLOOD_WIN_PRESS_4                    = 1u << 9u,
 };
 
 typedef enum BloodVkWsiKind {
@@ -6026,6 +6100,7 @@ typedef struct BloodVkWindow {
     struct wl_compositor *wl_compositor;
     struct wl_surface    *wl_surface;
     struct wl_seat       *wl_seat;
+    struct wl_pointer    *wl_pointer;
     struct wl_keyboard   *wl_keyboard;
     struct xdg_wm_base   *xdg_wm_base;
     struct xdg_surface   *xdg_surface;
@@ -6035,10 +6110,20 @@ typedef struct BloodVkWindow {
     uint32_t           wl_cfg_height;
 
     bool               open;
+    float              mouse_x;
+    float              mouse_y;
+    float              drag_dx;
+    float              drag_dy;
+    float              wheel_y;
+    uint32_t           buttons;
+    uint32_t           keys_held;
+    uint32_t           keys_pressed;
+    bool               pointer_inside;
 
     VkSurfaceKHR       surface;
     VkSwapchainKHR     swapchain;
     VkFormat           swap_format;
+    VkColorSpaceKHR    swap_color_space;
     VkExtent2D         extent;
     uint32_t           image_count;
     VkImage           *images;
@@ -6115,6 +6200,132 @@ static const struct blood_wl_interface g_blood_xdg_toplevel_iface = {
     4, g_blood_xdg_toplevel_events,
 };
 
+static void blood_window_apply_evdev_key(BloodVkWindow *w, uint32_t key, bool pressed) {
+    if (!w) return;
+    if (key == BLOOD_EVDEV_KEY_ESC && pressed) {
+        w->open = false;
+        return;
+    }
+    uint32_t held_bit = 0u;
+    switch (key) {
+        case BLOOD_EVDEV_KEY_W:     held_bit = BLOOD_WIN_KEY_W; break;
+        case BLOOD_EVDEV_KEY_S:     held_bit = BLOOD_WIN_KEY_S; break;
+        case BLOOD_EVDEV_KEY_A:     held_bit = BLOOD_WIN_KEY_A; break;
+        case BLOOD_EVDEV_KEY_D:     held_bit = BLOOD_WIN_KEY_D; break;
+        case BLOOD_EVDEV_KEY_Q:     held_bit = BLOOD_WIN_KEY_Q; break;
+        case BLOOD_EVDEV_KEY_E:     held_bit = BLOOD_WIN_KEY_E; break;
+        case BLOOD_EVDEV_KEY_UP:    held_bit = BLOOD_WIN_KEY_UP; break;
+        case BLOOD_EVDEV_KEY_DOWN:  held_bit = BLOOD_WIN_KEY_DOWN; break;
+        case BLOOD_EVDEV_KEY_LEFT:  held_bit = BLOOD_WIN_KEY_LEFT; break;
+        case BLOOD_EVDEV_KEY_RIGHT: held_bit = BLOOD_WIN_KEY_RIGHT; break;
+        default: break;
+    }
+    if (held_bit != 0u) {
+        if (pressed) w->keys_held |= held_bit;
+        else w->keys_held &= ~held_bit;
+    }
+    if (pressed) {
+        switch (key) {
+            case BLOOD_EVDEV_KEY_SPACE: w->keys_pressed |= BLOOD_WIN_PRESS_SPACE; break;
+            case BLOOD_EVDEV_KEY_R:     w->keys_pressed |= BLOOD_WIN_PRESS_R; break;
+            case BLOOD_EVDEV_KEY_P:     w->keys_pressed |= BLOOD_WIN_PRESS_P; break;
+            case BLOOD_EVDEV_KEY_TAB:   w->keys_pressed |= BLOOD_WIN_PRESS_TAB; break;
+            case BLOOD_EVDEV_KEY_N:     w->keys_pressed |= BLOOD_WIN_PRESS_N; break;
+            case BLOOD_EVDEV_KEY_H:     w->keys_pressed |= BLOOD_WIN_PRESS_H; break;
+            case BLOOD_EVDEV_KEY_1:     w->keys_pressed |= BLOOD_WIN_PRESS_1; break;
+            case BLOOD_EVDEV_KEY_2:     w->keys_pressed |= BLOOD_WIN_PRESS_2; break;
+            case BLOOD_EVDEV_KEY_3:     w->keys_pressed |= BLOOD_WIN_PRESS_3; break;
+            case BLOOD_EVDEV_KEY_4:     w->keys_pressed |= BLOOD_WIN_PRESS_4; break;
+            default: break;
+        }
+    }
+}
+
+static void blood_wl_ptr_enter(void *data, struct wl_pointer *ptr, uint32_t serial, struct wl_surface *surf, int32_t sx, int32_t sy) {
+    (void)ptr; (void)serial; (void)surf;
+    BloodVkWindow *w = (BloodVkWindow *)data;
+    if (!w) return;
+    w->mouse_x = (float)sx / 256.0f;
+    w->mouse_y = (float)sy / 256.0f;
+    w->pointer_inside = true;
+}
+static void blood_wl_ptr_leave(void *data, struct wl_pointer *ptr, uint32_t serial, struct wl_surface *surf) {
+    (void)ptr; (void)serial; (void)surf;
+    BloodVkWindow *w = (BloodVkWindow *)data;
+    if (!w) return;
+    w->pointer_inside = false;
+    w->buttons = 0u;
+}
+static void blood_wl_ptr_motion(void *data, struct wl_pointer *ptr, uint32_t time_ms, int32_t sx, int32_t sy) {
+    (void)ptr; (void)time_ms;
+    BloodVkWindow *w = (BloodVkWindow *)data;
+    if (!w) return;
+    float nx = (float)sx / 256.0f;
+    float ny = (float)sy / 256.0f;
+    if ((w->buttons & 1u) != 0u) {
+        w->drag_dx += nx - w->mouse_x;
+        w->drag_dy += ny - w->mouse_y;
+    }
+    w->mouse_x = nx;
+    w->mouse_y = ny;
+}
+static void blood_wl_ptr_button(void *data, struct wl_pointer *ptr, uint32_t serial, uint32_t time_ms, uint32_t button, uint32_t state) {
+    (void)ptr; (void)serial; (void)time_ms;
+    BloodVkWindow *w = (BloodVkWindow *)data;
+    if (!w) return;
+    uint32_t mask = 0u;
+    if (button == BLOOD_EVDEV_BTN_LEFT) mask = 1u;
+    else if (button == BLOOD_EVDEV_BTN_RIGHT) mask = 2u;
+    else if (button == BLOOD_EVDEV_BTN_MIDDLE) mask = 4u;
+    if (mask != 0u) {
+        if (state == 1u) w->buttons |= mask;
+        else w->buttons &= ~mask;
+    }
+}
+static void blood_wl_ptr_axis(void *data, struct wl_pointer *ptr, uint32_t time_ms, uint32_t axis, int32_t value) {
+    (void)ptr; (void)time_ms;
+    BloodVkWindow *w = (BloodVkWindow *)data;
+    if (w && axis == 0u) {
+        w->wheel_y += (float)value / 256.0f;
+    }
+}
+static void blood_wl_ptr_frame(void *data, struct wl_pointer *ptr) {
+    (void)data; (void)ptr;
+}
+static void blood_wl_ptr_axis_source(void *data, struct wl_pointer *ptr, uint32_t src) {
+    (void)data; (void)ptr; (void)src;
+}
+static void blood_wl_ptr_axis_stop(void *data, struct wl_pointer *ptr, uint32_t time_ms, uint32_t axis) {
+    (void)data; (void)ptr; (void)time_ms; (void)axis;
+}
+static void blood_wl_ptr_axis_discrete(void *data, struct wl_pointer *ptr, uint32_t axis, int32_t discrete) {
+    (void)data; (void)ptr; (void)axis; (void)discrete;
+}
+
+typedef struct BloodWlPointerListener {
+    void (*enter)(void *, struct wl_pointer *, uint32_t, struct wl_surface *, int32_t, int32_t);
+    void (*leave)(void *, struct wl_pointer *, uint32_t, struct wl_surface *);
+    void (*motion)(void *, struct wl_pointer *, uint32_t, int32_t, int32_t);
+    void (*button)(void *, struct wl_pointer *, uint32_t, uint32_t, uint32_t, uint32_t);
+    void (*axis)(void *, struct wl_pointer *, uint32_t, uint32_t, int32_t);
+    void (*frame)(void *, struct wl_pointer *);
+    void (*axis_source)(void *, struct wl_pointer *, uint32_t);
+    void (*axis_stop)(void *, struct wl_pointer *, uint32_t, uint32_t);
+    void (*axis_discrete)(void *, struct wl_pointer *, uint32_t, int32_t);
+} BloodWlPointerListener;
+
+static const BloodWlPointerListener g_blood_wl_ptr_listener = {
+    .enter         = blood_wl_ptr_enter,
+    .leave         = blood_wl_ptr_leave,
+    .motion        = blood_wl_ptr_motion,
+    .button        = blood_wl_ptr_button,
+    .axis          = blood_wl_ptr_axis,
+    .frame         = blood_wl_ptr_frame,
+    .axis_source   = blood_wl_ptr_axis_source,
+    .axis_stop     = blood_wl_ptr_axis_stop,
+    .axis_discrete = blood_wl_ptr_axis_discrete,
+};
+
 static void blood_wl_kbd_keymap(void *data, struct wl_keyboard *kbd, uint32_t fmt, int32_t fd, uint32_t sz) {
     (void)data; (void)kbd; (void)fmt; (void)sz;
     if (fd >= 0) close(fd);
@@ -6123,14 +6334,14 @@ static void blood_wl_kbd_enter(void *data, struct wl_keyboard *kbd, uint32_t ser
     (void)data; (void)kbd; (void)serial; (void)surf; (void)keys;
 }
 static void blood_wl_kbd_leave(void *data, struct wl_keyboard *kbd, uint32_t serial, struct wl_surface *surf) {
-    (void)data; (void)kbd; (void)serial; (void)surf;
+    (void)kbd; (void)serial; (void)surf;
+    BloodVkWindow *w = (BloodVkWindow *)data;
+    if (w) w->keys_held = 0u;
 }
 static void blood_wl_kbd_key(void *data, struct wl_keyboard *kbd, uint32_t serial, uint32_t time_ms, uint32_t key, uint32_t state) {
     (void)kbd; (void)serial; (void)time_ms;
     BloodVkWindow *w = (BloodVkWindow *)data;
-    if (w && key == BLOOD_EVDEV_KEY_ESC && state == 1u) {
-        w->open = false;
-    }
+    blood_window_apply_evdev_key(w, key, state == 1u);
 }
 static void blood_wl_kbd_modifiers(void *data, struct wl_keyboard *kbd, uint32_t serial, uint32_t dep, uint32_t lat, uint32_t lck, uint32_t grp) {
     (void)data; (void)kbd; (void)serial; (void)dep; (void)lat; (void)lck; (void)grp;
@@ -6160,8 +6371,22 @@ static const BloodWlKeyboardListener g_blood_wl_kbd_listener = {
 static void blood_wl_seat_caps(void *data, struct wl_seat *seat, uint32_t caps) {
     BloodVkWindow *w = (BloodVkWindow *)data;
     if (!w || !seat) return;
+    uint32_t ver = w->wl.proxy_get_version((struct wl_proxy *)seat);
+    if ((caps & BLOOD_WL_SEAT_CAP_POINTER) != 0u && !w->wl_pointer && w->wl.pointer_iface) {
+        uint32_t pver = (ver < 5u) ? ver : 5u;
+        w->wl_pointer = (struct wl_pointer *)w->wl.proxy_marshal_flags(
+            (struct wl_proxy *)seat, BLOOD_WL_SEAT_GET_POINTER,
+            w->wl.pointer_iface, pver, 0u, nullptr
+        );
+        if (w->wl_pointer) {
+            w->wl.proxy_add_listener(
+                (struct wl_proxy *)w->wl_pointer,
+                (void (**)(void))(uintptr_t)&g_blood_wl_ptr_listener,
+                w
+            );
+        }
+    }
     if ((caps & BLOOD_WL_SEAT_CAP_KEYBOARD) != 0u && !w->wl_keyboard) {
-        uint32_t ver = w->wl.proxy_get_version((struct wl_proxy *)seat);
         w->wl_keyboard = (struct wl_keyboard *)w->wl.proxy_marshal_flags(
             (struct wl_proxy *)seat, BLOOD_WL_SEAT_GET_KEYBOARD,
             w->wl.keyboard_iface, ver, 0u, nullptr
@@ -6338,6 +6563,7 @@ static bool load_wayland(BloodVkWindow *w) {
     w->wl.compositor_iface = (const struct blood_wl_interface *)dlsym(w->wl_lib, "wl_compositor_interface");
     w->wl.surface_iface    = (const struct blood_wl_interface *)dlsym(w->wl_lib, "wl_surface_interface");
     w->wl.seat_iface       = (const struct blood_wl_interface *)dlsym(w->wl_lib, "wl_seat_interface");
+    w->wl.pointer_iface    = (const struct blood_wl_interface *)dlsym(w->wl_lib, "wl_pointer_interface");
     w->wl.keyboard_iface   = (const struct blood_wl_interface *)dlsym(w->wl_lib, "wl_keyboard_interface");
     if (!w->wl.registry_iface || !w->wl.compositor_iface || !w->wl.surface_iface ||
         !w->wl.seat_iface || !w->wl.keyboard_iface) {
@@ -6388,6 +6614,15 @@ static void cleanup_wayland_window_handles(BloodVkWindow *w) {
         uint32_t ver = w->wl.proxy_get_version((struct wl_proxy *)w->wl_surface);
         w->wl.proxy_marshal_flags((struct wl_proxy *)w->wl_surface, BLOOD_WL_SURFACE_DESTROY, nullptr, ver, BLOOD_WL_MARSHAL_FLAG_DESTROY);
         w->wl_surface = nullptr;
+    }
+    if (w->wl_pointer && w->wl.proxy_destroy) {
+        uint32_t ver = w->wl.proxy_get_version((struct wl_proxy *)w->wl_pointer);
+        if (ver >= 3u && w->wl.proxy_marshal_flags) {
+            w->wl.proxy_marshal_flags((struct wl_proxy *)w->wl_pointer, BLOOD_WL_POINTER_RELEASE, nullptr, ver, BLOOD_WL_MARSHAL_FLAG_DESTROY);
+        } else {
+            w->wl.proxy_destroy((struct wl_proxy *)w->wl_pointer);
+        }
+        w->wl_pointer = nullptr;
     }
     if (w->wl_keyboard && w->wl.proxy_destroy) {
         uint32_t ver = w->wl.proxy_get_version((struct wl_proxy *)w->wl_keyboard);
@@ -6552,7 +6787,12 @@ static bool init_xcb_window(
     uint32_t mask = BLOOD_XCB_CW_BACK_PIXEL | BLOOD_XCB_CW_EVENT_MASK;
     uint32_t vals[2] = {
         screen->black_pixel,
-        BLOOD_XCB_EVENT_MASK_KEY_PRESS | BLOOD_XCB_EVENT_MASK_STRUCTURE,
+        BLOOD_XCB_EVENT_MASK_KEY_PRESS
+            | BLOOD_XCB_EVENT_MASK_KEY_RELEASE
+            | BLOOD_XCB_EVENT_MASK_BUTTON_PRESS
+            | BLOOD_XCB_EVENT_MASK_BUTTON_RELEASE
+            | BLOOD_XCB_EVENT_MASK_POINTER_MOTION
+            | BLOOD_XCB_EVENT_MASK_STRUCTURE,
     };
     w->xcb.create_window(
         w->conn, BLOOD_XCB_COPY_FROM_PARENT, w->win_id, screen->root,
@@ -6584,7 +6824,115 @@ static bool init_xcb_window(
 
     w->xcb.map_window(w->conn, w->win_id);
     w->xcb.flush(w->conn);
+    w->wl_cfg_width = width;
+    w->wl_cfg_height = height;
     w->wsi = BLOOD_WSI_XCB;
+    return true;
+}
+
+static bool recreate_window_swapchain_locked(
+    BloodVkDevice *dev,
+    BloodVkWindow *w,
+    uint32_t want_w,
+    uint32_t want_h
+) {
+    if (!dev || !w || w->surface == VK_NULL_HANDLE) return false;
+    if (w->swapchain != VK_NULL_HANDLE) {
+        dev->vk.DeviceWaitIdle(dev->device);
+    }
+
+    VkSurfaceCapabilitiesKHR scaps = {0};
+    dev->vk.GetPhysicalDeviceSurfaceCapabilitiesKHR(dev->phys_device, w->surface, &scaps);
+
+    VkExtent2D ext = { want_w, want_h };
+    if (scaps.currentExtent.width != UINT32_MAX && scaps.currentExtent.width > 0u && scaps.currentExtent.height > 0u) {
+        ext = scaps.currentExtent;
+    } else {
+        if (ext.width < scaps.minImageExtent.width) ext.width = scaps.minImageExtent.width;
+        if (ext.width > scaps.maxImageExtent.width && scaps.maxImageExtent.width > 0u) ext.width = scaps.maxImageExtent.width;
+        if (ext.height < scaps.minImageExtent.height) ext.height = scaps.minImageExtent.height;
+        if (ext.height > scaps.maxImageExtent.height && scaps.maxImageExtent.height > 0u) ext.height = scaps.maxImageExtent.height;
+    }
+    if (ext.width == 0u || ext.height == 0u) return false;
+
+    uint32_t img_cnt = scaps.minImageCount + 1u;
+    if (scaps.maxImageCount > 0u && img_cnt > scaps.maxImageCount) img_cnt = scaps.maxImageCount;
+
+    VkCompositeAlphaFlagBitsKHR comp_alpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    if ((scaps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) == 0u) {
+        if ((scaps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR) != 0u) {
+            comp_alpha = VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
+        } else if ((scaps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR) != 0u) {
+            comp_alpha = VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR;
+        } else if ((scaps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR) != 0u) {
+            comp_alpha = VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
+        }
+    }
+
+    VkSwapchainKHR old_sw = w->swapchain;
+    VkSwapchainCreateInfoKHR sw_ci = {
+        .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
+        .surface = w->surface,
+        .minImageCount = img_cnt,
+        .imageFormat = w->swap_format,
+        .imageColorSpace = w->swap_color_space,
+        .imageExtent = ext,
+        .imageArrayLayers = 1u,
+        .imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+        .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .preTransform = scaps.currentTransform,
+        .compositeAlpha = comp_alpha,
+        .presentMode = VK_PRESENT_MODE_FIFO_KHR,
+        .clipped = VK_TRUE,
+        .oldSwapchain = old_sw,
+    };
+    VkSwapchainKHR new_sw = VK_NULL_HANDLE;
+    if (dev->vk.CreateSwapchainKHR(dev->device, &sw_ci, nullptr, &new_sw) != VK_SUCCESS) {
+        return false;
+    }
+
+    uint32_t new_cnt = 0u;
+    dev->vk.GetSwapchainImagesKHR(dev->device, new_sw, &new_cnt, nullptr);
+    VkImage *new_imgs = (VkImage *)calloc(new_cnt, sizeof(VkImage));
+    VkSemaphore *new_sems = (VkSemaphore *)calloc(new_cnt, sizeof(VkSemaphore));
+    if (!new_imgs || !new_sems) {
+        free(new_imgs);
+        free(new_sems);
+        dev->vk.DestroySwapchainKHR(dev->device, new_sw, nullptr);
+        return false;
+    }
+    dev->vk.GetSwapchainImagesKHR(dev->device, new_sw, &new_cnt, new_imgs);
+    VkSemaphoreCreateInfo bin_sem_ci = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+    for (uint32_t i = 0u; i < new_cnt; i++) {
+        if (dev->vk.CreateSemaphore(dev->device, &bin_sem_ci, nullptr, &new_sems[i]) != VK_SUCCESS) {
+            for (uint32_t j = 0u; j < i; j++) dev->vk.DestroySemaphore(dev->device, new_sems[j], nullptr);
+            free(new_imgs);
+            free(new_sems);
+            dev->vk.DestroySwapchainKHR(dev->device, new_sw, nullptr);
+            return false;
+        }
+    }
+
+    if (w->render_done_sems) {
+        for (uint32_t i = 0u; i < w->image_count; i++) {
+            if (w->render_done_sems[i] != VK_NULL_HANDLE) {
+                dev->vk.DestroySemaphore(dev->device, w->render_done_sems[i], nullptr);
+            }
+        }
+        free(w->render_done_sems);
+    }
+    free(w->images);
+    if (old_sw != VK_NULL_HANDLE) {
+        dev->vk.DestroySwapchainKHR(dev->device, old_sw, nullptr);
+    }
+
+    w->swapchain = new_sw;
+    w->extent = ext;
+    w->wl_cfg_width = ext.width;
+    w->wl_cfg_height = ext.height;
+    w->image_count = new_cnt;
+    w->images = new_imgs;
+    w->render_done_sems = new_sems;
     return true;
 }
 
@@ -6685,79 +7033,22 @@ int32_t blood_vk_window_create(
         }
     }
 
-    uint32_t img_cnt = scaps.minImageCount + 1u;
-    if (scaps.maxImageCount > 0u && img_cnt > scaps.maxImageCount) img_cnt = scaps.maxImageCount;
+    w->swap_format = chosen.format;
+    w->swap_color_space = chosen.colorSpace;
 
-    VkExtent2D ext = { width, height };
-    if (w->wsi == BLOOD_WSI_WAYLAND && w->wl_cfg_width > 0u && w->wl_cfg_height > 0u) {
-        ext.width = w->wl_cfg_width;
-        ext.height = w->wl_cfg_height;
-    }
-    if (scaps.currentExtent.width != UINT32_MAX && scaps.currentExtent.width > 0u && scaps.currentExtent.height > 0u) {
-        ext = scaps.currentExtent;
-    }
-
-    VkCompositeAlphaFlagBitsKHR comp_alpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
-    if ((scaps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) == 0u) {
-        if ((scaps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR) != 0u) {
-            comp_alpha = VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
-        } else if ((scaps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR) != 0u) {
-            comp_alpha = VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR;
-        } else if ((scaps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR) != 0u) {
-            comp_alpha = VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
-        }
-    }
-
-    VkSwapchainCreateInfoKHR sw_ci = {
-        .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
-        .surface = w->surface,
-        .minImageCount = img_cnt,
-        .imageFormat = chosen.format,
-        .imageColorSpace = chosen.colorSpace,
-        .imageExtent = ext,
-        .imageArrayLayers = 1u,
-        .imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
-        .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
-        .preTransform = scaps.currentTransform,
-        .compositeAlpha = comp_alpha,
-        .presentMode = VK_PRESENT_MODE_FIFO_KHR,
-        .clipped = VK_TRUE,
-    };
-    if (dev->vk.CreateSwapchainKHR(dev->device, &sw_ci, nullptr, &w->swapchain) != VK_SUCCESS) {
+    uint32_t want_w = (w->wl_cfg_width > 0u) ? w->wl_cfg_width : width;
+    uint32_t want_h = (w->wl_cfg_height > 0u) ? w->wl_cfg_height : height;
+    if (!recreate_window_swapchain_locked(dev, w, want_w, want_h)) {
         pthread_mutex_unlock(&dev->mu);
         blood_vk_window_destroy(dev_h, (uint64_t)(uintptr_t)w);
         return BLOOD_VK_ERR_CAPABILITY_UNSUPPORTED;
     }
-
-    w->swap_format = chosen.format;
-    w->extent = ext;
-    dev->vk.GetSwapchainImagesKHR(dev->device, w->swapchain, &w->image_count, nullptr);
-    w->images = (VkImage *)calloc(w->image_count, sizeof(VkImage));
-    if (!w->images) {
-        pthread_mutex_unlock(&dev->mu);
-        blood_vk_window_destroy(dev_h, (uint64_t)(uintptr_t)w);
-        return BLOOD_VK_ERR_OUT_OF_MEMORY;
-    }
-    dev->vk.GetSwapchainImagesKHR(dev->device, w->swapchain, &w->image_count, w->images);
 
     VkSemaphoreCreateInfo bin_sem_ci = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
     if (dev->vk.CreateSemaphore(dev->device, &bin_sem_ci, nullptr, &w->img_avail) != VK_SUCCESS) {
         pthread_mutex_unlock(&dev->mu);
         blood_vk_window_destroy(dev_h, (uint64_t)(uintptr_t)w);
         return BLOOD_VK_ERR_OUT_OF_MEMORY;
-    }
-    w->render_done_sems = (VkSemaphore *)calloc(w->image_count, sizeof(VkSemaphore));
-    if (!w->render_done_sems) {
-        pthread_mutex_unlock(&dev->mu);
-        blood_vk_window_destroy(dev_h, (uint64_t)(uintptr_t)w);
-        return BLOOD_VK_ERR_OUT_OF_MEMORY;
-    }
-    for (uint32_t i = 0u; i < w->image_count; i++) {
-        if (dev->vk.CreateSemaphore(dev->device, &bin_sem_ci, nullptr, &w->render_done_sems[i]) != VK_SUCCESS) {
-            pthread_mutex_unlock(&dev->mu);
-            blood_vk_window_destroy(dev_h, (uint64_t)(uintptr_t)w);
-            return BLOOD_VK_ERR_OUT_OF_MEMORY;
-        }
     }
 
     VkCommandPoolCreateInfo cp_ci = {
@@ -6817,15 +7108,80 @@ int32_t blood_vk_window_poll(uint64_t win_h) {
             if (cm->data.data32[0] == w->wm_delete) {
                 w->open = false;
             }
-        } else if (rt == BLOOD_XCB_KEY_PRESS) {
+        } else if (rt == BLOOD_XCB_KEY_PRESS || rt == BLOOD_XCB_KEY_RELEASE) {
             const xcb_key_press_event_t *kp = (const xcb_key_press_event_t *)ev;
-            if (kp->detail == 9u) { // X11 Escape keycode
-                w->open = false;
+            if (kp->detail >= 8u) {
+                blood_window_apply_evdev_key(w, (uint32_t)(kp->detail - 8u), rt == BLOOD_XCB_KEY_PRESS);
             }
+        } else if (rt == BLOOD_XCB_BUTTON_PRESS || rt == BLOOD_XCB_BUTTON_RELEASE) {
+            const xcb_key_press_event_t *bp = (const xcb_key_press_event_t *)ev;
+            bool down = (rt == BLOOD_XCB_BUTTON_PRESS);
+            if (bp->detail == 1u) { if (down) w->buttons |= 1u; else w->buttons &= ~1u; }
+            else if (bp->detail == 3u) { if (down) w->buttons |= 2u; else w->buttons &= ~2u; }
+            else if (bp->detail == 2u) { if (down) w->buttons |= 4u; else w->buttons &= ~4u; }
+            else if (down && bp->detail == 4u) { w->wheel_y -= 15.0f; }
+            else if (down && bp->detail == 5u) { w->wheel_y += 15.0f; }
+            w->mouse_x = (float)bp->event_x;
+            w->mouse_y = (float)bp->event_y;
+        } else if (rt == BLOOD_XCB_MOTION_NOTIFY) {
+            const xcb_key_press_event_t *mp = (const xcb_key_press_event_t *)ev;
+            float nx = (float)mp->event_x;
+            float ny = (float)mp->event_y;
+            if ((w->buttons & 1u) != 0u) {
+                w->drag_dx += nx - w->mouse_x;
+                w->drag_dy += ny - w->mouse_y;
+            }
+            w->mouse_x = nx;
+            w->mouse_y = ny;
+        } else if (rt == BLOOD_XCB_CONFIGURE_NOTIFY) {
+            const xcb_configure_notify_event_t *cn = (const xcb_configure_notify_event_t *)ev;
+            if (cn->width > 0u) w->wl_cfg_width = (uint32_t)cn->width;
+            if (cn->height > 0u) w->wl_cfg_height = (uint32_t)cn->height;
         }
         free(ev);
     }
     return w->open ? 1 : 0;
+}
+
+int32_t blood_vk_window_poll_input(uint64_t win_h, BloodVkWindowInput *out_input) {
+    BloodVkWindow *w = (BloodVkWindow *)(uintptr_t)win_h;
+    if (!w || !out_input) return BLOOD_VK_ERR_INVALID_HANDLE;
+    out_input->width = (w->wl_cfg_width > 0u) ? w->wl_cfg_width : w->extent.width;
+    out_input->height = (w->wl_cfg_height > 0u) ? w->wl_cfg_height : w->extent.height;
+    out_input->mouse_x = w->mouse_x;
+    out_input->mouse_y = w->mouse_y;
+    out_input->drag_dx = w->drag_dx;
+    out_input->drag_dy = w->drag_dy;
+    out_input->wheel_y = w->wheel_y;
+    out_input->buttons = w->buttons;
+    out_input->keys_held = w->keys_held;
+    out_input->keys_pressed = w->keys_pressed;
+    w->drag_dx = 0.0f;
+    w->drag_dy = 0.0f;
+    w->wheel_y = 0.0f;
+    w->keys_pressed = 0u;
+    return BLOOD_VK_OK;
+}
+
+void blood_vk_window_set_title(uint64_t win_h, const uint8_t *title, size_t title_len) {
+    BloodVkWindow *w = (BloodVkWindow *)(uintptr_t)win_h;
+    if (!w || !w->open || !title || title_len == 0u) return;
+    if (w->wsi == BLOOD_WSI_WAYLAND && w->xdg_toplevel && w->wl.proxy_marshal_flags) {
+        char buf[256];
+        size_t copy_n = (title_len < sizeof(buf) - 1u) ? title_len : (sizeof(buf) - 1u);
+        memcpy(buf, title, copy_n);
+        buf[copy_n] = '\0';
+        uint32_t tl_ver = w->wl.proxy_get_version((struct wl_proxy *)w->xdg_toplevel);
+        w->wl.proxy_marshal_flags((struct wl_proxy *)w->xdg_toplevel, BLOOD_XDG_TOPLEVEL_SET_TITLE, nullptr, tl_ver, 0u, buf);
+        if (w->wl_display && w->wl.display_flush) w->wl.display_flush(w->wl_display);
+    } else if (w->wsi == BLOOD_WSI_XCB && w->conn && w->win_id && w->xcb.change_property) {
+        w->xcb.change_property(
+            w->conn, BLOOD_XCB_PROP_MODE_REPLACE, w->win_id,
+            BLOOD_XCB_ATOM_WM_NAME, BLOOD_XCB_ATOM_STRING, 8u,
+            (uint32_t)title_len, title
+        );
+        if (w->xcb.flush) w->xcb.flush(w->conn);
+    }
 }
 
 int32_t blood_vk_window_wsi_kind(uint64_t win_h) {
@@ -6847,10 +7203,26 @@ int32_t blood_vk_window_present_texture(uint64_t dev_h, uint64_t win_h, uint64_t
         return BLOOD_VK_ERR_INVALID_HANDLE;
     }
 
+    if (w->wl_cfg_width > 0u && w->wl_cfg_height > 0u &&
+        (w->wl_cfg_width != w->extent.width || w->wl_cfg_height != w->extent.height)) {
+        recreate_window_swapchain_locked(dev, w, w->wl_cfg_width, w->wl_cfg_height);
+    }
+
     uint32_t img_idx = 0u;
     VkResult vr = dev->vk.AcquireNextImageKHR(
         dev->device, w->swapchain, UINT64_MAX, w->img_avail, VK_NULL_HANDLE, &img_idx
     );
+    if (vr == VK_ERROR_OUT_OF_DATE_KHR) {
+        uint32_t rw = (w->wl_cfg_width > 0u) ? w->wl_cfg_width : w->extent.width;
+        uint32_t rh = (w->wl_cfg_height > 0u) ? w->wl_cfg_height : w->extent.height;
+        if (!recreate_window_swapchain_locked(dev, w, rw, rh)) {
+            pthread_mutex_unlock(&dev->mu);
+            return BLOOD_VK_OK;
+        }
+        vr = dev->vk.AcquireNextImageKHR(
+            dev->device, w->swapchain, UINT64_MAX, w->img_avail, VK_NULL_HANDLE, &img_idx
+        );
+    }
     if (vr != VK_SUCCESS && vr != VK_SUBOPTIMAL_KHR) {
         pthread_mutex_unlock(&dev->mu);
         return map_vk_result(dev, vr, BLOOD_VK_ERR_SUBMIT_FAILED);
@@ -6990,8 +7362,14 @@ int32_t blood_vk_window_present_texture(uint64_t dev_h, uint64_t win_h, uint64_t
         dev->vk.WaitSemaphores(dev->device, &wi, UINT64_MAX);
     }
     dev->vk.FreeCommandBuffers(dev->device, w->present_pool, 1u, &cb);
+    if (vr == VK_ERROR_OUT_OF_DATE_KHR || vr == VK_SUBOPTIMAL_KHR) {
+        uint32_t rw = (w->wl_cfg_width > 0u) ? w->wl_cfg_width : w->extent.width;
+        uint32_t rh = (w->wl_cfg_height > 0u) ? w->wl_cfg_height : w->extent.height;
+        recreate_window_swapchain_locked(dev, w, rw, rh);
+        vr = VK_SUCCESS;
+    }
     pthread_mutex_unlock(&dev->mu);
-    return (vr == VK_SUCCESS || vr == VK_SUBOPTIMAL_KHR) ? BLOOD_VK_OK : map_vk_result(dev, vr, BLOOD_VK_ERR_SUBMIT_FAILED);
+    return (vr == VK_SUCCESS) ? BLOOD_VK_OK : map_vk_result(dev, vr, BLOOD_VK_ERR_SUBMIT_FAILED);
 }
 
 void blood_vk_window_destroy(uint64_t dev_h, uint64_t win_h) {

@@ -40,6 +40,47 @@ pub linear struct Window {
     priv raw: u64
 }
 
+/// Live window input snapshot returned by `Control.window_input`.
+@repr(C) @derive(Copy, Eq, Show)
+pub struct WindowInput {
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub mouse_x: f32 = 0.0f32
+    pub mouse_y: f32 = 0.0f32
+    pub drag_dx: f32 = 0.0f32
+    pub drag_dy: f32 = 0.0f32
+    pub wheel_y: f32 = 0.0f32
+    pub buttons: u32 = 0u32
+    pub keys_held: u32 = 0u32
+    pub keys_pressed: u32 = 0u32
+}
+
+pub const WIN_BTN_LEFT: u32   = 1u32
+pub const WIN_BTN_RIGHT: u32  = 2u32
+pub const WIN_BTN_MIDDLE: u32 = 4u32
+
+pub const WIN_KEY_W: u32     = 1u32 << 0u32
+pub const WIN_KEY_S: u32     = 1u32 << 1u32
+pub const WIN_KEY_A: u32     = 1u32 << 2u32
+pub const WIN_KEY_D: u32     = 1u32 << 3u32
+pub const WIN_KEY_Q: u32     = 1u32 << 4u32
+pub const WIN_KEY_E: u32     = 1u32 << 5u32
+pub const WIN_KEY_UP: u32    = 1u32 << 6u32
+pub const WIN_KEY_DOWN: u32  = 1u32 << 7u32
+pub const WIN_KEY_LEFT: u32  = 1u32 << 8u32
+pub const WIN_KEY_RIGHT: u32 = 1u32 << 9u32
+
+pub const WIN_PRESS_SPACE: u32 = 1u32 << 0u32
+pub const WIN_PRESS_R: u32     = 1u32 << 1u32
+pub const WIN_PRESS_P: u32     = 1u32 << 2u32
+pub const WIN_PRESS_TAB: u32   = 1u32 << 3u32
+pub const WIN_PRESS_N: u32     = 1u32 << 4u32
+pub const WIN_PRESS_H: u32     = 1u32 << 5u32
+pub const WIN_PRESS_1: u32     = 1u32 << 6u32
+pub const WIN_PRESS_2: u32     = 1u32 << 7u32
+pub const WIN_PRESS_3: u32     = 1u32 << 8u32
+pub const WIN_PRESS_4: u32     = 1u32 << 9u32
+
 /// Configuration for multi-threaded per-worker `VkCommandPool` secondary command buffer recording.
 @derive(Eq, Show)
 pub struct MtDrawConfig {
@@ -332,6 +373,8 @@ pub shareable extern service Sys {
 
     priv fn window_create(dev: u64, title: [u8], width: u32, height: u32, mut out_win: u64) -> i32 = "blood_vk_window_create"
     priv fn window_poll(win: u64) -> i32 = "blood_vk_window_poll"
+    priv fn window_poll_input(win: u64, mut out_input: WindowInput) -> i32 = "blood_vk_window_poll_input"
+    priv fn window_set_title(win: u64, title: [u8]) = "blood_vk_window_set_title"
     priv fn window_wsi_kind(win: u64) -> i32 = "blood_vk_window_wsi_kind"
     priv fn window_present_texture(dev: u64, win: u64, tex: u64) -> i32 = "blood_vk_window_present_texture"
     priv fn window_destroy(dev: u64, win: u64) = "blood_vk_window_destroy"
@@ -573,6 +616,8 @@ pub service Control {
     ) -> MtDrawResult fails { gpu.Error }
     fn create_window(title: str, width: u32, height: u32) -> Window fails { gpu.Error }
     fn poll_window(win: Window) -> bool
+    fn window_input(win: Window) -> WindowInput
+    fn set_window_title(win: Window, title: str)
     fn window_wsi_kind(win: Window) -> str
     fn present_texture(win: Window, tex: gpu.Texture) fails { gpu.Error }
     fn destroy_window(move win: Window)
@@ -852,6 +897,20 @@ pub layer Gpu.Vulkan(config: Config): gpu.Gpu, Control needs { Sys } fails { gpu
     fn poll_window(win: Window) -> bool {
         if win.dev != sess.dev { return false }
         Sys.window_poll(win.raw) != 0i32
+    }
+
+    fn window_input(win: Window) -> WindowInput {
+        let inp = WindowInput {}
+        if win.dev == sess.dev {
+            let _ = Sys.window_poll_input(win.raw, mut inp)
+        }
+        inp
+    }
+
+    fn set_window_title(win: Window, title: str) {
+        if win.dev != sess.dev { return }
+        let tb = std.bytes.of_str(title)
+        Sys.window_set_title(win.raw, tb.view_of())
     }
 
     fn window_wsi_kind(win: Window) -> str {

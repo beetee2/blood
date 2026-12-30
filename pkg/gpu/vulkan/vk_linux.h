@@ -444,6 +444,20 @@ int32_t blood_vk_poll_fence(uint64_t dev, uint64_t serial, uint32_t *out_done);
 int32_t blood_vk_wait_fence(uint64_t dev, uint64_t serial);
 int32_t blood_vk_last_pass_stats(uint64_t dev, BloodVkPassStats *out_stats);
 
+// Live window input snapshot polled via `blood_vk_window_poll_input`.
+typedef struct BloodVkWindowInput {
+    uint32_t width;
+    uint32_t height;
+    float    mouse_x;
+    float    mouse_y;
+    float    drag_dx;
+    float    drag_dy;
+    float    wheel_y;
+    uint32_t buttons;
+    uint32_t keys_held;
+    uint32_t keys_pressed;
+} BloodVkWindowInput;
+
 // --- Live Linux Window Presentation (lazy dlopen libxcb.so.1 / libwayland-client.so.0) ---
 int32_t blood_vk_window_create(
     uint64_t dev,
@@ -455,6 +469,10 @@ int32_t blood_vk_window_create(
 );
 // Returns 1 while open, 0 when closed or Escape pressed.
 int32_t blood_vk_window_poll(uint64_t win);
+// Reads accumulated mouse drag/scroll, held movement keys, edge-triggered hotkeys, and live dimensions.
+int32_t blood_vk_window_poll_input(uint64_t win, BloodVkWindowInput *out_input);
+// Updates the live Wayland or XCB window title string.
+void    blood_vk_window_set_title(uint64_t win, const uint8_t *title, size_t title_len);
 // Returns 2 for native Wayland (`VK_KHR_wayland_surface`), 1 for XCB (`VK_KHR_xcb_surface`), 0 if invalid.
 int32_t blood_vk_window_wsi_kind(uint64_t win);
 int32_t blood_vk_window_present_texture(uint64_t dev, uint64_t win, uint64_t tex_handle);
