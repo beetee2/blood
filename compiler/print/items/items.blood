@@ -534,6 +534,19 @@ priv fn item_fn(d: blood.Def, p: blood.Presentation, name: str, f: blood.DefFn, 
     if f.always_inline { put_word_attr("inline", "always", mut o) } else if f.inline_hint { put_flag_attr("inline", mut o) } else if f.inline_never { put_word_attr("inline", "never", mut o) }
     if f.cold { put_flag_attr("cold", mut o) }
     if f.interpolator { put_flag_attr("interpolator", mut o) }
+    if f.shader_stage is Option.Some(st) {
+        match st {
+            blood.ShaderStage.Vertex => put_flag_attr("vertex", mut o)
+            blood.ShaderStage.Fragment => put_flag_attr("fragment", mut o)
+            blood.ShaderStage.Compute { x, y, z } => put_word_attr("compute", "$x, $y, $z", mut o)
+        }
+    }
+    if f.shader_diff is Option.Some(sd) {
+        match sd {
+            blood.ShaderDiff.Grad => put_flag_attr("grad", mut o)
+            blood.ShaderDiff.Jacobian => put_flag_attr("jacobian", mut o)
+        }
+    }
     target_mask_attr(mut o, f.target_mask, true)?
     target_features_attr(mut o, f.target_features)?
     if f.export_name is Option.Some(value) {

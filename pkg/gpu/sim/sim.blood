@@ -19,6 +19,7 @@ pub service SimGpuTape {
     fn inject_fault(kind: SimFaultKind, skip: u32, count: u32)
     fn set_auto_complete(on: bool)
     fn set_max_alloc_bytes(bytes: u64)
+    fn set_caps(caps: DeviceCaps)
     fn complete_fence(fence: Fence) -> bool
     fn trigger_device_loss()
     /// Recovers from a lost device, bumping `device_gen`. Returns `false` if not currently lost.
@@ -28,12 +29,23 @@ pub service SimGpuTape {
     fn clear_ops()
     fn live_buffers() -> u64
     fn live_textures() -> u64
+    fn live_samplers() -> u64
     fn live_shaders() -> u64
     fn live_pipelines() -> u64
-    fn live_bind_builders() -> u64
-    fn live_bind_groups() -> u64
     fn live_encoders() -> u64
     fn in_flight_fences() -> u64
+}
+
+priv fn sim_caps_supports(caps: DeviceCaps, cap: Capability) -> bool {
+    match cap {
+        .DescriptorBuffer => caps.descriptor_buffer
+        .MeshShader => caps.mesh_shader
+        .Subgroups => caps.subgroups
+        .RayQuery => caps.ray_query
+        .Float16 => caps.float16
+        .DrawIndirectCount => caps.draw_indirect_count
+        .UnboundedDescriptorIndexing => caps.descriptor_indexing
+    }
 }
 
 /// Deterministic in-memory `Gpu` and `SimGpuTape` layer.
@@ -56,6 +68,9 @@ pub layer Gpu.Sim(): Gpu, SimGpuTape {
     }
     fn set_max_alloc_bytes(bytes: u64) {
         std.sync.Shared.with_mutex<SimState, ()>(store, { mut st: SimState => st.max_alloc_bytes = bytes })
+    }
+    fn set_caps(caps: DeviceCaps) {
+        std.sync.Shared.with_mutex<SimState, ()>(store, { mut st: SimState => st.caps = caps })
     }
     fn complete_fence(fence: Fence) -> bool {
         std.sync.Shared.with_mutex<SimState, bool>(store, { (mut st: SimState) -> bool =>
@@ -100,10 +115,9 @@ pub layer Gpu.Sim(): Gpu, SimGpuTape {
     fn clear_ops() { std.sync.Shared.with_mutex<SimState, ()>(store, { mut st: SimState => st.ops.truncate(0u64) }) }
     fn live_buffers() -> u64 { std.sync.Shared.with_mutex<SimState, u64>(store, { (mut st: SimState) -> u64 => st.buffers.len() }) }
     fn live_textures() -> u64 { std.sync.Shared.with_mutex<SimState, u64>(store, { (mut st: SimState) -> u64 => st.textures.len() }) }
+    fn live_samplers() -> u64 { std.sync.Shared.with_mutex<SimState, u64>(store, { (mut st: SimState) -> u64 => st.samplers.len() }) }
     fn live_shaders() -> u64 { std.sync.Shared.with_mutex<SimState, u64>(store, { (mut st: SimState) -> u64 => st.shaders.len() }) }
     fn live_pipelines() -> u64 { std.sync.Shared.with_mutex<SimState, u64>(store, { (mut st: SimState) -> u64 => st.compute_pipes.len() + st.render_pipes.len() }) }
-    fn live_bind_builders() -> u64 { std.sync.Shared.with_mutex<SimState, u64>(store, { (mut st: SimState) -> u64 => st.bind_builders.len() }) }
-    fn live_bind_groups() -> u64 { std.sync.Shared.with_mutex<SimState, u64>(store, { (mut st: SimState) -> u64 => st.bind_groups.len() }) }
     fn live_encoders() -> u64 { std.sync.Shared.with_mutex<SimState, u64>(store, { (mut st: SimState) -> u64 => st.encoders.len() }) }
     fn in_flight_fences() -> u64 {
         std.sync.Shared.with_mutex<SimState, u64>(store, { (mut st: SimState) -> u64 => st.pending_fence_count })
@@ -111,10 +125,14 @@ pub layer Gpu.Sim(): Gpu, SimGpuTape {
 
     // --- Gpu ---
     fn device_gen() -> u64 { std.sync.Shared.with_mutex<SimState, u64>(store, { (mut st: SimState) -> u64 => st.device_gen }) }
+    fn caps() -> DeviceCaps { std.sync.Shared.with_mutex<SimState, DeviceCaps>(store, { (mut st: SimState) -> DeviceCaps => st.caps }) }
+    fn supports(cap: Capability) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(store, { (mut st: SimState) -> bool => sim_caps_supports(st.caps, cap) })
+    }
 
     fn create_buffer(desc: BufferDesc) -> Buffer fails { Error } {
-        let (issuer, raw) = sim_create_buffer(store, desc)?
-        Buffer { issuer, raw, size: desc.size, usage: desc.usage, memory: desc.memory }
+        let (issuer, raw, device_addr) = sim_create_buffer(store, desc)?
+        Buffer { issuer, raw, size: desc.size, usage: desc.usage, memory: desc.memory, device_addr }
     }
     fn destroy_buffer(move b: Buffer) {
         let Buffer { issuer, raw, .. } = move b
@@ -133,14 +151,28 @@ pub layer Gpu.Sim(): Gpu, SimGpuTape {
     }
 
     fn create_texture(desc: TextureDesc) -> Texture fails { Error } {
-        let (issuer, raw) = sim_create_texture(store, desc)?
-        Texture { issuer, raw, desc }
+        let (issuer, raw, sampled_slot, storage_slot) = sim_create_texture(store, desc)?
+        Texture { issuer, raw, desc, sampled_slot, storage_slot }
     }
     fn destroy_texture(move t: Texture) {
         let Texture { issuer, raw, .. } = move t
         let ok = std.sync.Shared.with_mutex<SimState, bool>(store, { (mut st: SimState) -> bool =>
             if !sim_owns(issuer, raw, st.issuer) { return false }
             if sim_remove_tex(mut st, raw) { st.ops.push(.DestroyTexture { id: raw }) }
+            true
+        })
+        sim_require_owner(ok)
+    }
+
+    fn create_sampler(desc: SamplerDesc) -> Sampler fails { Error } {
+        let (issuer, raw, slot) = sim_create_sampler(store, desc)?
+        Sampler { issuer, raw, slot }
+    }
+    fn destroy_sampler(move s: Sampler) {
+        let Sampler { issuer, raw, .. } = move s
+        let ok = std.sync.Shared.with_mutex<SimState, bool>(store, { (mut st: SimState) -> bool =>
+            if !sim_owns(issuer, raw, st.issuer) { return false }
+            if sim_remove_obj_idx(mut st.samplers, mut st.sampler_index, raw) { st.ops.push(.DestroySampler { id: raw }) }
             true
         })
         sim_require_owner(ok)
@@ -170,15 +202,17 @@ pub layer Gpu.Sim(): Gpu, SimGpuTape {
         sim_require_owner(ok)
     }
 
-    fn create_compute_pipeline(shader: Shader, entry: str) -> ComputePipeline fails { Error } {
+    fn create_compute_pipeline(shader: Shader, entry: str, push_bytes: u32) -> ComputePipeline fails { Error } {
         if entry.len() == 0u64 { fail .InvalidPipeline }
+        if push_bytes.to_u64() > MAX_PUSH_BYTES { fail .PushTooLarge }
+        if (push_bytes.to_u64() % WEBGPU_COPY_ALIGN) != 0u64 { fail .Unaligned }
         let (issuer, raw) = sim_unwrap<(u64, u64)>(move std.sync.Shared.with_mutex<SimState, Result<(u64, u64), Error>>(store, { (mut st: SimState) -> Result<(u64, u64), Error> =>
             if st.lost { return .Err(.DeviceLost) }
             if !sim_owns(shader.issuer, shader.raw, st.issuer) || !sim_has_obj_idx(st, st.shaders.view_of(), st.shader_index, shader.raw) { return .Err(.InvalidHandle) }
             if sim_take_fault(mut st, .CreatePipeline) { return .Err(.InvalidPipeline) }
             let .Some(id) = sim_alloc_id(mut st) else { return .Err(.OutOfMemory) }
             let pidx = st.compute_pipes.len()
-            st.compute_pipes.push(SimObj { id, device_gen: st.device_gen })
+            st.compute_pipes.push(SimComputePipe { id, device_gen: st.device_gen, push_bytes })
             st.cpipe_index.insert(id, pidx)
             st.ops.push(.CreateComputePipeline { id })
             .Ok((st.issuer, id))
@@ -189,18 +223,23 @@ pub layer Gpu.Sim(): Gpu, SimGpuTape {
         let ComputePipeline { issuer, raw } = move p
         let ok = std.sync.Shared.with_mutex<SimState, bool>(store, { (mut st: SimState) -> bool =>
             if !sim_owns(issuer, raw, st.issuer) { return false }
-            if sim_remove_obj_idx(mut st.compute_pipes, mut st.cpipe_index, raw) { st.ops.push(.DestroyComputePipeline { id: raw }) }
+            if sim_remove_cpipe(mut st, raw) { st.ops.push(.DestroyComputePipeline { id: raw }) }
             true
         })
         sim_require_owner(ok)
     }
 
-    fn create_render_pipeline(shader: Shader, vs_entry: str, fs_entry: str, desc: RenderPipelineDesc) -> Pipeline fails { Error } {
+    fn create_render_pipeline(vs_shader: Shader, vs_entry: str, fs_shader: Shader, fs_entry: str, desc: RenderPipelineDesc) -> Pipeline fails { Error } {
         if vs_entry.len() == 0u64 || fs_entry.len() == 0u64 { fail .InvalidPipeline }
         desc.validate()?
         let (issuer, raw) = sim_unwrap<(u64, u64)>(move std.sync.Shared.with_mutex<SimState, Result<(u64, u64), Error>>(store, { (mut st: SimState) -> Result<(u64, u64), Error> =>
             if st.lost { return .Err(.DeviceLost) }
-            if !sim_owns(shader.issuer, shader.raw, st.issuer) || !sim_has_obj_idx(st, st.shaders.view_of(), st.shader_index, shader.raw) { return .Err(.InvalidHandle) }
+            if !sim_owns(vs_shader.issuer, vs_shader.raw, st.issuer) || !sim_has_obj_idx(st, st.shaders.view_of(), st.shader_index, vs_shader.raw) {
+                return .Err(.InvalidHandle)
+            }
+            if !sim_owns(fs_shader.issuer, fs_shader.raw, st.issuer) || !sim_has_obj_idx(st, st.shaders.view_of(), st.shader_index, fs_shader.raw) {
+                return .Err(.InvalidHandle)
+            }
             if sim_take_fault(mut st, .CreatePipeline) { return .Err(.InvalidPipeline) }
             let .Some(id) = sim_alloc_id(mut st) else { return .Err(.OutOfMemory) }
             let ridx = st.render_pipes.len()
@@ -221,48 +260,7 @@ pub layer Gpu.Sim(): Gpu, SimGpuTape {
         sim_require_owner(ok)
     }
 
-    fn begin_bind_group() -> BindGroupBuilder fails { Error } {
-        let (issuer, raw) = sim_unwrap<(u64, u64)>(move std.sync.Shared.with_mutex<SimState, Result<(u64, u64), Error>>(store, { (mut st: SimState) -> Result<(u64, u64), Error> =>
-            if st.lost { return .Err(.DeviceLost) }
-            let .Some(id) = sim_alloc_id(mut st) else { return .Err(.OutOfMemory) }
-            let bidx = st.bind_builders.len()
-            st.bind_builders.push(SimBindSet { id, device_gen: st.device_gen, entries: [] })
-            st.bind_builder_index.insert(id, bidx)
-            .Ok((st.issuer, id))
-        }))?
-        BindGroupBuilder { issuer, raw }
-    }
-    fn bind_buffer(mut bg: BindGroupBuilder, binding: u32, b: Buffer, offset: u64, size: u64) fails { Error } {
-        sim_bind_buffer(store, bg.issuer, bg.raw, binding, b.issuer, b.raw, offset, size)?
-    }
-    fn bind_texture(mut bg: BindGroupBuilder, binding: u32, t: Texture) fails { Error } {
-        sim_bind_texture(store, bg.issuer, bg.raw, binding, t.issuer, t.raw)?
-    }
-    fn build_bind_group(move bg: BindGroupBuilder) -> BindGroup fails { Error } {
-        let BindGroupBuilder { issuer, raw } = move bg
-        let (out_i, out_r) = sim_build_bind_group(store, issuer, raw)?
-        BindGroup { issuer: out_i, raw: out_r }
-    }
-    fn discard_bind_group(move bg: BindGroupBuilder) {
-        let BindGroupBuilder { issuer, raw } = move bg
-        let ok = std.sync.Shared.with_mutex<SimState, bool>(store, { (mut st: SimState) -> bool =>
-            if !sim_owns(issuer, raw, st.issuer) { return false }
-            sim_remove_bind_set(mut st.bind_builders, mut st.bind_builder_index, raw)
-            true
-        })
-        sim_require_owner(ok)
-    }
-    fn destroy_bind_group(move g: BindGroup) {
-        let BindGroup { issuer, raw } = move g
-        let ok = std.sync.Shared.with_mutex<SimState, bool>(store, { (mut st: SimState) -> bool =>
-            if !sim_owns(issuer, raw, st.issuer) { return false }
-            sim_remove_bind_set(mut st.bind_groups, mut st.bind_group_index, raw)
-            true
-        })
-        sim_require_owner(ok)
-    }
-
-    fn begin_encoder() -> Encoder fails { Error } {
+    fn begin_encoder(queue: QueueKind) -> Encoder fails { Error } {
         let (issuer, raw) = sim_unwrap<(u64, u64)>(move std.sync.Shared.with_mutex<SimState, Result<(u64, u64), Error>>(store, { (mut st: SimState) -> Result<(u64, u64), Error> =>
             if st.lost { return .Err(.DeviceLost) }
             if sim_take_fault(mut st, .BeginEncoder) { return .Err(.EncoderFailed) }
@@ -270,14 +268,15 @@ pub layer Gpu.Sim(): Gpu, SimGpuTape {
             let eidx = st.encoders.len()
             st.enc_index.insert(id, eidx)
             st.encoders.push(SimEncoder {
-                id, device_gen: st.device_gen, state: ENC_OPEN, has_pipe: false, render_stride: 0u32,
+                id, device_gen: st.device_gen, queue, state: ENC_OPEN, has_pipe: false, pipe_push_bytes: 0u32, render_stride: 0u32,
                 has_index: false, index_elem_bytes: 0u64, index_size: 0u64,
                 render_target_id: 0u64, render_target_w: 0u32, render_target_h: 0u32, render_target_fmt: .Rgba8Unorm, render_target_samples: 1u32,
-                vbs: [], dep_bufs: SimDepList {}, dep_texs: SimDepList {}, dep_cpipes: SimDepList {}, dep_rpipes: SimDepList {}, dep_groups: SimDepList {}, cmds: []
+                render_depth_id: 0u64, render_depth_fmt: .None,
+                vbs: [], dep_bufs: SimDepList {}, dep_texs: SimDepList {}, dep_cpipes: SimDepList {}, dep_rpipes: SimDepList {}, cmds: []
             })
             .Ok((st.issuer, id))
         }))?
-        Encoder { issuer, raw }
+        Encoder { issuer, raw, queue }
     }
     fn copy_buffer(mut e: Encoder, src: Buffer, src_off: u64, dst: Buffer, dst_off: u64, len: u64) fails { Error } {
         sim_copy_buffer(store, e.issuer, e.raw, src.issuer, src.raw, src_off, dst.issuer, dst.raw, dst_off, len)?
@@ -289,7 +288,7 @@ pub layer Gpu.Sim(): Gpu, SimGpuTape {
         sim_copy_tex_to_buf(store, e.issuer, e.raw, src.issuer, src.raw, dst.issuer, dst.raw, dst_off, layout)?
     }
     fn finish(move e: Encoder) -> CommandBuffer fails { Error } {
-        let Encoder { issuer, raw } = move e
+        let Encoder { issuer, raw, queue } = move e
         let pair = std.sync.Shared.with_mutex<SimState, (bool, Result<(), Error>)>(store, { (mut st: SimState) -> (bool, Result<(), Error>) =>
             if !sim_owns(issuer, raw, st.issuer) { return (false, .Err(.InvalidHandle)) }
             if st.lost { sim_remove_enc(mut st, raw); return (true, .Err(.DeviceLost)) }
@@ -299,10 +298,10 @@ pub layer Gpu.Sim(): Gpu, SimGpuTape {
             (true, .Ok(()))
         })
         sim_unwrap_owned<()>(pair.0, move pair.1)?
-        CommandBuffer { issuer, raw }
+        CommandBuffer { issuer, raw, queue }
     }
     fn discard_encoder(move e: Encoder) {
-        let Encoder { issuer, raw } = move e
+        let Encoder { issuer, raw, .. } = move e
         let ok = std.sync.Shared.with_mutex<SimState, bool>(store, { (mut st: SimState) -> bool =>
             if !sim_owns(issuer, raw, st.issuer) { return false }
             sim_remove_enc(mut st, raw)
@@ -311,7 +310,7 @@ pub layer Gpu.Sim(): Gpu, SimGpuTape {
         sim_require_owner(ok)
     }
     fn discard_commands(move cmd: CommandBuffer) {
-        let CommandBuffer { issuer, raw } = move cmd
+        let CommandBuffer { issuer, raw, .. } = move cmd
         let ok = std.sync.Shared.with_mutex<SimState, bool>(store, { (mut st: SimState) -> bool =>
             if !sim_owns(issuer, raw, st.issuer) { return false }
             sim_remove_enc(mut st, raw)
@@ -320,44 +319,40 @@ pub layer Gpu.Sim(): Gpu, SimGpuTape {
         sim_require_owner(ok)
     }
 
-    fn begin_compute(move e: Encoder) -> ComputePass fails { Error } {
-        let Encoder { issuer, raw } = move e
+    fn begin_compute(move e: Encoder, desc: ComputePassDesc) -> ComputePass fails { Error } {
+        let Encoder { issuer, raw, queue } = move e
         let pair = std.sync.Shared.with_mutex<SimState, (bool, Result<(), Error>)>(store, { (mut st: SimState) -> (bool, Result<(), Error>) =>
             if !sim_owns(issuer, raw, st.issuer) { return (false, .Err(.InvalidHandle)) }
             if st.lost { sim_remove_enc(mut st, raw); return (true, .Err(.DeviceLost)) }
             let .Some(ei) = sim_find_enc(st, raw, ENC_OPEN) else { sim_remove_enc(mut st, raw); return (true, .Err(.InvalidHandle)) }
+            if st.encoders[ei].queue is .Transfer { sim_remove_enc(mut st, raw); return (true, .Err(.InvalidUsage)) }
+            if desc.dynamic_descriptor_pool && !st.caps.descriptor_indexing {
+                sim_remove_enc(mut st, raw)
+                return (true, .Err(.CapabilityUnsupported))
+            }
             if sim_take_fault(mut st, .BeginCompute) { sim_remove_enc(mut st, raw); return (true, .Err(.EncoderFailed)) }
             st.encoders[ei].state = ENC_COMPUTE
             st.encoders[ei].has_pipe = false
+            st.encoders[ei].pipe_push_bytes = 0u32
             (true, .Ok(()))
         })
         sim_unwrap_owned<()>(pair.0, move pair.1)?
-        ComputePass { issuer, raw }
+        ComputePass { issuer, raw, queue }
     }
     fn set_compute_pipeline(mut p: ComputePass, pipe: ComputePipeline) fails { Error } {
         sim_unwrap<()>(move std.sync.Shared.with_mutex<SimState, Result<(), Error>>(store, { (mut st: SimState) -> Result<(), Error> =>
             if st.lost { return .Err(.DeviceLost) }
             if !sim_owns(p.issuer, p.raw, st.issuer) || !sim_owns(pipe.issuer, pipe.raw, st.issuer) { return .Err(.InvalidHandle) }
             let .Some(ei) = sim_find_enc(st, p.raw, ENC_COMPUTE) else { return .Err(.InvalidHandle) }
-            if !sim_has_obj_idx(st, st.compute_pipes.view_of(), st.cpipe_index, pipe.raw) { return .Err(.InvalidHandle) }
+            let .Some(pi) = sim_find_cpipe(st, pipe.raw) else { return .Err(.InvalidHandle) }
             st.encoders[ei].has_pipe = true
+            st.encoders[ei].pipe_push_bytes = st.compute_pipes[pi].push_bytes
             sim_push_unique(mut st.encoders[ei].dep_cpipes, pipe.raw)
             .Ok(())
         }))?
     }
-    fn set_compute_bind_group(mut p: ComputePass, index: u32, group: BindGroup) fails { Error } {
-        let _ = index
-        sim_unwrap<()>(move std.sync.Shared.with_mutex<SimState, Result<(), Error>>(store, { (mut st: SimState) -> Result<(), Error> =>
-            if st.lost { return .Err(.DeviceLost) }
-            if !sim_owns(p.issuer, p.raw, st.issuer) || !sim_owns(group.issuer, group.raw, st.issuer) { return .Err(.InvalidHandle) }
-            let .Some(ei) = sim_find_enc(st, p.raw, ENC_COMPUTE) else { return .Err(.InvalidHandle) }
-            let .Some(gi) = sim_find_bind_set(st, st.bind_groups, st.bind_group_index, group.raw) else { return .Err(.InvalidHandle) }
-            if !sim_entries_alive(st, st.bind_groups[gi].entries.view_of()) { return .Err(.InvalidHandle) }
-            if sim_try_push_unique(mut st.encoders[ei].dep_groups, group.raw) {
-                sim_record_group_deps(st, gi, mut st.encoders[ei])
-            }
-            .Ok(())
-        }))?
+    fn push_compute_constants(mut p: ComputePass, bytes: [u8]) fails { Error } {
+        sim_push_constants(store, p.issuer, p.raw, ENC_COMPUTE, bytes)?
     }
     fn dispatch(mut p: ComputePass, x: u32, y: u32, z: u32) fails { Error } {
         sim_unwrap<()>(move std.sync.Shared.with_mutex<SimState, Result<(), Error>>(store, { (mut st: SimState) -> Result<(), Error> =>
@@ -369,25 +364,33 @@ pub layer Gpu.Sim(): Gpu, SimGpuTape {
             .Ok(())
         }))?
     }
+    fn dispatch_indirect(mut p: ComputePass, indirect: Buffer, offset: u64) fails { Error } {
+        sim_dispatch_indirect(store, p.issuer, p.raw, indirect.issuer, indirect.raw, offset)?
+    }
     fn end_compute(move p: ComputePass) -> Encoder fails { Error } {
-        let ComputePass { issuer, raw } = move p
+        let ComputePass { issuer, raw, queue } = move p
         let pair = std.sync.Shared.with_mutex<SimState, (bool, Result<(), Error>)>(store, { (mut st: SimState) -> (bool, Result<(), Error>) =>
             if !sim_owns(issuer, raw, st.issuer) { return (false, .Err(.InvalidHandle)) }
             if st.lost { sim_remove_enc(mut st, raw); return (true, .Err(.DeviceLost)) }
             let .Some(ei) = sim_find_enc(st, raw, ENC_COMPUTE) else { sim_remove_enc(mut st, raw); return (true, .Err(.InvalidHandle)) }
             st.encoders[ei].state = ENC_OPEN
             st.encoders[ei].has_pipe = false
+            st.encoders[ei].pipe_push_bytes = 0u32
             (true, .Ok(()))
         })
         sim_unwrap_owned<()>(pair.0, move pair.1)?
-        Encoder { issuer, raw }
+        Encoder { issuer, raw, queue }
     }
 
-    fn begin_render(move e: Encoder, target: Texture, load: LoadOp, store_op: StoreOp, clear: ClearColor) -> RenderPass fails { Error } {
-        let _ = store_op
-        let Encoder { issuer, raw } = move e
-        sim_begin_render(store, issuer, raw, target.issuer, target.raw, load, clear)?
-        RenderPass { issuer, raw }
+    fn begin_render(move e: Encoder, target: Texture, desc: RenderPassDesc) -> RenderPass fails { Error } {
+        let Encoder { issuer, raw, queue } = move e
+        sim_begin_render_impl(store, issuer, raw, target.issuer, target.raw, false, 0u64, 0u64, desc)?
+        RenderPass { issuer, raw, queue }
+    }
+    fn begin_render_depth(move e: Encoder, color: Texture, depth: Texture, desc: RenderPassDesc) -> RenderPass fails { Error } {
+        let Encoder { issuer, raw, queue } = move e
+        sim_begin_render_impl(store, issuer, raw, color.issuer, color.raw, true, depth.issuer, depth.raw, desc)?
+        RenderPass { issuer, raw, queue }
     }
     fn set_render_pipeline(mut p: RenderPass, pipe: Pipeline) fails { Error } {
         sim_unwrap<()>(move std.sync.Shared.with_mutex<SimState, Result<(), Error>>(store, { (mut st: SimState) -> Result<(), Error> =>
@@ -396,18 +399,18 @@ pub layer Gpu.Sim(): Gpu, SimGpuTape {
             let .Some(ei) = sim_find_enc(st, p.raw, ENC_RENDER) else { return .Err(.InvalidHandle) }
             let .Some(pi) = sim_find_rpipe(st, pipe.raw) else { return .Err(.InvalidHandle) }
             let pd = st.render_pipes[pi].desc
-            if pd.depth_format is .Some(_) || pd.color_format != st.encoders[ei].render_target_fmt || pd.samples != st.encoders[ei].render_target_samples {
+            if pd.depth_format != st.encoders[ei].render_depth_fmt || pd.color_format != st.encoders[ei].render_target_fmt || pd.samples != st.encoders[ei].render_target_samples {
                 return .Err(.InvalidPipeline)
             }
             st.encoders[ei].has_pipe = true
+            st.encoders[ei].pipe_push_bytes = pd.push_bytes
             st.encoders[ei].render_stride = pd.vertex_stride
             sim_push_unique(mut st.encoders[ei].dep_rpipes, pipe.raw)
             .Ok(())
         }))?
     }
-    fn set_render_bind_group(mut p: RenderPass, index: u32, group: BindGroup) fails { Error } {
-        let _ = index
-        sim_set_render_bind_group(store, p.issuer, p.raw, group.issuer, group.raw)?
+    fn push_render_constants(mut p: RenderPass, bytes: [u8]) fails { Error } {
+        sim_push_constants(store, p.issuer, p.raw, ENC_RENDER, bytes)?
     }
     fn set_vertex_buffer(mut p: RenderPass, slot: u32, b: Buffer, offset: u64, size: u64) fails { Error } {
         sim_set_vertex_buffer(store, p.issuer, p.raw, slot, b.issuer, b.raw, offset, size)?
@@ -433,25 +436,38 @@ pub layer Gpu.Sim(): Gpu, SimGpuTape {
         let _ = first_instance
         sim_draw_indexed(store, p.issuer, p.raw, indices, instances, first_index)?
     }
+    fn draw_indirect(mut p: RenderPass, indirect: Buffer, offset: u64, draw_count: u32, stride: u32) fails { Error } {
+        sim_draw_indirect(store, p.issuer, p.raw, indirect.issuer, indirect.raw, offset, draw_count, stride, false)?
+    }
+    fn draw_indexed_indirect(mut p: RenderPass, indirect: Buffer, offset: u64, draw_count: u32, stride: u32) fails { Error } {
+        sim_draw_indirect(store, p.issuer, p.raw, indirect.issuer, indirect.raw, offset, draw_count, stride, true)?
+    }
+    fn draw_indexed_indirect_count(mut p: RenderPass, indirect: Buffer, offset: u64, count_buf: Buffer, count_offset: u64, max_draw_count: u32, stride: u32) fails { Error } {
+        sim_draw_indexed_indirect_count(
+            store, p.issuer, p.raw, indirect.issuer, indirect.raw, offset,
+            count_buf.issuer, count_buf.raw, count_offset, max_draw_count, stride,
+        )?
+    }
     fn end_render(move p: RenderPass) -> Encoder fails { Error } {
-        let RenderPass { issuer, raw } = move p
+        let RenderPass { issuer, raw, queue } = move p
         let pair = std.sync.Shared.with_mutex<SimState, (bool, Result<(), Error>)>(store, { (mut st: SimState) -> (bool, Result<(), Error>) =>
             if !sim_owns(issuer, raw, st.issuer) { return (false, .Err(.InvalidHandle)) }
             if st.lost { sim_remove_enc(mut st, raw); return (true, .Err(.DeviceLost)) }
             let .Some(ei) = sim_find_enc(st, raw, ENC_RENDER) else { sim_remove_enc(mut st, raw); return (true, .Err(.InvalidHandle)) }
             st.encoders[ei].state = ENC_OPEN
             st.encoders[ei].has_pipe = false
+            st.encoders[ei].pipe_push_bytes = 0u32
             st.encoders[ei].has_index = false
             st.encoders[ei].vbs.truncate(0u64)
             (true, .Ok(()))
         })
         sim_unwrap_owned<()>(pair.0, move pair.1)?
-        Encoder { issuer, raw }
+        Encoder { issuer, raw, queue }
     }
 
-    fn submit(move cmd: CommandBuffer) -> Fence fails { Error } {
-        let CommandBuffer { issuer, raw } = move cmd
-        sim_submit(store, issuer, raw)?
+    fn submit(move cmd: CommandBuffer, wait_fences: [Fence]) -> Fence fails { Error } {
+        let CommandBuffer { issuer, raw, .. } = move cmd
+        sim_submit(store, issuer, raw, wait_fences)?
     }
     fn poll_fence(fence: Fence) -> bool {
         std.sync.Shared.with_mutex<SimState, bool>(store, { (mut st: SimState) -> bool =>
@@ -474,6 +490,9 @@ pub layer Gpu.Sim(): Gpu, SimGpuTape {
                 }
             }
         }))?
+    }
+    fn last_pass_stats() -> PassStats {
+        std.sync.Shared.with_mutex<SimState, PassStats>(store, { (mut st: SimState) -> PassStats => st.last_stats })
     }
 }
 

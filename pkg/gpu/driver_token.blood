@@ -1,0 +1,255 @@
+/// Unforgeable `linear` handle bridge for external GPU backend child packages (`gpu.vulkan`, and
+/// future `gpu.metal`, `gpu.d3d12`, `gpu.webgpu`).
+///
+/// Each backend scope mints a globally unique `issuer: u64` via `DriverToken.mint()` (bit 63 = 0
+/// for native backends; bit 63 = 1 reserved for `Gpu.Sim`). Wrapping pairs `(tok.issuer, raw)`
+/// inside `linear` handles; unwrapping traps immediately if a handle from another provider scope
+/// is handed across scopes.
+namespace gpu
+
+priv const DRIVER_NATIVE_MASK: u64 = 0x7FFF_FFFF_FFFF_FFFFu64
+/// Reserved high bit distinguishing `Gpu.Sim` issuers from native hardware backends.
+pub const SIM_ISSUER_TAG: u64 = 0x8000_0000_0000_0000u64
+
+/// Linear capability token held privately by one GPU backend scope to wrap and unwrap `linear`
+/// `pkg/gpu` handles. Never expose a `DriverToken` to application code.
+pub linear struct DriverToken {
+    priv issuer: u64
+}
+
+priv fn driver_mint_nonzero_low() -> u64 {
+    let a = std.sync.next_unique_id() & DRIVER_NATIVE_MASK
+    if a != 0u64 { return a }
+    let b = std.sync.next_unique_id() & DRIVER_NATIVE_MASK
+    if b != 0u64 { b } else { 1u64 }
+}
+
+/// Mints a fresh unique native backend `DriverToken` (`issuer` has bit 63 = 0 and is non-zero).
+pub fn DriverToken.mint() -> DriverToken {
+    DriverToken { issuer: driver_mint_nonzero_low() }
+}
+
+/// Mints a fresh unique simulation `DriverToken` (`issuer` has bit 63 = 1).
+priv fn driver_token_mint_sim() -> DriverToken {
+    DriverToken { issuer: SIM_ISSUER_TAG | driver_mint_nonzero_low() }
+}
+
+/// Consumes `tok` on backend teardown.
+@inline @budget(max_heap_allocs: 0)
+pub fn DriverToken.retire(move tok: DriverToken) {
+    let DriverToken { issuer: _ } = move tok
+}
+
+/// Globally unique issuer ID owned by this backend scope.
+@inline @budget(max_heap_allocs: 0)
+pub fn DriverToken.issuer(tok: DriverToken) -> u64 { tok.issuer }
+
+/// Mints a `Fence` stamped with this backend's `issuer` epoch.
+@inline @budget(max_heap_allocs: 0)
+pub fn DriverToken.make_fence(tok: DriverToken, device_gen: u64, serial: u64) -> Fence {
+    lease_fence(tok.issuer, device_gen, serial)
+}
+
+/// Extracts `(device_gen, serial)` iff `fence` belongs to this backend's `issuer` epoch.
+@inline @budget(max_heap_allocs: 0)
+pub fn DriverToken.fence_parts(tok: DriverToken, fence: Fence) -> Option<(u64, u64)> {
+    if fence.epoch == tok.issuer { .Some((fence.device_gen, fence.serial)) } else { .None }
+}
+
+priv fn driver_require_owner(ok: bool) requires ok {}
+
+// --- Buffer ---
+
+@inline @budget(max_heap_allocs: 0)
+pub fn DriverToken.wrap_buffer(tok: DriverToken, raw: u64, desc: BufferDesc, device_addr: u64) -> Buffer {
+    Buffer { issuer: tok.issuer, raw, size: desc.size, usage: desc.usage, memory: desc.memory, device_addr }
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn DriverToken.borrow_buffer(tok: DriverToken, b: Buffer) -> Option<u64> {
+    if b.issuer == tok.issuer { .Some(b.raw) } else { .None }
+}
+
+@inline
+pub fn DriverToken.unwrap_buffer(tok: DriverToken, move b: Buffer) -> u64 {
+    let Buffer { issuer, raw, .. } = move b
+    driver_require_owner(tok.issuer == issuer)
+    raw
+}
+
+// --- Texture ---
+
+@inline @budget(max_heap_allocs: 0)
+pub fn DriverToken.wrap_texture(
+    tok: DriverToken,
+    raw: u64,
+    desc: TextureDesc,
+    sampled_slot: u32,
+    storage_slot: u32,
+) -> Texture {
+    Texture { issuer: tok.issuer, raw, desc, sampled_slot, storage_slot }
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn DriverToken.borrow_texture(tok: DriverToken, t: Texture) -> Option<u64> {
+    if t.issuer == tok.issuer { .Some(t.raw) } else { .None }
+}
+
+@inline
+pub fn DriverToken.unwrap_texture(tok: DriverToken, move t: Texture) -> u64 {
+    let Texture { issuer, raw, .. } = move t
+    driver_require_owner(tok.issuer == issuer)
+    raw
+}
+
+// --- Sampler ---
+
+@inline @budget(max_heap_allocs: 0)
+pub fn DriverToken.wrap_sampler(tok: DriverToken, raw: u64, slot: u32) -> Sampler {
+    Sampler { issuer: tok.issuer, raw, slot }
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn DriverToken.borrow_sampler(tok: DriverToken, s: Sampler) -> Option<u64> {
+    if s.issuer == tok.issuer { .Some(s.raw) } else { .None }
+}
+
+@inline
+pub fn DriverToken.unwrap_sampler(tok: DriverToken, move s: Sampler) -> u64 {
+    let Sampler { issuer, raw, .. } = move s
+    driver_require_owner(tok.issuer == issuer)
+    raw
+}
+
+// --- Shader ---
+
+@inline @budget(max_heap_allocs: 0)
+pub fn DriverToken.wrap_shader(tok: DriverToken, raw: u64) -> Shader {
+    Shader { issuer: tok.issuer, raw }
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn DriverToken.borrow_shader(tok: DriverToken, s: Shader) -> Option<u64> {
+    if s.issuer == tok.issuer { .Some(s.raw) } else { .None }
+}
+
+@inline
+pub fn DriverToken.unwrap_shader(tok: DriverToken, move s: Shader) -> u64 {
+    let Shader { issuer, raw } = move s
+    driver_require_owner(tok.issuer == issuer)
+    raw
+}
+
+// --- Pipeline ---
+
+@inline @budget(max_heap_allocs: 0)
+pub fn DriverToken.wrap_pipeline(tok: DriverToken, raw: u64) -> Pipeline {
+    Pipeline { issuer: tok.issuer, raw }
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn DriverToken.borrow_pipeline(tok: DriverToken, p: Pipeline) -> Option<u64> {
+    if p.issuer == tok.issuer { .Some(p.raw) } else { .None }
+}
+
+@inline
+pub fn DriverToken.unwrap_pipeline(tok: DriverToken, move p: Pipeline) -> u64 {
+    let Pipeline { issuer, raw } = move p
+    driver_require_owner(tok.issuer == issuer)
+    raw
+}
+
+// --- ComputePipeline ---
+
+@inline @budget(max_heap_allocs: 0)
+pub fn DriverToken.wrap_compute_pipeline(tok: DriverToken, raw: u64) -> ComputePipeline {
+    ComputePipeline { issuer: tok.issuer, raw }
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn DriverToken.borrow_compute_pipeline(tok: DriverToken, p: ComputePipeline) -> Option<u64> {
+    if p.issuer == tok.issuer { .Some(p.raw) } else { .None }
+}
+
+@inline
+pub fn DriverToken.unwrap_compute_pipeline(tok: DriverToken, move p: ComputePipeline) -> u64 {
+    let ComputePipeline { issuer, raw } = move p
+    driver_require_owner(tok.issuer == issuer)
+    raw
+}
+
+// --- Encoder ---
+
+@inline @budget(max_heap_allocs: 0)
+pub fn DriverToken.wrap_encoder(tok: DriverToken, raw: u64, queue: QueueKind) -> Encoder {
+    Encoder { issuer: tok.issuer, raw, queue }
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn DriverToken.borrow_encoder(tok: DriverToken, e: Encoder) -> Option<(u64, QueueKind)> {
+    if e.issuer == tok.issuer { .Some((e.raw, e.queue)) } else { .None }
+}
+
+@inline
+pub fn DriverToken.unwrap_encoder(tok: DriverToken, move e: Encoder) -> (u64, QueueKind) {
+    let Encoder { issuer, raw, queue } = move e
+    driver_require_owner(tok.issuer == issuer)
+    (raw, queue)
+}
+
+// --- ComputePass ---
+
+@inline @budget(max_heap_allocs: 0)
+pub fn DriverToken.wrap_compute_pass(tok: DriverToken, raw: u64, queue: QueueKind) -> ComputePass {
+    ComputePass { issuer: tok.issuer, raw, queue }
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn DriverToken.borrow_compute_pass(tok: DriverToken, p: ComputePass) -> Option<(u64, QueueKind)> {
+    if p.issuer == tok.issuer { .Some((p.raw, p.queue)) } else { .None }
+}
+
+@inline
+pub fn DriverToken.unwrap_compute_pass(tok: DriverToken, move p: ComputePass) -> (u64, QueueKind) {
+    let ComputePass { issuer, raw, queue } = move p
+    driver_require_owner(tok.issuer == issuer)
+    (raw, queue)
+}
+
+// --- RenderPass ---
+
+@inline @budget(max_heap_allocs: 0)
+pub fn DriverToken.wrap_render_pass(tok: DriverToken, raw: u64, queue: QueueKind) -> RenderPass {
+    RenderPass { issuer: tok.issuer, raw, queue }
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn DriverToken.borrow_render_pass(tok: DriverToken, p: RenderPass) -> Option<(u64, QueueKind)> {
+    if p.issuer == tok.issuer { .Some((p.raw, p.queue)) } else { .None }
+}
+
+@inline
+pub fn DriverToken.unwrap_render_pass(tok: DriverToken, move p: RenderPass) -> (u64, QueueKind) {
+    let RenderPass { issuer, raw, queue } = move p
+    driver_require_owner(tok.issuer == issuer)
+    (raw, queue)
+}
+
+// --- CommandBuffer ---
+
+@inline @budget(max_heap_allocs: 0)
+pub fn DriverToken.wrap_command_buffer(tok: DriverToken, raw: u64, queue: QueueKind) -> CommandBuffer {
+    CommandBuffer { issuer: tok.issuer, raw, queue }
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn DriverToken.borrow_command_buffer(tok: DriverToken, c: CommandBuffer) -> Option<(u64, QueueKind)> {
+    if c.issuer == tok.issuer { .Some((c.raw, c.queue)) } else { .None }
+}
+
+@inline
+pub fn DriverToken.unwrap_command_buffer(tok: DriverToken, move c: CommandBuffer) -> (u64, QueueKind) {
+    let CommandBuffer { issuer, raw, queue } = move c
+    driver_require_owner(tok.issuer == issuer)
+    (raw, queue)
+}

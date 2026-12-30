@@ -110,6 +110,7 @@ Package {
             exclude: ["compiler/query/*_tests.blood", "compiler/query/*_spec.blood"]
         }
         Batch { name: "drive-labels", include: ["compiler/drive/labels/*.blood"], exclude: ["compiler/*_tests.blood"] }
+        Batch { name: "spirv", include: ["compiler/spirv/*.blood"], exclude: ["compiler/spirv/*_tests.blood"] }
         Batch { name: "emit", include: ["compiler/emit/*.blood"], exclude: ["compiler/*_tests.blood"] }
         Batch { name: "runner", include: ["compiler/runner/*.blood"], exclude: ["compiler/*_tests.blood"] }
         Batch { name: "diag-render", include: ["compiler/diag/*.blood"], exclude: ["compiler/*_tests.blood"] }
@@ -120,6 +121,7 @@ Package {
         Batch { name: "resolve-group-tests", marks: [.Test, .Leaf], include: ["compiler/resolve/resolve_fixture_tests.blood"] }
         Batch { name: "codec-tests", marks: [.Test, .Leaf], include: ["compiler/codec/tests/*_tests.blood"] }
         Batch { name: "compiler-std-tests", marks: [.Test, .Leaf], include: ["compiler/std_tests/*.blood"] }
+        Batch { name: "spirv-tests", marks: [.Test, .Leaf], include: ["compiler/spirv/*_tests.blood"] }
         Batch { name: "tests", marks: [.Test, .Leaf], include: ["compiler/*_tests.blood", "compiler/syntax/tests.blood", "compiler/*_spec.blood"] }
     ]
 }

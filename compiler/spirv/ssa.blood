@@ -1,0 +1,628 @@
+/// Typed Shader SSA IR, module builders, and structured CFG validation for SPIR-V 1.6 / Vulkan 1.3.
+namespace compiler.spirv;
+
+/// Shader execution stage.
+@derive(Eq, Copy)
+pub enum SpirvStage {
+    Vertex
+    Fragment
+    Compute { x: u32, y: u32, z: u32 }
+}
+
+/// SPIR-V storage classes used by Blood GPU shaders.
+@derive(Eq, Copy)
+pub enum SpirvStorageClass {
+    Function
+    Input
+    Output
+    UniformConstant
+    PushConstant
+    PhysicalStorageBuffer
+    Workgroup
+    Private
+}
+
+/// SPIR-V BuiltIn decorations supported in Blood's canonical shader surface.
+@derive(Eq, Copy)
+pub enum SpirvBuiltin {
+    Position
+    VertexIndex
+    InstanceIndex
+    FragCoord
+    GlobalInvocationId
+    LocalInvocationId
+    WorkgroupId
+}
+
+/// Storage image texel format for `StorageImage2D`.
+@derive(Eq, Copy)
+pub enum SpirvImageFormat {
+    Unknown
+    Rgba32f
+    Rgba16f
+    Rgba8
+}
+
+/// Semantic handle tag for push-constant reflection (`ShaderAccessSummary`).
+@derive(Eq, Copy)
+pub enum ResourceHandleKind {
+    Tex2d
+    StorageTex2d
+    SamplerId
+    Slice
+    MutSlice
+}
+
+/// One field of a `SpirvType.Struct`.
+pub struct SpirvStructField {
+    pub name: str
+    pub ty: u32
+    pub offset: u32 = 0u32
+    pub matrix_stride: u32 = 0u32
+    pub builtin: Option<SpirvBuiltin> = Option<SpirvBuiltin>.None
+    pub location: Option<u32> = Option<u32>.None
+    pub handle_kind: Option<ResourceHandleKind> = Option<ResourceHandleKind>.None
+}
+
+/// Typed Shader SSA type node (indexed by `u32` type index in `SpirvModule.types`).
+pub enum SpirvType {
+    Void
+    Bool
+    I32
+    U32
+    I64
+    U64
+    F16
+    F32
+    Vec { elem: u32, lanes: u32 }
+    Mat { col_ty: u32, cols: u32 }
+    Array { elem: u32, len: u32, stride: u32 = 0u32 }
+    RuntimeArray { elem: u32, stride: u32 = 0u32 }
+    Struct { name: str, fields: Vec<SpirvStructField>, is_block: bool = false }
+    Ptr { storage: SpirvStorageClass, pointee: u32 }
+    SampledImage2D { sampled_ty: u32 }
+    StorageImage2D { sampled_ty: u32, format: SpirvImageFormat }
+    Sampler
+    CombinedImageSampler { image_ty: u32 }
+}
+
+/// Source debug location for `OpLine` and deterministic fault-site tables.
+pub struct SpirvDebugLoc {
+    pub file: str
+    pub line: u32
+    pub col: u32
+}
+
+/// GLSL.std.450 extended math operations.
+@derive(Eq, Copy)
+pub enum SpirvGlslOp {
+    Sqrt
+    InverseSqrt
+    Sin
+    Cos
+    Tan
+    Pow
+    Exp
+    Log
+    Exp2
+    Log2
+    FMin
+    FMax
+    FAbs
+    FSign
+    Floor
+    Ceil
+    Fract
+    Trunc
+    Clamp
+    Mix
+    Length
+    Distance
+    Cross
+    Normalize
+    Reflect
+    SmoothStep
+    Step
+    Fma
+}
+
+/// Shader SSA instruction payload.
+pub enum SpirvInstKind {
+    // Constants (hoisted to SPIR-V global section during encoding)
+    ConstBool { value: bool }
+    ConstI32 { value: i32 }
+    ConstU32 { value: u32 }
+    ConstI64 { value: i64 }
+    ConstU64 { value: u64 }
+    ConstF16 { bits: u32 }
+    ConstF32 { bits: u32 }
+    ConstComposite { elems: Vec<u32> }
+
+    // Integer & floating arithmetic
+    IAdd { lhs: u32, rhs: u32 }
+    ISub { lhs: u32, rhs: u32 }
+    IMul { lhs: u32, rhs: u32 }
+    SDiv { lhs: u32, rhs: u32 }
+    UDiv { lhs: u32, rhs: u32 }
+    SMod { lhs: u32, rhs: u32 }
+    UMod { lhs: u32, rhs: u32 }
+    SNeg { src: u32 }
+    FAdd { lhs: u32, rhs: u32 }
+    FSub { lhs: u32, rhs: u32 }
+    FMul { lhs: u32, rhs: u32 }
+    FDiv { lhs: u32, rhs: u32 }
+    FRem { lhs: u32, rhs: u32 }
+    FNeg { src: u32 }
+    VectorTimesScalar { vec: u32, scalar: u32 }
+    MatrixTimesVector { mat: u32, vec: u32 }
+    MatrixTimesMatrix { lhs: u32, rhs: u32 }
+    Dot { lhs: u32, rhs: u32 }
+
+    // Bitwise & shift
+    BitAnd { lhs: u32, rhs: u32 }
+    BitOr { lhs: u32, rhs: u32 }
+    BitXor { lhs: u32, rhs: u32 }
+    BitNot { src: u32 }
+    Shl { lhs: u32, rhs: u32 }
+    ShrLogical { lhs: u32, rhs: u32 }
+    ShrArith { lhs: u32, rhs: u32 }
+
+    // Comparisons, logical, NaN/Inf, select
+    IEqual { lhs: u32, rhs: u32 }
+    INotEqual { lhs: u32, rhs: u32 }
+    SLessThan { lhs: u32, rhs: u32 }
+    SLessThanEqual { lhs: u32, rhs: u32 }
+    SGreaterThan { lhs: u32, rhs: u32 }
+    SGreaterThanEqual { lhs: u32, rhs: u32 }
+    ULessThan { lhs: u32, rhs: u32 }
+    ULessThanEqual { lhs: u32, rhs: u32 }
+    UGreaterThan { lhs: u32, rhs: u32 }
+    UGreaterThanEqual { lhs: u32, rhs: u32 }
+    FOrdEqual { lhs: u32, rhs: u32 }
+    FOrdNotEqual { lhs: u32, rhs: u32 }
+    FOrdLessThan { lhs: u32, rhs: u32 }
+    FOrdLessThanEqual { lhs: u32, rhs: u32 }
+    FOrdGreaterThan { lhs: u32, rhs: u32 }
+    FOrdGreaterThanEqual { lhs: u32, rhs: u32 }
+    LogicalAnd { lhs: u32, rhs: u32 }
+    LogicalOr { lhs: u32, rhs: u32 }
+    LogicalNot { src: u32 }
+    IsNan { src: u32 }
+    IsInf { src: u32 }
+    Select { cond: u32, true_val: u32, false_val: u32 }
+
+    // Conversions & BDA pointer casts
+    ConvertFToS { src: u32 }
+    ConvertFToU { src: u32 }
+    ConvertSToF { src: u32 }
+    ConvertUToF { src: u32 }
+    SConvert { src: u32 }
+    UConvert { src: u32 }
+    FConvert { src: u32 }
+    Bitcast { src: u32 }
+    ConvertUToPtr { addr: u32 }
+    ConvertPtrToU { ptr: u32 }
+
+    // Composites & vectors
+    CompositeConstruct { elems: Vec<u32> }
+    CompositeExtract { composite: u32, index: u32 }
+    CompositeInsert { elem: u32, composite: u32, index: u32 }
+    VectorShuffle { v1: u32, v2: u32, components: Vec<u32> }
+
+    // GLSL.std.450 math
+    GlslExt { op: SpirvGlslOp, args: Vec<u32> }
+
+    // Variables, memory, and NonUniform marker
+    Variable { storage: SpirvStorageClass }
+    AccessChain { base: u32, indices: Vec<u32> }
+    Load { ptr: u32, align: u32 = 0u32 }
+    Store { ptr: u32, val: u32, align: u32 = 0u32 }
+    CopyObject { src: u32, non_uniform: bool = false }
+
+    // Bindless textures & storage images
+    SampledImage { image: u32, sampler: u32 }
+    ImageSampleImplicitLod { sampled_image: u32, coord: u32 }
+    ImageSampleExplicitLod { sampled_image: u32, coord: u32, lod: u32 }
+    ImageRead { image: u32, coord: u32 }
+    ImageWrite { image: u32, coord: u32, texel: u32 }
+
+    // Device-scope relaxed atomics
+    AtomicIAdd { ptr: u32, val: u32 }
+    AtomicUMin { ptr: u32, val: u32 }
+    AtomicLoad { ptr: u32 }
+    AtomicStore { ptr: u32, val: u32 }
+
+    // Structured SSA phi & internal call
+    Phi { incoming: Vec<(u32, u32)> }
+    FunctionCall { callee: u32, args: Vec<u32> }
+
+    // Slice<T>/MutSlice<T> bounds check marker (no-op in release, instrumented into SliceOob in dev)
+    SliceBoundsCheck { index: u32, count: u32 }
+}
+
+/// One SSA instruction. Void-producing ops (`Store`, `ImageWrite`, `AtomicStore`, `SliceBoundsCheck`) use `id == 0`.
+pub struct SpirvInst {
+    pub id: u32
+    pub ty: u32
+    pub kind: SpirvInstKind
+    pub loc: Option<SpirvDebugLoc> = Option<SpirvDebugLoc>.None
+}
+
+/// Structured basic-block terminator.
+@derive(Copy)
+pub enum SpirvTerm {
+    Branch { target: u32 }
+    BranchConditional { cond: u32, true_bb: u32, false_bb: u32 }
+    SelectionMergeBranch { merge_bb: u32, cond: u32, true_bb: u32, false_bb: u32 }
+    LoopMergeBranch { merge_bb: u32, continue_bb: u32, body_bb: u32 }
+    LoopMergeCond { merge_bb: u32, continue_bb: u32, cond: u32, true_bb: u32, false_bb: u32 }
+    Return
+    ReturnValue { val: u32 }
+    Unreachable
+}
+
+/// One SSA basic block.
+pub struct SpirvBlock {
+    pub id: u32
+    pub insts: Vec<SpirvInst>
+    pub term: SpirvTerm
+}
+
+/// Global SPIR-V variable (push constant block, stage input/output, bindless descriptor array).
+pub struct SpirvGlobalVar {
+    pub id: u32
+    /// Type index of the `SpirvType.Ptr { storage, pointee }` type.
+    pub ptr_ty: u32
+    pub storage: SpirvStorageClass
+    pub name: str
+    pub builtin: Option<SpirvBuiltin> = Option<SpirvBuiltin>.None
+    pub location: Option<u32> = Option<u32>.None
+    pub set: Option<u32> = Option<u32>.None
+    pub binding: Option<u32> = Option<u32>.None
+}
+
+/// One Shader SSA function.
+pub struct SpirvFunc {
+    pub id: u32
+    pub name: str
+    pub ret_ty: u32
+    /// Pairs of `(param_value_id, param_type_idx)`.
+    pub params: Vec<(u32, u32)>
+    pub blocks: Vec<SpirvBlock>
+    pub is_entry: bool = false
+}
+
+/// Entry-point declaration inside a `SpirvModule`.
+pub struct SpirvEntryPoint {
+    pub stage: SpirvStage
+    pub func_id: u32
+    pub name: str
+    pub interface_vars: Vec<u32>
+}
+
+/// Complete typed Shader SSA module ready for optimization, autodiff, fault instrumentation, and encoding.
+pub struct SpirvModule {
+    pub types: Vec<SpirvType>
+    pub globals: Vec<SpirvGlobalVar>
+    pub funcs: Vec<SpirvFunc>
+    pub entry_points: Vec<SpirvEntryPoint>
+    pub next_id: u32 = 1u32
+    pub push_struct_ty: Option<u32> = Option<u32>.None
+    pub push_var_id: Option<u32> = Option<u32>.None
+    pub bindless_tex_var: Option<u32> = Option<u32>.None
+    pub bindless_storage_var: Option<u32> = Option<u32>.None
+    pub bindless_sampler_var: Option<u32> = Option<u32>.None
+}
+
+/// Construct an empty `SpirvModule`.
+pub fn spirv_module_new() -> SpirvModule {
+    SpirvModule { types: [], globals: [], funcs: [], entry_points: [] }
+}
+
+/// Allocate a fresh non-zero SSA value / block / function / global ID.
+pub fn SpirvModule.fresh_id(mut m: SpirvModule) -> u32 {
+    let id = m.next_id
+    m.next_id += 1u32
+    id
+}
+
+/// Append a type node and return its type index.
+pub fn SpirvModule.add_type(mut m: SpirvModule, move ty: SpirvType) -> u32 {
+    let idx = m.types.len().to_u32()
+    m.types.push(move ty)
+    idx
+}
+
+/// Structural equality for non-struct primitive/composite types to avoid duplicate SPIR-V type defs.
+priv fn spirv_type_same(a: SpirvType, b: SpirvType) -> bool {
+    match (a, b) {
+        (SpirvType.Void, SpirvType.Void) => true
+        (SpirvType.Bool, SpirvType.Bool) => true
+        (SpirvType.I32, SpirvType.I32) => true
+        (SpirvType.U32, SpirvType.U32) => true
+        (SpirvType.I64, SpirvType.I64) => true
+        (SpirvType.U64, SpirvType.U64) => true
+        (SpirvType.F16, SpirvType.F16) => true
+        (SpirvType.F32, SpirvType.F32) => true
+        (SpirvType.Vec { elem: e1, lanes: l1 }, SpirvType.Vec { elem: e2, lanes: l2 }) => e1 == e2 && l1 == l2
+        (SpirvType.Mat { col_ty: c1, cols: n1 }, SpirvType.Mat { col_ty: c2, cols: n2 }) => c1 == c2 && n1 == n2
+        (SpirvType.Array { elem: e1, len: l1, stride: s1 }, SpirvType.Array { elem: e2, len: l2, stride: s2 }) => e1 == e2 && l1 == l2 && s1 == s2
+        (SpirvType.RuntimeArray { elem: e1, stride: s1 }, SpirvType.RuntimeArray { elem: e2, stride: s2 }) => e1 == e2 && s1 == s2
+        (SpirvType.Ptr { storage: s1, pointee: p1 }, SpirvType.Ptr { storage: s2, pointee: p2 }) => s1 == s2 && p1 == p2
+        (SpirvType.SampledImage2D { sampled_ty: t1 }, SpirvType.SampledImage2D { sampled_ty: t2 }) => t1 == t2
+        (SpirvType.StorageImage2D { sampled_ty: t1, format: f1 }, SpirvType.StorageImage2D { sampled_ty: t2, format: f2 }) => t1 == t2 && f1 == f2
+        (SpirvType.Sampler, SpirvType.Sampler) => true
+        (SpirvType.CombinedImageSampler { image_ty: i1 }, SpirvType.CombinedImageSampler { image_ty: i2 }) => i1 == i2
+        _ => false
+    }
+}
+
+/// Intern a non-struct `SpirvType` (reusing an existing identical index if present).
+pub fn SpirvModule.intern_type(mut m: SpirvModule, move ty: SpirvType) -> u32 {
+    if !(ty is SpirvType.Struct) {
+        for i in 0u64..m.types.len() {
+            if spirv_type_same(m.types[i], ty) { return i.to_u32() }
+        }
+    }
+    m.add_type(move ty)
+}
+
+pub fn SpirvModule.ty_void(mut m: SpirvModule) -> u32 { m.intern_type(SpirvType.Void) }
+pub fn SpirvModule.ty_bool(mut m: SpirvModule) -> u32 { m.intern_type(SpirvType.Bool) }
+pub fn SpirvModule.ty_i32(mut m: SpirvModule) -> u32 { m.intern_type(SpirvType.I32) }
+pub fn SpirvModule.ty_u32(mut m: SpirvModule) -> u32 { m.intern_type(SpirvType.U32) }
+pub fn SpirvModule.ty_i64(mut m: SpirvModule) -> u32 { m.intern_type(SpirvType.I64) }
+pub fn SpirvModule.ty_u64(mut m: SpirvModule) -> u32 { m.intern_type(SpirvType.U64) }
+pub fn SpirvModule.ty_f16(mut m: SpirvModule) -> u32 { m.intern_type(SpirvType.F16) }
+pub fn SpirvModule.ty_f32(mut m: SpirvModule) -> u32 { m.intern_type(SpirvType.F32) }
+pub fn SpirvModule.ty_vec(mut m: SpirvModule, elem: u32, lanes: u32) -> u32 { m.intern_type(SpirvType.Vec { elem, lanes }) }
+pub fn SpirvModule.ty_mat(mut m: SpirvModule, col_ty: u32, cols: u32) -> u32 { m.intern_type(SpirvType.Mat { col_ty, cols }) }
+pub fn SpirvModule.ty_ptr(mut m: SpirvModule, storage: SpirvStorageClass, pointee: u32) -> u32 { m.intern_type(SpirvType.Ptr { storage, pointee }) }
+
+/// Ensure global bindless sampled 2D texture array (`set = 0, binding = 0`) exists and return its variable ID.
+pub fn SpirvModule.ensure_bindless_textures(mut m: SpirvModule) -> u32 {
+    if m.bindless_tex_var is Option.Some(id) { return id }
+    let f32_ty = m.ty_f32()
+    let img_ty = m.intern_type(SpirvType.SampledImage2D { sampled_ty: f32_ty })
+    let arr_ty = m.intern_type(SpirvType.RuntimeArray { elem: img_ty, stride: 0u32 })
+    let ptr_ty = m.ty_ptr(SpirvStorageClass.UniformConstant, arr_ty)
+    let var_id = m.fresh_id()
+    m.globals.push(SpirvGlobalVar {
+        id: var_id, ptr_ty, storage: SpirvStorageClass.UniformConstant,
+        name: "__blood_tex2d", set: Option.Some(0u32), binding: Option.Some(0u32),
+    })
+    m.bindless_tex_var = Option.Some(var_id)
+    var_id
+}
+
+/// Ensure global bindless storage 2D image array (`set = 0, binding = 1`) exists and return its variable ID.
+pub fn SpirvModule.ensure_bindless_storage_images(mut m: SpirvModule, format: SpirvImageFormat) -> u32 {
+    if m.bindless_storage_var is Option.Some(id) { return id }
+    let f32_ty = m.ty_f32()
+    let img_ty = m.intern_type(SpirvType.StorageImage2D { sampled_ty: f32_ty, format })
+    let arr_ty = m.intern_type(SpirvType.RuntimeArray { elem: img_ty, stride: 0u32 })
+    let ptr_ty = m.ty_ptr(SpirvStorageClass.UniformConstant, arr_ty)
+    let var_id = m.fresh_id()
+    m.globals.push(SpirvGlobalVar {
+        id: var_id, ptr_ty, storage: SpirvStorageClass.UniformConstant,
+        name: "__blood_storage_tex2d", set: Option.Some(0u32), binding: Option.Some(1u32),
+    })
+    m.bindless_storage_var = Option.Some(var_id)
+    var_id
+}
+
+/// Ensure global bindless sampler array (`set = 0, binding = 2`) exists and return its variable ID.
+pub fn SpirvModule.ensure_bindless_samplers(mut m: SpirvModule) -> u32 {
+    if m.bindless_sampler_var is Option.Some(id) { return id }
+    let samp_ty = m.intern_type(SpirvType.Sampler)
+    let arr_ty = m.intern_type(SpirvType.RuntimeArray { elem: samp_ty, stride: 0u32 })
+    let ptr_ty = m.ty_ptr(SpirvStorageClass.UniformConstant, arr_ty)
+    let var_id = m.fresh_id()
+    m.globals.push(SpirvGlobalVar {
+        id: var_id, ptr_ty, storage: SpirvStorageClass.UniformConstant,
+        name: "__blood_samplers", set: Option.Some(0u32), binding: Option.Some(2u32),
+    })
+    m.bindless_sampler_var = Option.Some(var_id)
+    var_id
+}
+
+/// Look up a `SpirvFunc` index by its SSA `func_id`.
+pub fn spirv_find_func(m: SpirvModule, func_id: u32) -> Option<u64> {
+    for i in 0u64..m.funcs.len() {
+        if m.funcs[i].id == func_id { return Option.Some(i) }
+    }
+    Option.None
+}
+
+/// Collect all successor block IDs of a terminator.
+pub fn term_successors(term: SpirvTerm) -> Vec<u32> {
+    match term {
+        SpirvTerm.Branch { target } => [target]
+        SpirvTerm.BranchConditional { true_bb, false_bb, .. } => [true_bb, false_bb]
+        SpirvTerm.SelectionMergeBranch { true_bb, false_bb, .. } => [true_bb, false_bb]
+        SpirvTerm.LoopMergeBranch { body_bb, .. } => [body_bb]
+        SpirvTerm.LoopMergeCond { true_bb, false_bb, .. } => [true_bb, false_bb]
+        SpirvTerm.Return | SpirvTerm.ReturnValue { .. } | SpirvTerm.Unreachable => []
+    }
+}
+
+/// Collect all SSA value IDs read by an instruction.
+pub fn inst_reads(kind: SpirvInstKind) -> Vec<u32> {
+    match kind {
+        SpirvInstKind.ConstBool { .. } | SpirvInstKind.ConstI32 { .. } | SpirvInstKind.ConstU32 { .. }
+        | SpirvInstKind.ConstI64 { .. } | SpirvInstKind.ConstU64 { .. } | SpirvInstKind.ConstF16 { .. }
+        | SpirvInstKind.ConstF32 { .. } | SpirvInstKind.Variable { .. } => []
+        SpirvInstKind.ConstComposite { elems } | SpirvInstKind.CompositeConstruct { elems } => elems.clone()
+        SpirvInstKind.IAdd { lhs, rhs } | SpirvInstKind.ISub { lhs, rhs } | SpirvInstKind.IMul { lhs, rhs }
+        | SpirvInstKind.SDiv { lhs, rhs } | SpirvInstKind.UDiv { lhs, rhs } | SpirvInstKind.SMod { lhs, rhs }
+        | SpirvInstKind.UMod { lhs, rhs } | SpirvInstKind.FAdd { lhs, rhs } | SpirvInstKind.FSub { lhs, rhs }
+        | SpirvInstKind.FMul { lhs, rhs } | SpirvInstKind.FDiv { lhs, rhs } | SpirvInstKind.FRem { lhs, rhs }
+        | SpirvInstKind.MatrixTimesMatrix { lhs, rhs } | SpirvInstKind.Dot { lhs, rhs }
+        | SpirvInstKind.BitAnd { lhs, rhs } | SpirvInstKind.BitOr { lhs, rhs } | SpirvInstKind.BitXor { lhs, rhs }
+        | SpirvInstKind.Shl { lhs, rhs } | SpirvInstKind.ShrLogical { lhs, rhs } | SpirvInstKind.ShrArith { lhs, rhs }
+        | SpirvInstKind.IEqual { lhs, rhs } | SpirvInstKind.INotEqual { lhs, rhs }
+        | SpirvInstKind.SLessThan { lhs, rhs } | SpirvInstKind.SLessThanEqual { lhs, rhs }
+        | SpirvInstKind.SGreaterThan { lhs, rhs } | SpirvInstKind.SGreaterThanEqual { lhs, rhs }
+        | SpirvInstKind.ULessThan { lhs, rhs } | SpirvInstKind.ULessThanEqual { lhs, rhs }
+        | SpirvInstKind.UGreaterThan { lhs, rhs } | SpirvInstKind.UGreaterThanEqual { lhs, rhs }
+        | SpirvInstKind.FOrdEqual { lhs, rhs } | SpirvInstKind.FOrdNotEqual { lhs, rhs }
+        | SpirvInstKind.FOrdLessThan { lhs, rhs } | SpirvInstKind.FOrdLessThanEqual { lhs, rhs }
+        | SpirvInstKind.FOrdGreaterThan { lhs, rhs } | SpirvInstKind.FOrdGreaterThanEqual { lhs, rhs }
+        | SpirvInstKind.LogicalAnd { lhs, rhs } | SpirvInstKind.LogicalOr { lhs, rhs } => [lhs, rhs]
+        SpirvInstKind.VectorTimesScalar { vec, scalar } => [vec, scalar]
+        SpirvInstKind.MatrixTimesVector { mat, vec } => [mat, vec]
+        SpirvInstKind.SNeg { src } | SpirvInstKind.FNeg { src } | SpirvInstKind.BitNot { src }
+        | SpirvInstKind.LogicalNot { src } | SpirvInstKind.IsNan { src } | SpirvInstKind.IsInf { src }
+        | SpirvInstKind.ConvertFToS { src } | SpirvInstKind.ConvertFToU { src }
+        | SpirvInstKind.ConvertSToF { src } | SpirvInstKind.ConvertUToF { src }
+        | SpirvInstKind.SConvert { src } | SpirvInstKind.UConvert { src } | SpirvInstKind.FConvert { src }
+        | SpirvInstKind.Bitcast { src } | SpirvInstKind.CopyObject { src, .. } => [src]
+        SpirvInstKind.ConvertUToPtr { addr } => [addr]
+        SpirvInstKind.ConvertPtrToU { ptr } | SpirvInstKind.Load { ptr, .. } | SpirvInstKind.AtomicLoad { ptr } => [ptr]
+        SpirvInstKind.Store { ptr, val, .. } | SpirvInstKind.AtomicIAdd { ptr, val }
+        | SpirvInstKind.AtomicUMin { ptr, val } | SpirvInstKind.AtomicStore { ptr, val } => [ptr, val]
+        SpirvInstKind.Select { cond, true_val, false_val } => [cond, true_val, false_val]
+        SpirvInstKind.CompositeExtract { composite, .. } => [composite]
+        SpirvInstKind.CompositeInsert { elem, composite, .. } => [elem, composite]
+        SpirvInstKind.VectorShuffle { v1, v2, .. } => [v1, v2]
+        SpirvInstKind.GlslExt { args, .. } => args.clone()
+        SpirvInstKind.AccessChain { base, indices } => {
+            let out: Vec<u32> = Vec.with_capacity(1u64 + indices.len())
+            out.push(base)
+            for idx in indices { out.push(idx) }
+            out
+        }
+        SpirvInstKind.SampledImage { image, sampler } => [image, sampler]
+        SpirvInstKind.ImageSampleImplicitLod { sampled_image, coord } => [sampled_image, coord]
+        SpirvInstKind.ImageSampleExplicitLod { sampled_image, coord, lod } => [sampled_image, coord, lod]
+        SpirvInstKind.ImageRead { image, coord } => [image, coord]
+        SpirvInstKind.ImageWrite { image, coord, texel } => [image, coord, texel]
+        SpirvInstKind.Phi { incoming } => {
+            let out: Vec<u32> = Vec.with_capacity(incoming.len())
+            for (v, _) in incoming { out.push(v) }
+            out
+        }
+        SpirvInstKind.FunctionCall { args, .. } => args.clone()
+        SpirvInstKind.SliceBoundsCheck { index, count } => [index, count]
+    }
+}
+
+/// Validate a `SpirvModule`: checks SSA single-definition, defined-before-use (outside Phi),
+/// block target existence, structured `SelectionMerge`/`LoopMerge` invariants, and irreducible-CFG absence.
+pub fn validate_module(m: SpirvModule) -> Result<(), Vec<str>> {
+    let errs: Vec<str> = []
+    if m.entry_points.len() == 0u64 {
+        errs.push("SPIR-V module has no entry points")
+    }
+    let global_ids = Set.new<u32>()
+    for g in m.globals {
+        if g.id == 0u32 { errs.push("global variable `${g.name}` has invalid ID 0") }
+        if !global_ids.insert(g.id) { errs.push("duplicate global variable ID ${g.id}") }
+        if g.ptr_ty.to_u64() >= m.types.len() { errs.push("global `${g.name}` references invalid type ${g.ptr_ty}") }
+    }
+    let fn_ids = Set.new<u32>()
+    for f in m.funcs {
+        if !fn_ids.insert(f.id) { errs.push("duplicate function ID ${f.id}") }
+    }
+    for ep in m.entry_points {
+        if !fn_ids.contains(ep.func_id) {
+            errs.push("entry point `${ep.name}` references missing function ID ${ep.func_id}")
+        }
+        if ep.stage is SpirvStage.Compute { x, y, z } && (x == 0u32 || y == 0u32 || z == 0u32) {
+            errs.push("compute entry point `${ep.name}` has zero workgroup dimension ($x, $y, $z)")
+        }
+    }
+    for f in m.funcs {
+        if f.blocks.len() == 0u64 {
+            errs.push("function `${f.name}` has no basic blocks")
+            continue
+        }
+        let bb_index = Map.new<u32, u64>()
+        for bi in 0u64..f.blocks.len() {
+            let bid = f.blocks[bi].id
+            if bb_index.contains(bid) { errs.push("function `${f.name}` has duplicate block ID ${bid}") }
+            bb_index.insert(bid, bi)
+        }
+        let defined = Set.new<u32>()
+        for g in m.globals { let _ = defined.insert(g.id) }
+        for (pid, pty) in f.params {
+            if !defined.insert(pid) { errs.push("function `${f.name}` duplicate param ID ${pid}") }
+            if pty.to_u64() >= m.types.len() { errs.push("function `${f.name}` param ${pid} invalid type ${pty}") }
+        }
+        // Collect all defined value IDs first to support Phi back-edges and detect duplicates.
+        let all_defs = Set.new<u32>()
+        for g in m.globals { let _ = all_defs.insert(g.id) }
+        for (pid, _) in f.params { let _ = all_defs.insert(pid) }
+        for blk in f.blocks {
+            for inst in blk.insts {
+                if inst.ty.to_u64() >= m.types.len() {
+                    errs.push("function `${f.name}` inst ${inst.id} has invalid type index ${inst.ty}")
+                }
+                if inst.id != 0u32 && !all_defs.insert(inst.id) {
+                    errs.push("function `${f.name}` duplicate SSA definition ID ${inst.id}")
+                }
+            }
+        }
+        let loop_headers = Set.new<u32>()
+        for bi in 0u64..f.blocks.len() {
+            let blk = f.blocks[bi]
+            match blk.term {
+                SpirvTerm.LoopMergeBranch { merge_bb, continue_bb, body_bb } => {
+                    let _ = loop_headers.insert(blk.id)
+                    if !bb_index.contains(merge_bb) { errs.push("function `${f.name}` LoopMerge missing merge block ${merge_bb}") }
+                    if !bb_index.contains(continue_bb) { errs.push("function `${f.name}` LoopMerge missing continue block ${continue_bb}") }
+                    if !bb_index.contains(body_bb) { errs.push("function `${f.name}` LoopMerge missing body block ${body_bb}") }
+                    if merge_bb == blk.id { errs.push("function `${f.name}` LoopMerge block ${blk.id} merges to itself") }
+                }
+                SpirvTerm.LoopMergeCond { merge_bb, continue_bb, true_bb, false_bb, .. } => {
+                    let _ = loop_headers.insert(blk.id)
+                    if !bb_index.contains(merge_bb) { errs.push("function `${f.name}` LoopMerge missing merge block ${merge_bb}") }
+                    if !bb_index.contains(continue_bb) { errs.push("function `${f.name}` LoopMerge missing continue block ${continue_bb}") }
+                    if !bb_index.contains(true_bb) || !bb_index.contains(false_bb) { errs.push("function `${f.name}` LoopMergeCond missing branch target") }
+                    if merge_bb == blk.id { errs.push("function `${f.name}` LoopMerge block ${blk.id} merges to itself") }
+                }
+                SpirvTerm.SelectionMergeBranch { merge_bb, true_bb, false_bb, .. } => {
+                    if !bb_index.contains(merge_bb) { errs.push("function `${f.name}` SelectionMerge missing merge block ${merge_bb}") }
+                    if !bb_index.contains(true_bb) || !bb_index.contains(false_bb) { errs.push("function `${f.name}` SelectionMerge missing branch target") }
+                    if merge_bb == blk.id { errs.push("function `${f.name}` SelectionMerge block ${blk.id} merges to itself") }
+                }
+                _ => ()
+            }
+            for inst in blk.insts {
+                if inst.kind is SpirvInstKind.Phi { incoming } {
+                    for (vid, pred_bb) in incoming {
+                        if !all_defs.contains(vid) { errs.push("function `${f.name}` Phi ${inst.id} uses undefined ID ${vid}") }
+                        if !bb_index.contains(pred_bb) { errs.push("function `${f.name}` Phi ${inst.id} names missing predecessor block ${pred_bb}") }
+                    }
+                } else {
+                    for r in inst_reads(inst.kind) {
+                        if !all_defs.contains(r) {
+                            errs.push("function `${f.name}` block ${blk.id} inst ${inst.id} uses undefined SSA ID ${r}")
+                        }
+                    }
+                }
+                if inst.id != 0u32 { let _ = defined.insert(inst.id) }
+            }
+            for succ in term_successors(blk.term) {
+                let Option.Some(si) = bb_index.lookup(succ) else {
+                    errs.push("function `${f.name}` block ${blk.id} jumps to missing block ${succ}")
+                    continue
+                }
+                // Back-edge check (target index <= source index) must target a LoopMerge header.
+                if si <= bi && !loop_headers.contains(succ) {
+                    errs.push("function `${f.name}` block ${blk.id} has back-edge to non-LoopMerge block ${succ} (irreducible CFG)")
+                }
+            }
+            match blk.term {
+                SpirvTerm.BranchConditional { cond, .. } | SpirvTerm.SelectionMergeBranch { cond, .. } | SpirvTerm.LoopMergeCond { cond, .. } => {
+                    if !all_defs.contains(cond) { errs.push("function `${f.name}` block ${blk.id} branch uses undefined cond ${cond}") }
+                }
+                SpirvTerm.ReturnValue { val } => {
+                    if !all_defs.contains(val) { errs.push("function `${f.name}` block ${blk.id} return uses undefined val ${val}") }
+                }
+                _ => ()
+            }
+        }
+    }
+    if errs.len() == 0u64 { Result.Ok(()) } else { Result.Err(errs) }
+}

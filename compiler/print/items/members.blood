@@ -114,8 +114,17 @@ priv fn put_default_expr(d: blood.Def, p: blood.Presentation, value: Option<std.
     }
 }
 
+priv fn put_shader_binding_attr(b: Option<blood.ShaderBinding>, mut o: Out) {
+    match b {
+        Option.None => ()
+        Option.Some(blood.ShaderBinding.Builtin { kind }) => put(mut o, "${punct_text(blood.Punct.At)}builtin${punct_text(blood.Punct.LParen)}${blood.shader_builtin_name(kind)}${punct_text(blood.Punct.RParen)} ")
+        Option.Some(blood.ShaderBinding.Location { index }) => put(mut o, "${punct_text(blood.Punct.At)}location${punct_text(blood.Punct.LParen)}${index}${punct_text(blood.Punct.RParen)} ")
+    }
+}
+
 priv fn item_field(d: blood.Def, p: blood.Presentation, f: blood.DefField, mut o: Out) fails { blood.Unsupported } {
     if f.align != 0 { put(mut o, "${punct_text(blood.Punct.At)}align${punct_text(blood.Punct.LParen)}${f.align}${punct_text(blood.Punct.RParen)} ") }
+    put_shader_binding_attr(f.shader_binding, mut o)
     member_attrs(d, p, f.attrs, .Member, mut o)?; if f.private { put(mut o, "${keyword_text(blood.Keyword.Priv)} ") }
     put(mut o, escape_ident(f.name)); put(mut o, "${punct_text(blood.Punct.Colon)} "); print_type(d, p, f.ty, mut o)?
     put_default_expr(d, p, f.default, mut o)?
@@ -170,7 +179,7 @@ priv fn item_params_ptr(d: blood.Def, p: blood.Presentation, xs: Vec<blood.Param
         item_comma(i, mut o)
         if variadic is .Some(value) && i == value.to_u64() { put(mut o, punct_text(blood.Punct.Ellipsis)) }
         if i < 64 && ((ptrs >> i) & 1) != 0 { put(mut o, "@ptr ") }
-        let param = xs[i]; member_attrs(d, p, param.attrs, .Param, mut o)?; put(mut o, binder_prefix(param.binder))
+        let param = xs[i]; put_shader_binding_attr(param.shader_binding, mut o); member_attrs(d, p, param.attrs, .Param, mut o)?; put(mut o, binder_prefix(param.binder))
         put(mut o, param_binder_name(p, param_base + i, level_base + i)); put(mut o, "${punct_text(blood.Punct.Colon)} ")
         let ty = binder_ty(param.binder)
         if ty.id < d.types.len() && d.types[ty.id] is std.meta.TyNode.ClosureFrom { ty: ct, from } {

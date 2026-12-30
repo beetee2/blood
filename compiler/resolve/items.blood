@@ -1116,7 +1116,37 @@ pub fn item_attr(mut c: Ctx, a: blood.SurfaceAttr, target: AttrTarget) -> blood.
 @derive(Copy)
 priv enum FieldOwner { Struct, Variant }
 
+/// Parse `@builtin(kind)` or `@location(N)` on a struct field or function parameter.
+priv fn attr_shader_binding(c: Ctx, a: blood.SurfaceAttr) -> blood.ShaderBinding fails { blood.Rejected, blood.Unsupported } {
+    if a.path == "builtin" {
+        if a.args.len() != 1 || a.args[0].key != "" {
+            fail word_reject(blood.Code.Syntax, a.span, "@builtin(...) expects one built-in name: global_id, local_id, workgroup_id, vertex_id, instance_id, frag_coord, or clip_pos")
+        }
+        let idx = blood.Ordinal.index(a.args[0].value)
+        if idx >= c.s.exprs.len() { fail gap(a.span, blood.Feature.Construct { what: blood.Construct.Malformed }) }
+        let blood.SurfaceExprKind.Path { name } = c.s.exprs[idx].kind else {
+            fail word_reject(blood.Code.Syntax, a.span, "@builtin(...) expects an identifier such as global_id, vertex_id, frag_coord, or clip_pos")
+        }
+        let kind = blood.shader_builtin_from_name(name) ?? fail word_reject(blood.Code.Syntax, a.span, "unknown @builtin(`$name`): expected global_id, local_id, workgroup_id, vertex_id, instance_id, frag_coord, or clip_pos")
+        return blood.ShaderBinding.Builtin { kind }
+    }
+    if a.args.len() != 1 || a.args[0].key != "" {
+        fail word_reject(blood.Code.Syntax, a.span, "@location(N) takes a single non-negative integer literal")
+    }
+    let idx = blood.Ordinal.index(a.args[0].value)
+    if idx >= c.s.exprs.len() { fail gap(a.span, blood.Feature.Construct { what: blood.Construct.Malformed }) }
+    let blood.SurfaceExprKind.Lit { spelling } = c.s.exprs[idx].kind else {
+        fail word_reject(blood.Code.Syntax, a.span, "@location(N) takes a non-negative integer literal")
+    }
+    let n = std.num.parse_u64(spelling) ?? fail word_reject(blood.Code.Syntax, a.span, "@location(`${spelling}`) is not a valid non-negative integer literal")
+    if n > 63u64 {
+        fail word_reject(blood.Code.Syntax, a.span, "@location(${n}) exceeds maximum shader location index 63")
+    }
+    blood.ShaderBinding.Location { index: n.to_u32() }
+}
+
 /// A field's `@align(N)` is its layout, not an attribute def; only a struct's fields take one.
+/// `@builtin(...)` and `@location(N)` are shader interface bindings on struct fields.
 pub fn item_fields(mut c: Ctx, fields: Vec<blood.SurfaceField>, owner: FieldOwner) -> Vec<blood.DefField> fails { blood.Rejected, blood.Unsupported } {
     let n = fields.len()
     if n == 0 { return [] }
@@ -1125,12 +1155,17 @@ pub fn item_fields(mut c: Ctx, fields: Vec<blood.SurfaceField>, owner: FieldOwne
         let field = fields[fi]
         let t = ty(mut c, field.ty)?
         let align: u32 = 0
+        let shader_binding: Option<blood.ShaderBinding> = Option.None
         let attrs: Vec<blood.DefAttr> = if field.attrs.len() == 0 { [] } else {
             let rest: Vec<blood.SurfaceAttr> = []
             for a: blood.SurfaceAttr in field.attrs {
                 if a.path == "align" {
                     if !(owner is FieldOwner.Struct) || align != 0 { fail repr_reject(a.span, "@align goes once on a struct field") }
                     align = attr_align(c, a)?
+                } else if a.path == "builtin" || a.path == "location" {
+                    if !(owner is FieldOwner.Struct) { fail word_reject(blood.Code.Syntax, a.span, "@${a.path} is only valid on struct fields and function parameters") }
+                    if shader_binding is Option.Some { fail word_reject(blood.Code.Syntax, a.span, "at most one @builtin or @location attribute per struct field") }
+                    shader_binding = Option.Some(attr_shader_binding(c, a)?)
                 } else {
                     rest.push(a.clone())
                 }
@@ -1138,7 +1173,7 @@ pub fn item_fields(mut c: Ctx, fields: Vec<blood.SurfaceField>, owner: FieldOwne
             if rest.len() == 0 { [] } else { item_attrs(mut c, rest)? }
         }
         let default: Option<std.meta.Expr> = match field.default { Option.Some { value } => Option.Some { value: expr(mut c, Scope {}, value)? }, Option.None => Option.None }
-        out.push(blood.DefField { name: field.name.clone(), ty: t, born: Option.None, attrs, private: field.private, default, align })
+        out.push(blood.DefField { name: field.name.clone(), ty: t, born: Option.None, attrs, private: field.private, default, align, shader_binding })
     }
     out
 }
@@ -1618,10 +1653,22 @@ fn item_params_in(mut c: Ctx, params: Vec<blood.SurfaceParam>, allow_defaults: b
         if ceiled { c.ceiling = Option.Some { value: [q.name.clone() for q: blood.SurfaceParam in params] } }
         let t = ty(mut c, p.ty)?
         let binder = control_binder(p.binder, t)
+        let shader_binding: Option<blood.ShaderBinding> = Option.None
         let attrs: Vec<blood.DefAttr> = if p.attrs.len() == 0 { [] } else {
-            let a = item_attrs_at(mut c, p.attrs, AttrTarget.Param)?
-            item_param_iface(mut c, a)
-            a
+            let rest: Vec<blood.SurfaceAttr> = []
+            for a: blood.SurfaceAttr in p.attrs {
+                if a.path == "builtin" || a.path == "location" {
+                    if shader_binding is Option.Some { fail word_reject(blood.Code.Syntax, a.span, "at most one @builtin or @location attribute per parameter") }
+                    shader_binding = Option.Some(attr_shader_binding(c, a)?)
+                } else {
+                    rest.push(a.clone())
+                }
+            }
+            if rest.len() == 0 { [] } else {
+                let a = item_attrs_at(mut c, rest, AttrTarget.Param)?
+                item_param_iface(mut c, a)
+                a
+            }
         }
         let default: Option<std.meta.Expr> = match p.default {
             Option.Some { value } => {
@@ -1647,7 +1694,7 @@ fn item_params_in(mut c: Ctx, params: Vec<blood.SurfaceParam>, allow_defaults: b
             }
             Option.None => Option.None
         }
-        out.push(blood.Param { binder, attrs, default })
+        out.push(blood.Param { binder, attrs, default, shader_binding })
     }
     out
 }

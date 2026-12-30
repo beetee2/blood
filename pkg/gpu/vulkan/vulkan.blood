@@ -1,0 +1,1054 @@
+/// Linux Vulkan 1.3+ `gpu.Gpu` provider (`Gpu.Vulkan`) and diagnostic/presentation control
+/// service (`Control`) backed by the thin C23 `vk_linux.c` shim (`Sys`).
+///
+/// Trust boundary:
+/// - `Sys` links `vk_linux.c`, which lazily loads `libvulkan.so.1` (and optionally `libxcb.so.1`
+///   for live windows) via `dlopen`. No `std.Unsafe` is used in Blood.
+/// - Every `gpu.Buffer`, `gpu.Texture`, `gpu.Sampler`, `gpu.Shader`, `gpu.Pipeline`,
+///   `gpu.ComputePipeline`, `gpu.Encoder`, `gpu.ComputePass`, `gpu.RenderPass`, and
+///   `gpu.CommandBuffer` handle is sealed through a scope-private `gpu.DriverToken`. Passing a
+///   handle from another `Gpu` scope traps immediately on `move` teardown and fails
+///   `Error.InvalidHandle` on borrow operations.
+namespace gpu.vulkan
+
+/// Configuration for `Gpu.Vulkan`.
+///
+/// `BLOOD_GPU_VALIDATION=1|0` and `BLOOD_GPU_SOFTWARE=1|0` environment variables override
+/// `enable_validation` and `prefer_software` when set.
+@derive(Copy, Eq, Show)
+pub struct Config {
+    pub enable_validation: bool = true
+    pub prefer_software: bool = false
+    pub enable_fault_buffer: bool = true
+}
+
+/// Live and peak Vulkan device-memory allocations tracked across buffers and textures.
+@derive(Copy, Eq, Show)
+pub struct VramStats {
+    pub live_bytes: u64 = 0u64
+    pub peak_bytes: u64 = 0u64
+    pub buffer_bytes: u64 = 0u64
+    pub texture_bytes: u64 = 0u64
+}
+
+/// Owned live Linux window handle for swapchain presentation (`Control.create_window`).
+pub linear struct Window {
+    priv dev: u64
+    priv raw: u64
+}
+
+// ---------------------------------------------------------------------------
+// Private C23 ABI structs (verified by `static_assert` in `vk_linux.c`)
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+priv struct RawConfig {
+    enable_validation: u32
+    prefer_software: u32
+    enable_fault_buffer: u32
+    reserved: u32
+}
+
+@repr(C) @derive(Copy)
+priv struct RawCaps {
+    shader_int64: u32
+    float16: u32
+    scalar_block_layout: u32
+    buffer_device_address: u32
+    descriptor_indexing: u32
+    descriptor_buffer: u32
+    dynamic_rendering: u32
+    synchronization2: u32
+    timeline_semaphore: u32
+    draw_indirect_count: u32
+    mesh_shader: u32
+    subgroups: u32
+    ray_query: u32
+    rebar_host_visible_device_local: u32
+    timestamp_period_ns: f32
+    max_push_bytes: u32
+}
+
+@repr(C) @derive(Copy)
+priv struct RawVramStats {
+    live_bytes: u64
+    peak_bytes: u64
+    buffer_bytes: u64
+    texture_bytes: u64
+}
+
+@repr(C) @derive(Copy)
+priv struct RawPassStats {
+    gpu_ns: u64
+    input_vertices: u64
+    input_primitives: u64
+    vertex_invocations: u64
+    clipping_invocations: u64
+    clipping_primitives: u64
+    fragment_invocations: u64
+    compute_invocations: u64
+}
+
+@repr(C) @derive(Copy)
+priv struct RawFaultRecord {
+    key: u64
+    shader_id: u32
+    site_id: u32
+    stage: u32
+    fault_kind: u32
+    invocation_x: u32
+    invocation_y: u32
+    invocation_z: u32
+    operand_a_bits: u32
+    operand_b_bits: u32
+    _pad: u32
+}
+
+@repr(C) @derive(Copy)
+priv struct RawFaultHeader {
+    total_faults: u32
+    ring_write_cursor: u32
+    winning_key: u64
+    primary: RawFaultRecord
+}
+
+@repr(C) @derive(Copy)
+priv struct RawRenderPipelineDesc {
+    color_format: u32
+    has_depth: u32
+    depth_format: u32
+    vertex_stride: u32
+    push_bytes: u32
+    cull: u32
+    depth_write: u32
+    depth_compare: u32
+    alpha_blend: u32
+    samples: u32
+    wireframe: u32
+    pad0: u32
+}
+
+@repr(C) @derive(Copy)
+priv struct RawRenderPassDesc {
+    load_op: u32
+    store_op: u32
+    clear_r: f32
+    clear_g: f32
+    clear_b: f32
+    clear_a: f32
+    depth_load_op: u32
+    depth_store_op: u32
+    depth_clear: f32
+    dynamic_descriptor_pool: u32
+}
+
+@repr(C) @derive(Copy)
+priv struct RawSamplerDesc {
+    min_filter: u32
+    mag_filter: u32
+    mip_filter: u32
+    address_u: u32
+    address_v: u32
+    max_anisotropy: u32
+}
+
+// ---------------------------------------------------------------------------
+// Narrow `extern service` binding `blood_vk_*` symbols in `vk_linux.c`
+// ---------------------------------------------------------------------------
+
+/// Native C23 Vulkan 1.3 dispatch symbols. Wire `provide { gpu.vulkan.Sys, gpu.vulkan.Gpu.Vulkan(config) }`
+/// at an authorized root.
+pub shareable extern service Sys {
+    priv fn create_device(mut cfg: RawConfig, mut out_dev: u64) -> i32 = "blood_vk_create_device"
+    priv fn destroy_device(dev: u64) = "blood_vk_destroy_device"
+    priv fn device_gen(dev: u64) -> u64 = "blood_vk_device_gen"
+    priv fn get_caps(dev: u64, mut out_caps: RawCaps) -> i32 = "blood_vk_get_caps"
+    priv fn vram_stats(dev: u64, mut out_stats: RawVramStats) -> i32 = "blood_vk_vram_stats"
+    priv fn validation_errors(dev: u64) -> u64 = "blood_vk_validation_errors"
+    priv fn validation_warnings(dev: u64) -> u64 = "blood_vk_validation_warnings"
+    priv fn device_name(dev: u64, mut out_buf: [u8], mut out_written: u64) -> i32 = "blood_vk_device_name"
+
+    priv fn fault_buffer_addr(dev: u64) -> u64 = "blood_vk_fault_buffer_addr"
+    priv fn fault_buffer_reset(dev: u64) -> i32 = "blood_vk_fault_buffer_reset"
+    priv fn fault_buffer_read(dev: u64, mut out_header: RawFaultHeader) -> i32 = "blood_vk_fault_buffer_read"
+
+    priv fn create_buffer(
+        dev: u64, size: u64, usage: u32, memory_kind: u32,
+        mut out_handle: u64, mut out_addr: u64,
+    ) -> i32 = "blood_vk_create_buffer"
+    priv fn destroy_buffer(dev: u64, buf: u64) = "blood_vk_destroy_buffer"
+    priv fn write_buffer(dev: u64, buf: u64, offset: u64, data: [u8]) -> i32 = "blood_vk_write_buffer"
+    priv fn read_buffer(dev: u64, buf: u64, offset: u64, mut dst: [u8], mut out_read: u64) -> i32 = "blood_vk_read_buffer"
+
+    priv fn create_texture(
+        dev: u64, width: u32, height: u32, format: u32, usage: u32, memory_kind: u32,
+        mip_levels: u32, samples: u32,
+        mut out_handle: u64, mut out_sampled_slot: u32, mut out_storage_slot: u32,
+    ) -> i32 = "blood_vk_create_texture"
+    priv fn destroy_texture(dev: u64, tex: u64) = "blood_vk_destroy_texture"
+
+    priv fn create_sampler(dev: u64, mut desc: RawSamplerDesc, mut out_handle: u64, mut out_slot: u32) -> i32 = "blood_vk_create_sampler"
+    priv fn destroy_sampler(dev: u64, samp: u64) = "blood_vk_destroy_sampler"
+
+    priv fn compile_shader(dev: u64, bytes: [u8], mut out_handle: u64) -> i32 = "blood_vk_compile_shader"
+    priv fn destroy_shader(dev: u64, sh: u64) = "blood_vk_destroy_shader"
+
+    priv fn create_compute_pipeline(
+        dev: u64, shader: u64, entry: [u8], push_bytes: u32, mut out_handle: u64,
+    ) -> i32 = "blood_vk_create_compute_pipeline"
+    priv fn destroy_compute_pipeline(dev: u64, pipe: u64) = "blood_vk_destroy_compute_pipeline"
+
+    priv fn create_render_pipeline(
+        dev: u64,
+        vs_shader: u64, vs_entry: [u8],
+        fs_shader: u64, fs_entry: [u8],
+        mut desc: RawRenderPipelineDesc,
+        mut out_handle: u64,
+    ) -> i32 = "blood_vk_create_render_pipeline"
+    priv fn destroy_render_pipeline(dev: u64, pipe: u64) = "blood_vk_destroy_render_pipeline"
+
+    priv fn begin_encoder(dev: u64, queue_kind: u32, mut out_enc: u64) -> i32 = "blood_vk_begin_encoder"
+    priv fn copy_buffer(dev: u64, enc: u64, src: u64, src_off: u64, dst: u64, dst_off: u64, len: u64) -> i32 = "blood_vk_copy_buffer"
+    priv fn copy_buf_to_tex(
+        dev: u64, enc: u64, src: u64, src_off: u64,
+        width: u32, height: u32, bpp: u32, aligned_bpr: u64, dst_tex: u64,
+    ) -> i32 = "blood_vk_copy_buf_to_tex"
+    priv fn copy_tex_to_buf(
+        dev: u64, enc: u64, src_tex: u64, dst: u64, dst_off: u64,
+        width: u32, height: u32, bpp: u32, aligned_bpr: u64,
+    ) -> i32 = "blood_vk_copy_tex_to_buf"
+    priv fn finish_encoder(dev: u64, enc: u64, mut out_cmd: u64) -> i32 = "blood_vk_finish_encoder"
+    priv fn discard_encoder(dev: u64, enc: u64) = "blood_vk_discard_encoder"
+    priv fn discard_commands(dev: u64, cmd: u64) = "blood_vk_discard_commands"
+
+    priv fn begin_compute(dev: u64, enc: u64, dynamic_descriptor_pool: u32) -> i32 = "blood_vk_begin_compute"
+    priv fn set_compute_pipeline(dev: u64, enc: u64, pipe: u64) -> i32 = "blood_vk_set_compute_pipeline"
+    priv fn push_compute_constants(dev: u64, enc: u64, bytes: [u8]) -> i32 = "blood_vk_push_compute_constants"
+    priv fn dispatch(dev: u64, enc: u64, x: u32, y: u32, z: u32) -> i32 = "blood_vk_dispatch"
+    priv fn dispatch_indirect(dev: u64, enc: u64, indirect: u64, offset: u64) -> i32 = "blood_vk_dispatch_indirect"
+    priv fn end_compute(dev: u64, enc: u64) -> i32 = "blood_vk_end_compute"
+
+    priv fn begin_render(dev: u64, enc: u64, color: u64, depth: u64, mut desc: RawRenderPassDesc) -> i32 = "blood_vk_begin_render"
+    priv fn set_render_pipeline(dev: u64, enc: u64, pipe: u64) -> i32 = "blood_vk_set_render_pipeline"
+    priv fn push_render_constants(dev: u64, enc: u64, bytes: [u8]) -> i32 = "blood_vk_push_render_constants"
+    priv fn set_vertex_buffer(dev: u64, enc: u64, slot: u32, buf: u64, offset: u64, size: u64) -> i32 = "blood_vk_set_vertex_buffer"
+    priv fn set_index_buffer(dev: u64, enc: u64, buf: u64, index_format: u32, offset: u64, size: u64) -> i32 = "blood_vk_set_index_buffer"
+    priv fn set_scissor(dev: u64, enc: u64, x: u32, y: u32, w: u32, h: u32) -> i32 = "blood_vk_set_scissor"
+    priv fn draw(dev: u64, enc: u64, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32) -> i32 = "blood_vk_draw"
+    priv fn draw_indexed(
+        dev: u64, enc: u64, indices: u32, instances: u32,
+        first_index: u32, base_vertex: i32, first_instance: u32,
+    ) -> i32 = "blood_vk_draw_indexed"
+    priv fn draw_indirect(dev: u64, enc: u64, indirect: u64, offset: u64, draw_count: u32, stride: u32) -> i32 = "blood_vk_draw_indirect"
+    priv fn draw_indexed_indirect(dev: u64, enc: u64, indirect: u64, offset: u64, draw_count: u32, stride: u32) -> i32 = "blood_vk_draw_indexed_indirect"
+    priv fn draw_indexed_indirect_count(
+        dev: u64, enc: u64, indirect: u64, offset: u64,
+        count_buf: u64, count_offset: u64, max_draw_count: u32, stride: u32,
+    ) -> i32 = "blood_vk_draw_indexed_indirect_count"
+    priv fn end_render(dev: u64, enc: u64) -> i32 = "blood_vk_end_render"
+
+    priv fn submit(dev: u64, cmd: u64, waits: [u64], mut out_serial: u64) -> i32 = "blood_vk_submit"
+    priv fn poll_fence(dev: u64, serial: u64, mut out_done: u32) -> i32 = "blood_vk_poll_fence"
+    priv fn wait_fence(dev: u64, serial: u64) -> i32 = "blood_vk_wait_fence"
+    priv fn last_pass_stats(dev: u64, mut out_stats: RawPassStats) -> i32 = "blood_vk_last_pass_stats"
+
+    priv fn window_create(dev: u64, title: [u8], width: u32, height: u32, mut out_win: u64) -> i32 = "blood_vk_window_create"
+    priv fn window_poll(win: u64) -> i32 = "blood_vk_window_poll"
+    priv fn window_present_texture(dev: u64, win: u64, tex: u64) -> i32 = "blood_vk_window_present_texture"
+    priv fn window_destroy(dev: u64, win: u64) = "blood_vk_window_destroy"
+}
+
+// ---------------------------------------------------------------------------
+// Conversion helpers
+// ---------------------------------------------------------------------------
+
+priv fn vk_check(rc: i32) fails { gpu.Error } {
+    match rc {
+        0i32 => ()
+        1i32 => fail .NoDevice
+        2i32 => fail .DeviceLost
+        3i32 => fail .OutOfMemory
+        4i32 => fail .InvalidDesc
+        5i32 => fail .InvalidUsage
+        6i32 => fail .OutOfBounds
+        7i32 => fail .Unaligned
+        8i32 => fail .InvalidShader
+        9i32 => fail .InvalidPipeline
+        10i32 => fail .InvalidHandle
+        11i32 => fail .EncoderFailed
+        12i32 => fail .SubmitFailed
+        13i32 => fail .PushTooLarge
+        14i32 => fail .CapabilityUnsupported
+        _ => fail .SubmitFailed
+    }
+}
+
+priv fn enc_format(f: gpu.TextureFormat) -> u32 {
+    match f {
+        .R8Unorm => 0u32
+        .Rg8Uint => 1u32
+        .R16Float => 2u32
+        .Rgba8Unorm => 3u32
+        .Rgba8UnormSrgb => 4u32
+        .Bgra8Unorm => 5u32
+        .Bgra8UnormSrgb => 6u32
+        .Rgba16Float => 7u32
+        .Rgba32Float => 8u32
+        .Depth32Float => 9u32
+    }
+}
+
+priv fn enc_memory(m: gpu.MemoryKind) -> u32 {
+    match m {
+        .DeviceLocal => 0u32
+        .HostUpload => 1u32
+        .HostReadback => 2u32
+        .TransientTile => 3u32
+    }
+}
+
+priv fn enc_queue(q: gpu.QueueKind) -> u32 {
+    match q {
+        .Graphics => 0u32
+        .AsyncCompute => 1u32
+        .Transfer => 2u32
+    }
+}
+
+priv fn enc_load(op: gpu.LoadOp) -> u32 {
+    match op { .Load => 0u32, .Clear => 1u32, .DontCare => 2u32 }
+}
+
+priv fn enc_store(op: gpu.StoreOp) -> u32 {
+    match op { .Store => 0u32, .DontCare => 1u32 }
+}
+
+priv fn enc_index_format(f: gpu.IndexFormat) -> u32 {
+    match f { .U16 => 0u32, .U32 => 1u32 }
+}
+
+priv fn enc_cull(c: gpu.CullMode) -> u32 {
+    match c { .None => 0u32, .Front => 1u32, .Back => 2u32 }
+}
+
+priv fn enc_compare(c: gpu.CompareOp) -> u32 {
+    match c {
+        .Never => 0u32
+        .Less => 1u32
+        .Equal => 2u32
+        .LessEqual => 3u32
+        .Greater => 4u32
+        .NotEqual => 5u32
+        .GreaterEqual => 6u32
+        .Always => 7u32
+    }
+}
+
+priv fn enc_filter(f: gpu.FilterMode) -> u32 {
+    match f { .Nearest => 0u32, .Linear => 1u32 }
+}
+
+priv fn enc_address(a: gpu.AddressMode) -> u32 {
+    match a { .ClampToEdge => 0u32, .Repeat => 1u32, .MirroredRepeat => 2u32 }
+}
+
+priv fn raw_caps_zero() -> RawCaps {
+    RawCaps {
+        shader_int64: 0u32, float16: 0u32, scalar_block_layout: 0u32,
+        buffer_device_address: 0u32, descriptor_indexing: 0u32, descriptor_buffer: 0u32,
+        dynamic_rendering: 0u32, synchronization2: 0u32, timeline_semaphore: 0u32,
+        draw_indirect_count: 0u32, mesh_shader: 0u32, subgroups: 0u32, ray_query: 0u32,
+        rebar_host_visible_device_local: 0u32, timestamp_period_ns: 1.0f32, max_push_bytes: 128u32,
+    }
+}
+
+priv fn decode_caps(r: RawCaps) -> gpu.DeviceCaps {
+    gpu.DeviceCaps {
+        shader_int64: r.shader_int64 != 0u32
+        float16: r.float16 != 0u32
+        scalar_block_layout: r.scalar_block_layout != 0u32
+        buffer_device_address: r.buffer_device_address != 0u32
+        descriptor_indexing: r.descriptor_indexing != 0u32
+        descriptor_buffer: r.descriptor_buffer != 0u32
+        dynamic_rendering: r.dynamic_rendering != 0u32
+        synchronization2: r.synchronization2 != 0u32
+        timeline_semaphore: r.timeline_semaphore != 0u32
+        draw_indirect_count: r.draw_indirect_count != 0u32
+        mesh_shader: r.mesh_shader != 0u32
+        subgroups: r.subgroups != 0u32
+        ray_query: r.ray_query != 0u32
+        rebar_host_visible_device_local: r.rebar_host_visible_device_local != 0u32
+        timestamp_period_ns: r.timestamp_period_ns
+        max_push_bytes: r.max_push_bytes
+    }
+}
+
+priv fn encode_render_pass_desc(desc: gpu.RenderPassDesc) -> RawRenderPassDesc {
+    RawRenderPassDesc {
+        load_op: enc_load(desc.load)
+        store_op: enc_store(desc.store)
+        clear_r: desc.clear.r
+        clear_g: desc.clear.g
+        clear_b: desc.clear.b
+        clear_a: desc.clear.a
+        depth_load_op: enc_load(desc.depth_load)
+        depth_store_op: enc_store(desc.depth_store)
+        depth_clear: desc.depth_clear
+        dynamic_descriptor_pool: if desc.dynamic_descriptor_pool { 1u32 } else { 0u32 }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Linear session lifecycle (ensures `blood_vk_destroy_device` + `DriverToken.retire` on exit)
+// ---------------------------------------------------------------------------
+
+priv linear struct VkSession {
+    priv dev: u64
+    priv tok: gpu.DriverToken
+}
+
+priv fn vk_session_open(config: Config) -> VkSession needs { Sys } fails { gpu.Error } {
+    let raw_cfg = RawConfig {
+        enable_validation: if config.enable_validation { 1u32 } else { 0u32 }
+        prefer_software: if config.prefer_software { 1u32 } else { 0u32 }
+        enable_fault_buffer: if config.enable_fault_buffer { 1u32 } else { 0u32 }
+        reserved: 0u32
+    }
+    let dev: u64 = 0u64
+    vk_check(Sys.create_device(mut raw_cfg, mut dev))?
+    let tok = gpu.DriverToken.mint()
+    VkSession { dev, tok }
+}
+
+priv fn vk_session_close(move sess: VkSession) needs { Sys } {
+    let VkSession { dev, tok } = move sess
+    Sys.destroy_device(dev)
+    gpu.DriverToken.retire(move tok)
+}
+
+priv fn vk_require_win_owner(ok: bool) requires ok {}
+
+// ---------------------------------------------------------------------------
+// Companion diagnostics & window presentation service
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct VulkanControlSeal {}
+
+/// Companion diagnostics, fault-buffer, VRAM telemetry, and live Linux window control service
+/// provided alongside `gpu.Gpu` by `Gpu.Vulkan`.
+pub service Control {
+    priv fn _seal() -> VulkanControlSeal
+    fn device_name() -> str
+    fn vram_stats() -> VramStats
+    fn validation_errors() -> u64
+    fn validation_warnings() -> u64
+    fn fault_buffer_addr() -> u64
+    fn reset_fault_buffer() fails { gpu.Error }
+    fn read_fault_buffer() -> gpu.FaultBufferHeader fails { gpu.Error }
+    fn create_window(title: str, width: u32, height: u32) -> Window fails { gpu.Error }
+    fn poll_window(win: Window) -> bool
+    fn present_texture(win: Window, tex: gpu.Texture) fails { gpu.Error }
+    fn destroy_window(move win: Window)
+}
+
+// ---------------------------------------------------------------------------
+// `Gpu.Vulkan` multi-service layer (`gpu.Gpu` + `Control`)
+// ---------------------------------------------------------------------------
+
+/// Live Linux Vulkan 1.3+ provider for `gpu.Gpu` and `Control`.
+///
+/// Destroys the Vulkan device and retires its private `gpu.DriverToken` automatically when the
+/// enclosing `provide` scope exits.
+pub layer Gpu.Vulkan(config: Config): gpu.Gpu, Control needs { Sys } fails { gpu.Error } {
+    let sess: VkSession = vk_session_open(config)?
+    defer vk_session_close(move sess)
+
+    // --- Control ---
+    fn _seal() -> VulkanControlSeal { VulkanControlSeal {} }
+
+    fn device_name() -> str {
+        let buf: [u8; 256] = [0u8; 256]
+        let n: u64 = 0u64
+        let rc = Sys.device_name(sess.dev, mut buf, mut n)
+        if rc != 0i32 || n == 0u64 { return "" }
+        let out = std.text.from_utf8_slice(buf[0u64..n]) ?? ""
+        out
+    }
+
+    fn vram_stats() -> VramStats {
+        let raw = RawVramStats { live_bytes: 0u64, peak_bytes: 0u64, buffer_bytes: 0u64, texture_bytes: 0u64 }
+        let _ = Sys.vram_stats(sess.dev, mut raw)
+        VramStats {
+            live_bytes: raw.live_bytes
+            peak_bytes: raw.peak_bytes
+            buffer_bytes: raw.buffer_bytes
+            texture_bytes: raw.texture_bytes
+        }
+    }
+
+    fn validation_errors() -> u64 { Sys.validation_errors(sess.dev) }
+    fn validation_warnings() -> u64 { Sys.validation_warnings(sess.dev) }
+    fn fault_buffer_addr() -> u64 { Sys.fault_buffer_addr(sess.dev) }
+
+    fn reset_fault_buffer() fails { gpu.Error } {
+        vk_check(Sys.fault_buffer_reset(sess.dev))?
+    }
+
+    fn read_fault_buffer() -> gpu.FaultBufferHeader fails { gpu.Error } {
+        let raw = RawFaultHeader {
+            total_faults: 0u32
+            ring_write_cursor: 0u32
+            winning_key: gpu.FAULT_KEY_NONE
+            primary: RawFaultRecord {
+                key: gpu.FAULT_KEY_NONE, shader_id: 0u32, site_id: 0u32, stage: 0u32,
+                fault_kind: 0u32, invocation_x: 0u32, invocation_y: 0u32, invocation_z: 0u32,
+                operand_a_bits: 0u32, operand_b_bits: 0u32, _pad: 0u32,
+            }
+        }
+        vk_check(Sys.fault_buffer_read(sess.dev, mut raw))?
+        gpu.FaultBufferHeader {
+            total_faults: raw.total_faults
+            ring_write_cursor: raw.ring_write_cursor
+            winning_key: raw.winning_key
+            primary: gpu.FaultRecord {
+                key: raw.primary.key
+                shader_id: raw.primary.shader_id
+                site_id: raw.primary.site_id
+                stage: raw.primary.stage
+                fault_kind: raw.primary.fault_kind
+                invocation_x: raw.primary.invocation_x
+                invocation_y: raw.primary.invocation_y
+                invocation_z: raw.primary.invocation_z
+                operand_a_bits: raw.primary.operand_a_bits
+                operand_b_bits: raw.primary.operand_b_bits
+                _pad: raw.primary._pad
+            }
+        }
+    }
+
+    fn create_window(title: str, width: u32, height: u32) -> Window fails { gpu.Error } {
+        let title_bytes = std.bytes.of_str(title)
+        let raw_win: u64 = 0u64
+        vk_check(Sys.window_create(sess.dev, title_bytes.view_of(), width, height, mut raw_win))?
+        Window { dev: sess.dev, raw: raw_win }
+    }
+
+    fn poll_window(win: Window) -> bool {
+        if win.dev != sess.dev { return false }
+        Sys.window_poll(win.raw) != 0i32
+    }
+
+    fn present_texture(win: Window, tex: gpu.Texture) fails { gpu.Error } {
+        if win.dev != sess.dev { fail .InvalidHandle }
+        let .Some(traw) = sess.tok.borrow_texture(tex) else { fail .InvalidHandle }
+        vk_check(Sys.window_present_texture(sess.dev, win.raw, traw))?
+    }
+
+    fn destroy_window(move win: Window) {
+        let Window { dev, raw } = move win
+        vk_require_win_owner(dev == sess.dev)
+        Sys.window_destroy(sess.dev, raw)
+    }
+
+    // --- gpu.Gpu ---
+    fn device_gen() -> u64 { Sys.device_gen(sess.dev) }
+
+    fn caps() -> gpu.DeviceCaps {
+        let raw = raw_caps_zero()
+        let _ = Sys.get_caps(sess.dev, mut raw)
+        decode_caps(raw)
+    }
+
+    fn supports(cap: gpu.Capability) -> bool {
+        let raw = raw_caps_zero()
+        let _ = Sys.get_caps(sess.dev, mut raw)
+        match cap {
+            .DescriptorBuffer => raw.descriptor_buffer != 0u32
+            .MeshShader => raw.mesh_shader != 0u32
+            .Subgroups => raw.subgroups != 0u32
+            .RayQuery => raw.ray_query != 0u32
+            .Float16 => raw.float16 != 0u32
+            .DrawIndirectCount => raw.draw_indirect_count != 0u32
+            .UnboundedDescriptorIndexing => raw.descriptor_indexing != 0u32
+        }
+    }
+
+    fn create_buffer(desc: gpu.BufferDesc) -> gpu.Buffer fails { gpu.Error } {
+        desc.validate()?
+        let raw: u64 = 0u64
+        let addr: u64 = 0u64
+        vk_check(Sys.create_buffer(sess.dev, desc.size, desc.usage.bits, enc_memory(desc.memory), mut raw, mut addr))?
+        sess.tok.wrap_buffer(raw, desc, addr)
+    }
+
+    fn destroy_buffer(move b: gpu.Buffer) {
+        let raw = sess.tok.unwrap_buffer(move b)
+        Sys.destroy_buffer(sess.dev, raw)
+    }
+
+    fn write_buffer(mut b: gpu.Buffer, offset: u64, bytes: [u8]) fails { gpu.Error } {
+        let .Some(raw) = sess.tok.borrow_buffer(b) else { fail .InvalidHandle }
+        vk_check(Sys.write_buffer(sess.dev, raw, offset, bytes))?
+    }
+
+    fn read_buffer(b: gpu.Buffer, offset: u64, mut dst: [u8]) -> u64 fails { gpu.Error } {
+        let .Some(raw) = sess.tok.borrow_buffer(b) else { fail .InvalidHandle }
+        let n: u64 = 0u64
+        vk_check(Sys.read_buffer(sess.dev, raw, offset, mut dst, mut n))?
+        n
+    }
+
+    fn create_texture(desc: gpu.TextureDesc) -> gpu.Texture fails { gpu.Error } {
+        desc.validate()?
+        let raw: u64 = 0u64
+        let s_slot: u32 = gpu.INVALID_BINDLESS_SLOT
+        let st_slot: u32 = gpu.INVALID_BINDLESS_SLOT
+        vk_check(Sys.create_texture(
+            sess.dev, desc.width, desc.height, enc_format(desc.format),
+            desc.usage.bits, enc_memory(desc.memory), desc.mip_levels, desc.samples,
+            mut raw, mut s_slot, mut st_slot,
+        ))?
+        sess.tok.wrap_texture(raw, desc, s_slot, st_slot)
+    }
+
+    fn destroy_texture(move t: gpu.Texture) {
+        let raw = sess.tok.unwrap_texture(move t)
+        Sys.destroy_texture(sess.dev, raw)
+    }
+
+    fn create_sampler(desc: gpu.SamplerDesc) -> gpu.Sampler fails { gpu.Error } {
+        desc.validate()?
+        let raw_desc = RawSamplerDesc {
+            min_filter: enc_filter(desc.min_filter)
+            mag_filter: enc_filter(desc.mag_filter)
+            mip_filter: enc_filter(desc.mip_filter)
+            address_u: enc_address(desc.address_u)
+            address_v: enc_address(desc.address_v)
+            max_anisotropy: desc.max_anisotropy.to_u32()
+        }
+        let raw: u64 = 0u64
+        let slot: u32 = gpu.INVALID_BINDLESS_SLOT
+        vk_check(Sys.create_sampler(sess.dev, mut raw_desc, mut raw, mut slot))?
+        sess.tok.wrap_sampler(raw, slot)
+    }
+
+    fn destroy_sampler(move s: gpu.Sampler) {
+        let raw = sess.tok.unwrap_sampler(move s)
+        Sys.destroy_sampler(sess.dev, raw)
+    }
+
+    fn compile_shader(format: gpu.ShaderFormat, bytes: [u8]) -> gpu.Shader fails { gpu.Error } {
+        if !(format is .Spirv) { fail .InvalidShader }
+        let raw: u64 = 0u64
+        vk_check(Sys.compile_shader(sess.dev, bytes, mut raw))?
+        sess.tok.wrap_shader(raw)
+    }
+
+    fn destroy_shader(move s: gpu.Shader) {
+        let raw = sess.tok.unwrap_shader(move s)
+        Sys.destroy_shader(sess.dev, raw)
+    }
+
+    fn create_compute_pipeline(shader: gpu.Shader, entry: str, push_bytes: u32) -> gpu.ComputePipeline fails { gpu.Error } {
+        let .Some(sraw) = sess.tok.borrow_shader(shader) else { fail .InvalidHandle }
+        let entry_bytes = std.bytes.of_str(entry)
+        let raw: u64 = 0u64
+        vk_check(Sys.create_compute_pipeline(sess.dev, sraw, entry_bytes.view_of(), push_bytes, mut raw))?
+        sess.tok.wrap_compute_pipeline(raw)
+    }
+
+    fn destroy_compute_pipeline(move p: gpu.ComputePipeline) {
+        let raw = sess.tok.unwrap_compute_pipeline(move p)
+        Sys.destroy_compute_pipeline(sess.dev, raw)
+    }
+
+    fn create_render_pipeline(
+        vs_shader: gpu.Shader,
+        vs_entry: str,
+        fs_shader: gpu.Shader,
+        fs_entry: str,
+        desc: gpu.RenderPipelineDesc,
+    ) -> gpu.Pipeline fails { gpu.Error } {
+        desc.validate()?
+        let .Some(vs_raw) = sess.tok.borrow_shader(vs_shader) else { fail .InvalidHandle }
+        let .Some(fs_raw) = sess.tok.borrow_shader(fs_shader) else { fail .InvalidHandle }
+        let vs_bytes = std.bytes.of_str(vs_entry)
+        let fs_bytes = std.bytes.of_str(fs_entry)
+        let (has_depth, depth_fmt) = match desc.depth_format {
+            .Some(df) => (1u32, enc_format(df))
+            .None => (0u32, 0u32)
+        }
+        let raw_desc = RawRenderPipelineDesc {
+            color_format: enc_format(desc.color_format)
+            has_depth
+            depth_format: depth_fmt
+            vertex_stride: desc.vertex_stride
+            push_bytes: desc.push_bytes
+            cull: enc_cull(desc.cull)
+            depth_write: if desc.depth_write { 1u32 } else { 0u32 }
+            depth_compare: enc_compare(desc.depth_compare)
+            alpha_blend: if desc.alpha_blend { 1u32 } else { 0u32 }
+            samples: desc.samples
+            wireframe: if desc.wireframe { 1u32 } else { 0u32 }
+            pad0: 0u32
+        }
+        let raw: u64 = 0u64
+        vk_check(Sys.create_render_pipeline(
+            sess.dev, vs_raw, vs_bytes.view_of(), fs_raw, fs_bytes.view_of(), mut raw_desc, mut raw,
+        ))?
+        sess.tok.wrap_pipeline(raw)
+    }
+
+    fn destroy_render_pipeline(move p: gpu.Pipeline) {
+        let raw = sess.tok.unwrap_pipeline(move p)
+        Sys.destroy_render_pipeline(sess.dev, raw)
+    }
+
+    fn begin_encoder(queue: gpu.QueueKind) -> gpu.Encoder fails { gpu.Error } {
+        let raw: u64 = 0u64
+        vk_check(Sys.begin_encoder(sess.dev, enc_queue(queue), mut raw))?
+        sess.tok.wrap_encoder(raw, queue)
+    }
+
+    fn copy_buffer(mut e: gpu.Encoder, src: gpu.Buffer, src_off: u64, dst: gpu.Buffer, dst_off: u64, len: u64) fails { gpu.Error } {
+        let .Some((eraw, _)) = sess.tok.borrow_encoder(e) else { fail .InvalidHandle }
+        let .Some(sraw) = sess.tok.borrow_buffer(src) else { fail .InvalidHandle }
+        let .Some(draw) = sess.tok.borrow_buffer(dst) else { fail .InvalidHandle }
+        vk_check(Sys.copy_buffer(sess.dev, eraw, sraw, src_off, draw, dst_off, len))?
+    }
+
+    fn copy_buf_to_tex(mut e: gpu.Encoder, src: gpu.Buffer, src_off: u64, layout: gpu.RowLayout, dst: gpu.Texture) fails { gpu.Error } {
+        let .Some((eraw, _)) = sess.tok.borrow_encoder(e) else { fail .InvalidHandle }
+        let .Some(sraw) = sess.tok.borrow_buffer(src) else { fail .InvalidHandle }
+        let .Some(traw) = sess.tok.borrow_texture(dst) else { fail .InvalidHandle }
+        vk_check(Sys.copy_buf_to_tex(
+            sess.dev, eraw, sraw, src_off,
+            layout.width(), layout.height(), layout.bytes_per_pixel(), layout.aligned_bpr(), traw,
+        ))?
+    }
+
+    fn copy_tex_to_buf(mut e: gpu.Encoder, src: gpu.Texture, dst: gpu.Buffer, dst_off: u64, layout: gpu.RowLayout) fails { gpu.Error } {
+        let .Some((eraw, _)) = sess.tok.borrow_encoder(e) else { fail .InvalidHandle }
+        let .Some(traw) = sess.tok.borrow_texture(src) else { fail .InvalidHandle }
+        let .Some(draw) = sess.tok.borrow_buffer(dst) else { fail .InvalidHandle }
+        vk_check(Sys.copy_tex_to_buf(
+            sess.dev, eraw, traw, draw, dst_off,
+            layout.width(), layout.height(), layout.bytes_per_pixel(), layout.aligned_bpr(),
+        ))?
+    }
+
+    fn finish(move e: gpu.Encoder) -> gpu.CommandBuffer fails { gpu.Error } {
+        let (raw, queue) = sess.tok.unwrap_encoder(move e)
+        let cmd: u64 = 0u64
+        vk_check(Sys.finish_encoder(sess.dev, raw, mut cmd))?
+        sess.tok.wrap_command_buffer(cmd, queue)
+    }
+
+    fn discard_encoder(move e: gpu.Encoder) {
+        let (raw, _) = sess.tok.unwrap_encoder(move e)
+        Sys.discard_encoder(sess.dev, raw)
+    }
+
+    fn discard_commands(move cmd: gpu.CommandBuffer) {
+        let (raw, _) = sess.tok.unwrap_command_buffer(move cmd)
+        Sys.discard_commands(sess.dev, raw)
+    }
+
+    fn begin_compute(move e: gpu.Encoder, desc: gpu.ComputePassDesc) -> gpu.ComputePass fails { gpu.Error } {
+        let (raw, queue) = sess.tok.unwrap_encoder(move e)
+        let rc = Sys.begin_compute(sess.dev, raw, if desc.dynamic_descriptor_pool { 1u32 } else { 0u32 })
+        if rc != 0i32 {
+            Sys.discard_encoder(sess.dev, raw)
+            vk_check(rc)?
+        }
+        sess.tok.wrap_compute_pass(raw, queue)
+    }
+
+    fn set_compute_pipeline(mut p: gpu.ComputePass, pipe: gpu.ComputePipeline) fails { gpu.Error } {
+        let .Some((eraw, _)) = sess.tok.borrow_compute_pass(p) else { fail .InvalidHandle }
+        let .Some(praw) = sess.tok.borrow_compute_pipeline(pipe) else { fail .InvalidHandle }
+        vk_check(Sys.set_compute_pipeline(sess.dev, eraw, praw))?
+    }
+
+    fn push_compute_constants(mut p: gpu.ComputePass, bytes: [u8]) fails { gpu.Error } {
+        let .Some((eraw, _)) = sess.tok.borrow_compute_pass(p) else { fail .InvalidHandle }
+        vk_check(Sys.push_compute_constants(sess.dev, eraw, bytes))?
+    }
+
+    fn dispatch(mut p: gpu.ComputePass, x: u32, y: u32, z: u32) fails { gpu.Error } {
+        let .Some((eraw, _)) = sess.tok.borrow_compute_pass(p) else { fail .InvalidHandle }
+        vk_check(Sys.dispatch(sess.dev, eraw, x, y, z))?
+    }
+
+    fn dispatch_indirect(mut p: gpu.ComputePass, indirect: gpu.Buffer, offset: u64) fails { gpu.Error } {
+        let .Some((eraw, _)) = sess.tok.borrow_compute_pass(p) else { fail .InvalidHandle }
+        let .Some(braw) = sess.tok.borrow_buffer(indirect) else { fail .InvalidHandle }
+        vk_check(Sys.dispatch_indirect(sess.dev, eraw, braw, offset))?
+    }
+
+    fn end_compute(move p: gpu.ComputePass) -> gpu.Encoder fails { gpu.Error } {
+        let (raw, queue) = sess.tok.unwrap_compute_pass(move p)
+        let rc = Sys.end_compute(sess.dev, raw)
+        if rc != 0i32 {
+            Sys.discard_encoder(sess.dev, raw)
+            vk_check(rc)?
+        }
+        sess.tok.wrap_encoder(raw, queue)
+    }
+
+    fn begin_render(move e: gpu.Encoder, target: gpu.Texture, desc: gpu.RenderPassDesc) -> gpu.RenderPass fails { gpu.Error } {
+        let (raw, queue) = sess.tok.unwrap_encoder(move e)
+        let .Some(traw) = sess.tok.borrow_texture(target) else {
+            Sys.discard_encoder(sess.dev, raw)
+            fail .InvalidHandle
+        }
+        let raw_desc = encode_render_pass_desc(desc)
+        let rc = Sys.begin_render(sess.dev, raw, traw, 0u64, mut raw_desc)
+        if rc != 0i32 {
+            Sys.discard_encoder(sess.dev, raw)
+            vk_check(rc)?
+        }
+        sess.tok.wrap_render_pass(raw, queue)
+    }
+
+    fn begin_render_depth(
+        move e: gpu.Encoder,
+        color: gpu.Texture,
+        depth: gpu.Texture,
+        desc: gpu.RenderPassDesc,
+    ) -> gpu.RenderPass fails { gpu.Error } {
+        let (raw, queue) = sess.tok.unwrap_encoder(move e)
+        let .Some(craw) = sess.tok.borrow_texture(color) else {
+            Sys.discard_encoder(sess.dev, raw)
+            fail .InvalidHandle
+        }
+        let .Some(draw) = sess.tok.borrow_texture(depth) else {
+            Sys.discard_encoder(sess.dev, raw)
+            fail .InvalidHandle
+        }
+        let raw_desc = encode_render_pass_desc(desc)
+        let rc = Sys.begin_render(sess.dev, raw, craw, draw, mut raw_desc)
+        if rc != 0i32 {
+            Sys.discard_encoder(sess.dev, raw)
+            vk_check(rc)?
+        }
+        sess.tok.wrap_render_pass(raw, queue)
+    }
+
+    fn set_render_pipeline(mut p: gpu.RenderPass, pipe: gpu.Pipeline) fails { gpu.Error } {
+        let .Some((eraw, _)) = sess.tok.borrow_render_pass(p) else { fail .InvalidHandle }
+        let .Some(praw) = sess.tok.borrow_pipeline(pipe) else { fail .InvalidHandle }
+        vk_check(Sys.set_render_pipeline(sess.dev, eraw, praw))?
+    }
+
+    fn push_render_constants(mut p: gpu.RenderPass, bytes: [u8]) fails { gpu.Error } {
+        let .Some((eraw, _)) = sess.tok.borrow_render_pass(p) else { fail .InvalidHandle }
+        vk_check(Sys.push_render_constants(sess.dev, eraw, bytes))?
+    }
+
+    fn set_vertex_buffer(mut p: gpu.RenderPass, slot: u32, b: gpu.Buffer, offset: u64, size: u64) fails { gpu.Error } {
+        let .Some((eraw, _)) = sess.tok.borrow_render_pass(p) else { fail .InvalidHandle }
+        let .Some(braw) = sess.tok.borrow_buffer(b) else { fail .InvalidHandle }
+        vk_check(Sys.set_vertex_buffer(sess.dev, eraw, slot, braw, offset, size))?
+    }
+
+    fn set_index_buffer(mut p: gpu.RenderPass, b: gpu.Buffer, format: gpu.IndexFormat, offset: u64, size: u64) fails { gpu.Error } {
+        let .Some((eraw, _)) = sess.tok.borrow_render_pass(p) else { fail .InvalidHandle }
+        let .Some(braw) = sess.tok.borrow_buffer(b) else { fail .InvalidHandle }
+        vk_check(Sys.set_index_buffer(sess.dev, eraw, braw, enc_index_format(format), offset, size))?
+    }
+
+    fn set_scissor(mut p: gpu.RenderPass, rect: gpu.DeviceBox) fails { gpu.Error } {
+        let .Some((eraw, _)) = sess.tok.borrow_render_pass(p) else { fail .InvalidHandle }
+        vk_check(Sys.set_scissor(sess.dev, eraw, rect.x0(), rect.y0(), rect.width(), rect.height()))?
+    }
+
+    fn draw(mut p: gpu.RenderPass, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32) fails { gpu.Error } {
+        let .Some((eraw, _)) = sess.tok.borrow_render_pass(p) else { fail .InvalidHandle }
+        vk_check(Sys.draw(sess.dev, eraw, vertices, instances, first_vertex, first_instance))?
+    }
+
+    fn draw_indexed(
+        mut p: gpu.RenderPass,
+        indices: u32,
+        instances: u32,
+        first_index: u32,
+        base_vertex: i32,
+        first_instance: u32,
+    ) fails { gpu.Error } {
+        let .Some((eraw, _)) = sess.tok.borrow_render_pass(p) else { fail .InvalidHandle }
+        vk_check(Sys.draw_indexed(sess.dev, eraw, indices, instances, first_index, base_vertex, first_instance))?
+    }
+
+    fn draw_indirect(mut p: gpu.RenderPass, indirect: gpu.Buffer, offset: u64, draw_count: u32, stride: u32) fails { gpu.Error } {
+        let .Some((eraw, _)) = sess.tok.borrow_render_pass(p) else { fail .InvalidHandle }
+        let .Some(braw) = sess.tok.borrow_buffer(indirect) else { fail .InvalidHandle }
+        vk_check(Sys.draw_indirect(sess.dev, eraw, braw, offset, draw_count, stride))?
+    }
+
+    fn draw_indexed_indirect(mut p: gpu.RenderPass, indirect: gpu.Buffer, offset: u64, draw_count: u32, stride: u32) fails { gpu.Error } {
+        let .Some((eraw, _)) = sess.tok.borrow_render_pass(p) else { fail .InvalidHandle }
+        let .Some(braw) = sess.tok.borrow_buffer(indirect) else { fail .InvalidHandle }
+        vk_check(Sys.draw_indexed_indirect(sess.dev, eraw, braw, offset, draw_count, stride))?
+    }
+
+    fn draw_indexed_indirect_count(
+        mut p: gpu.RenderPass,
+        indirect: gpu.Buffer,
+        offset: u64,
+        count_buf: gpu.Buffer,
+        count_offset: u64,
+        max_draw_count: u32,
+        stride: u32,
+    ) fails { gpu.Error } {
+        let .Some((eraw, _)) = sess.tok.borrow_render_pass(p) else { fail .InvalidHandle }
+        let .Some(iraw) = sess.tok.borrow_buffer(indirect) else { fail .InvalidHandle }
+        let .Some(craw) = sess.tok.borrow_buffer(count_buf) else { fail .InvalidHandle }
+        vk_check(Sys.draw_indexed_indirect_count(sess.dev, eraw, iraw, offset, craw, count_offset, max_draw_count, stride))?
+    }
+
+    fn end_render(move p: gpu.RenderPass) -> gpu.Encoder fails { gpu.Error } {
+        let (raw, queue) = sess.tok.unwrap_render_pass(move p)
+        let rc = Sys.end_render(sess.dev, raw)
+        if rc != 0i32 {
+            Sys.discard_encoder(sess.dev, raw)
+            vk_check(rc)?
+        }
+        sess.tok.wrap_encoder(raw, queue)
+    }
+
+    fn submit(move cmd: gpu.CommandBuffer, wait_fences: [gpu.Fence]) -> gpu.Fence fails { gpu.Error } {
+        let (raw, _) = sess.tok.unwrap_command_buffer(move cmd)
+        let serial: u64 = 0u64
+        if wait_fences.len() <= 16u64 {
+            let stack_waits: [u64; 16] = [0u64; 16]
+            let n = wait_fences.len()
+            for i in 0u64..n {
+                let .Some((_, s)) = sess.tok.fence_parts(wait_fences[i]) else {
+                    Sys.discard_commands(sess.dev, raw)
+                    fail .InvalidHandle
+                }
+                stack_waits[i] = s
+            }
+            vk_check(Sys.submit(sess.dev, raw, stack_waits[0u64..n], mut serial))?
+        } else {
+            let heap_waits: Vec<u64> = Vec.with_capacity<u64>(wait_fences.len())
+            for i in 0u64..wait_fences.len() {
+                let .Some((_, s)) = sess.tok.fence_parts(wait_fences[i]) else {
+                    Sys.discard_commands(sess.dev, raw)
+                    fail .InvalidHandle
+                }
+                heap_waits.push(s)
+            }
+            vk_check(Sys.submit(sess.dev, raw, heap_waits.view_of(), mut serial))?
+        }
+        sess.tok.make_fence(Sys.device_gen(sess.dev), serial)
+    }
+
+    fn poll_fence(fence: gpu.Fence) -> bool {
+        let .Some((_, serial)) = sess.tok.fence_parts(fence) else { return false }
+        let done: u32 = 0u32
+        if Sys.poll_fence(sess.dev, serial, mut done) != 0i32 { return false }
+        done != 0u32
+    }
+
+    fn wait_fence(fence: gpu.Fence) fails { gpu.Error } {
+        let .Some((_, serial)) = sess.tok.fence_parts(fence) else { fail .InvalidHandle }
+        vk_check(Sys.wait_fence(sess.dev, serial))?
+    }
+
+    fn last_pass_stats() -> gpu.PassStats {
+        let raw = RawPassStats {
+            gpu_ns: 0u64, input_vertices: 0u64, input_primitives: 0u64,
+            vertex_invocations: 0u64, clipping_invocations: 0u64,
+            clipping_primitives: 0u64, fragment_invocations: 0u64, compute_invocations: 0u64,
+        }
+        let _ = Sys.last_pass_stats(sess.dev, mut raw)
+        gpu.PassStats {
+            gpu_ns: raw.gpu_ns
+            input_vertices: raw.input_vertices
+            input_primitives: raw.input_primitives
+            vertex_invocations: raw.vertex_invocations
+            clipping_invocations: raw.clipping_invocations
+            clipping_primitives: raw.clipping_primitives
+            fragment_invocations: raw.fragment_invocations
+            compute_invocations: raw.compute_invocations
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Headless RGBA8 readback & PNG export via `pkg/image`
+// ---------------------------------------------------------------------------
+
+/// Reads back an 8-bit 4-channel color texture (`Rgba8Unorm`, `Rgba8UnormSrgb`, `Bgra8Unorm`, or
+/// `Bgra8UnormSrgb`, carrying `TEX_COPY_SRC`) into a tightly packed top-down RGBA8 `Vec<u8>`.
+pub fn read_texture_rgba8(tex: gpu.Texture) -> Vec<u8> needs { gpu.Gpu } fails { gpu.Error } {
+    let fmt = tex.format()
+    let is_bgra = fmt is .Bgra8Unorm | .Bgra8UnormSrgb
+    let is_rgba = fmt is .Rgba8Unorm | .Rgba8UnormSrgb
+    if !is_rgba && !is_bgra { fail .InvalidUsage }
+    if !tex.usage().has(gpu.TEX_COPY_SRC) { fail .InvalidUsage }
+
+    let w = tex.width()
+    let h = tex.height()
+    let .Some(layout) = gpu.RowLayout.new(w, h, 4u32, gpu.WEBGPU_ROW_ALIGN) else { fail .InvalidDesc }
+    let staging = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: layout.total_bytes()
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_COPY_DST | gpu.BUF_MAP_READ)
+        memory: .HostReadback
+    })?
+    defer gpu.Gpu.destroy_buffer(move staging)
+
+    let enc = gpu.Gpu.begin_encoder(.Graphics)?
+    let copy_res: Result<(), gpu.Error> = try {
+        gpu.Gpu.copy_tex_to_buf(mut enc, tex, staging, 0u64, layout)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    match copy_res {
+        .Ok(()) => ()
+        .Err(e) => {
+            gpu.Gpu.discard_encoder(move enc)
+            fail e
+        }
+    }
+    let cmd = gpu.Gpu.finish(move enc)?
+    let fence = gpu.Gpu.submit(move cmd, [])?
+    gpu.Gpu.wait_fence(fence)?
+
+    let raw_bytes: Vec<u8> = Vec.filled<u8>(layout.total_bytes(), 0u8)
+    let _ = gpu.Gpu.read_buffer(staging, 0u64, mut raw_bytes.view_of_mut())?
+
+    let tight_len = layout.tight_bytes()
+    let out: Vec<u8> = Vec.filled<u8>(tight_len, 0u8)
+    let copied = gpu.copy_rows(
+        mut out.view_of_mut(), layout.tight_bpr(),
+        raw_bytes.view_of(), layout.aligned_bpr(),
+        layout.tight_bpr(), h,
+    )
+    if !copied { fail .OutOfBounds }
+
+    if is_bgra {
+        let i: u64 = 0u64
+        while i < tight_len {
+            let b = out[i]
+            out[i] = out[i + 2u64]
+            out[i + 2u64] = b
+            i += 4u64
+        }
+    }
+    out
+}
+
+/// Encodes an 8-bit 4-channel color texture directly to PNG bytes using `pkg/image`.
+pub fn encode_texture_png(tex: gpu.Texture) -> Vec<u8> needs { gpu.Gpu } fails { gpu.Error, image.Error } {
+    let pixels = read_texture_rgba8(tex)?
+    image.png_encode(image.Image { w: tex.width(), h: tex.height(), pixels })?
+}
+
+/// Reads back an 8-bit 4-channel color texture and writes it as a PNG file to `path`.
+pub fn save_texture_png(tex: gpu.Texture, path: str) needs { gpu.Gpu, std.sys.Fs } fails { gpu.Error, image.Error, std.sys.IoError } {
+    let png = encode_texture_png(tex)?
+    std.sys.Fs.write(path, png)?
+}

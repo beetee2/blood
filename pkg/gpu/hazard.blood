@@ -1,0 +1,455 @@
+/// Joint compiler-runtime automatic synchronization planner (`VK_KHR_synchronization2`).
+///
+/// Tracks per-resource `(queue, stages, access, image_layout)` state across passes within a frame,
+/// elides redundant read-after-read barriers and identical-layout transitions, emits minimal
+/// `Sync2Barrier` records for RAW/WAR/WAW hazards and layout transitions, and marks cross-queue
+/// (`Graphics` <-> `AsyncCompute` <-> `Transfer`) handoffs.
+/// Only `HazardTracker.new` allocates; all per-frame tracking and barrier draining carry
+/// `@budget(max_heap_allocs: 0)`.
+namespace gpu
+
+priv const HAZARD_EMPTY: u32 = 0xFFFF_FFFFu32
+priv const HAZARD_U64_MAX: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+// --- Pipeline stage bitmask ---
+
+pub const STAGE_NONE: u32 = 0x0000u32
+pub const STAGE_VERTEX: u32 = 0x0001u32
+pub const STAGE_FRAGMENT: u32 = 0x0002u32
+pub const STAGE_COMPUTE: u32 = 0x0004u32
+pub const STAGE_TRANSFER: u32 = 0x0008u32
+pub const STAGE_ALL_GRAPHICS: u32 = STAGE_VERTEX | STAGE_FRAGMENT
+
+@derive(Copy, Eq, Show)
+pub struct ShaderStage {
+    pub bits: u32
+}
+
+@inline @budget(max_heap_allocs: 0) pub fn ShaderStage.empty() -> ShaderStage { ShaderStage { bits: STAGE_NONE } }
+@inline @budget(max_heap_allocs: 0) pub fn ShaderStage.from_bits(bits: u32) -> ShaderStage { ShaderStage { bits } }
+@inline @budget(max_heap_allocs: 0) pub fn ShaderStage.with(s: ShaderStage, flag: u32) -> ShaderStage { ShaderStage { bits: s.bits | flag } }
+@inline @budget(max_heap_allocs: 0) pub fn ShaderStage.has(s: ShaderStage, flag: u32) -> bool { (s.bits & flag) == flag }
+@inline @budget(max_heap_allocs: 0) pub fn ShaderStage.is_empty(s: ShaderStage) -> bool { s.bits == STAGE_NONE }
+
+// --- Memory access bitmask ---
+
+pub const ACCESS_NONE: u32 = 0x0000u32
+pub const ACCESS_SHADER_READ: u32 = 0x0001u32
+pub const ACCESS_SHADER_WRITE: u32 = 0x0002u32
+pub const ACCESS_COLOR_WRITE: u32 = 0x0004u32
+pub const ACCESS_DEPTH_WRITE: u32 = 0x0008u32
+pub const ACCESS_TRANSFER_READ: u32 = 0x0010u32
+pub const ACCESS_TRANSFER_WRITE: u32 = 0x0020u32
+pub const ACCESS_INDIRECT_READ: u32 = 0x0040u32
+pub const ACCESS_VERTEX_READ: u32 = 0x0080u32
+pub const ACCESS_INDEX_READ: u32 = 0x0100u32
+
+priv const ACCESS_WRITE_MASK: u32 =
+    ACCESS_SHADER_WRITE | ACCESS_COLOR_WRITE | ACCESS_DEPTH_WRITE | ACCESS_TRANSFER_WRITE
+
+@derive(Copy, Eq, Show)
+pub struct AccessMask {
+    pub bits: u32
+}
+
+@inline @budget(max_heap_allocs: 0) pub fn AccessMask.empty() -> AccessMask { AccessMask { bits: ACCESS_NONE } }
+@inline @budget(max_heap_allocs: 0) pub fn AccessMask.from_bits(bits: u32) -> AccessMask { AccessMask { bits } }
+@inline @budget(max_heap_allocs: 0) pub fn AccessMask.with(a: AccessMask, flag: u32) -> AccessMask { AccessMask { bits: a.bits | flag } }
+@inline @budget(max_heap_allocs: 0) pub fn AccessMask.has(a: AccessMask, flag: u32) -> bool { (a.bits & flag) == flag }
+@inline @budget(max_heap_allocs: 0) pub fn AccessMask.is_empty(a: AccessMask) -> bool { a.bits == ACCESS_NONE }
+@inline @budget(max_heap_allocs: 0) pub fn AccessMask.is_write(a: AccessMask) -> bool { (a.bits & ACCESS_WRITE_MASK) != 0u32 }
+
+@inline @budget(max_heap_allocs: 0)
+pub fn access_is_write(access: u32) -> bool {
+    (access & ACCESS_WRITE_MASK) != 0u32
+}
+
+// --- Image layouts ---
+
+@derive(Copy, Eq, Show)
+pub enum ImageLayout {
+    Undefined
+    General
+    ColorAttachment
+    DepthAttachment
+    ShaderReadOnly
+    TransferSrc
+    TransferDst
+    PresentSrc
+}
+
+// --- Pass & compiler reflection descriptors ---
+
+/// One declared buffer or image access within a pass.
+@derive(Copy, Eq, Show)
+pub struct ResourceAccess {
+    pub resource_id: u64
+    pub is_image: bool
+    pub queue: QueueKind
+    pub stages: u32
+    pub access: u32
+    pub layout: ImageLayout = .Undefined
+}
+
+/// Bindless shader handle category reflected from a push-constant struct field.
+@derive(Copy, Eq, Show)
+pub enum ShaderHandleKind {
+    Tex2d
+    StorageTex2d
+    SamplerId
+    Slice
+    MutSlice
+}
+
+/// Static compiler-reflected access record for one push-constant handle field in a shader entry point.
+@derive(Copy, Eq, Show)
+pub struct ShaderAccessSummary {
+    pub field_index: u32
+    pub handle_kind: ShaderHandleKind
+    pub reads: bool = false
+    pub writes: bool = false
+    pub atomic: bool = false
+    pub stages: u32 = STAGE_NONE
+    pub dynamic_pool: bool = false
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn ShaderAccessSummary.to_access_mask(s: ShaderAccessSummary) -> u32 {
+    let m: u32 = ACCESS_NONE
+    if s.reads || s.atomic { m = m | ACCESS_SHADER_READ }
+    if s.writes || s.atomic { m = m | ACCESS_SHADER_WRITE }
+    m
+}
+
+/// Synthesized `VK_KHR_synchronization2` memory/buffer/image barrier and optional queue handoff.
+@derive(Copy, Eq, Show)
+pub struct Sync2Barrier {
+    pub resource_id: u64
+    pub is_image: bool
+    pub src_stages: u32
+    pub dst_stages: u32
+    pub src_access: u32
+    pub dst_access: u32
+    pub old_layout: ImageLayout
+    pub new_layout: ImageLayout
+    pub src_queue: QueueKind
+    pub dst_queue: QueueKind
+    pub is_queue_handoff: bool
+}
+
+@derive(Copy, Eq)
+priv struct TrackedResource {
+    priv resource_id: u64
+    priv is_image: bool
+    priv queue: QueueKind
+    priv stages: u32
+    priv access: u32
+    priv layout: ImageLayout
+    priv gen: u64
+}
+
+priv fn hazard_empty_tracked() -> TrackedResource {
+    TrackedResource {
+        resource_id: 0u64
+        is_image: false
+        queue: .Graphics
+        stages: STAGE_NONE
+        access: ACCESS_NONE
+        layout: .Undefined
+        gen: 0u64
+    }
+}
+
+priv fn hazard_empty_barrier() -> Sync2Barrier {
+    Sync2Barrier {
+        resource_id: 0u64
+        is_image: false
+        src_stages: STAGE_NONE
+        dst_stages: STAGE_NONE
+        src_access: ACCESS_NONE
+        dst_access: ACCESS_NONE
+        old_layout: .Undefined
+        new_layout: .Undefined
+        src_queue: .Graphics
+        dst_queue: .Graphics
+        is_queue_handoff: false
+    }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn hazard_hash(resource_id: u64, is_image: bool) -> u64 {
+    let tag: u64 = if is_image { 0x9E37_79B9_7F4A_7C15u64 } else { 0xBF58_476D_1CE4_E5B9u64 }
+    std.hash.mix64(resource_id ^ tag)
+}
+
+/// Preallocated per-frame automatic hazard and image-layout barrier planner.
+/// Only `HazardTracker.new` allocates; all tracking, planning, and draining are zero-alloc.
+pub struct HazardTracker {
+    priv max_resources: u32
+    priv max_barriers: u32
+    priv gen: u64
+    priv state_count: u32
+    priv barrier_count: u32
+    priv states: Vec<TrackedResource>
+    priv table: Vec<u32>
+    priv table_gen: Vec<u64>
+    priv barriers: Vec<Sync2Barrier>
+}
+
+pub fn HazardTracker.new(max_resources: u32, max_barriers: u32) -> HazardTracker {
+    assert max_resources < HAZARD_EMPTY
+    let table_cap = lease_table_cap(max_resources.to_u64())
+    HazardTracker {
+        max_resources
+        max_barriers
+        gen: 1u64
+        state_count: 0u32
+        barrier_count: 0u32
+        states: Vec.filled<TrackedResource>(max_resources.to_u64(), hazard_empty_tracked())
+        table: Vec.filled<u32>(table_cap, HAZARD_EMPTY)
+        table_gen: Vec.filled<u64>(table_cap, 0u64)
+        barriers: Vec.filled<Sync2Barrier>(max_barriers.to_u64(), hazard_empty_barrier())
+    }
+}
+
+/// Resets all tracked resource state and pending barriers for a new frame in O(1) without allocating.
+@budget(max_heap_allocs: 0)
+pub fn HazardTracker.reset_frame(mut h: HazardTracker) {
+    if h.gen == HAZARD_U64_MAX {
+        for g in mut h.table_gen { g = 0u64 }
+        for s in mut h.states {
+            let cur = s
+            s = TrackedResource {
+                resource_id: cur.resource_id
+                is_image: cur.is_image
+                queue: cur.queue
+                stages: cur.stages
+                access: cur.access
+                layout: cur.layout
+                gen: 0u64
+            }
+        }
+        h.gen = 1u64
+    } else {
+        h.gen += 1u64
+    }
+    h.state_count = 0u32
+    h.barrier_count = 0u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hazard_find_slot(h: HazardTracker, resource_id: u64, is_image: bool) -> u32 {
+    let n = h.table.len()
+    if n == 0u64 { return HAZARD_EMPTY }
+    let mask = n - 1u64
+    let start = hazard_hash(resource_id, is_image) & mask
+    let step: u64 = 0u64
+    while step < n {
+        let bucket = (start + step) & mask
+        if h.table_gen[bucket] != h.gen { return HAZARD_EMPTY }
+        let idx = h.table[bucket]
+        if idx == HAZARD_EMPTY { return HAZARD_EMPTY }
+        let st = h.states[idx.to_u64()]
+        if st.gen == h.gen && st.resource_id == resource_id && st.is_image == is_image {
+            return idx
+        }
+        step += 1u64
+    }
+    HAZARD_EMPTY
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hazard_table_insert(mut h: HazardTracker, resource_id: u64, is_image: bool, idx: u32) -> bool {
+    let n = h.table.len()
+    if n == 0u64 { return false }
+    let mask = n - 1u64
+    let start = hazard_hash(resource_id, is_image) & mask
+    let step: u64 = 0u64
+    while step < n {
+        let bucket = (start + step) & mask
+        if h.table_gen[bucket] != h.gen {
+            h.table[bucket] = idx
+            h.table_gen[bucket] = h.gen
+            return true
+        }
+        step += 1u64
+    }
+    false
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn hazard_push_barrier(mut h: HazardTracker, b: Sync2Barrier) -> bool {
+    if h.barrier_count >= h.max_barriers { return false }
+    h.barriers[h.barrier_count.to_u64()] = b
+    h.barrier_count += 1u32
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hazard_track(
+    mut h: HazardTracker,
+    resource_id: u64,
+    is_image: bool,
+    queue: QueueKind,
+    stages: u32,
+    access: u32,
+    layout: ImageLayout,
+) -> bool {
+    let existing = hazard_find_slot(h, resource_id, is_image)
+    if existing == HAZARD_EMPTY {
+        if h.state_count >= h.max_resources { return false }
+        if is_image && !(layout is .Undefined) {
+            if !hazard_push_barrier(mut h, Sync2Barrier {
+                resource_id
+                is_image: true
+                src_stages: STAGE_NONE
+                dst_stages: stages
+                src_access: ACCESS_NONE
+                dst_access: access
+                old_layout: .Undefined
+                new_layout: layout
+                src_queue: queue
+                dst_queue: queue
+                is_queue_handoff: false
+            }) {
+                return false
+            }
+        }
+        let idx = h.state_count
+        h.states[idx.to_u64()] = TrackedResource {
+            resource_id
+            is_image
+            queue
+            stages
+            access
+            layout
+            gen: h.gen
+        }
+        if !hazard_table_insert(mut h, resource_id, is_image, idx) { return false }
+        h.state_count += 1u32
+        return true
+    }
+
+    let prev = h.states[existing.to_u64()]
+    let prev_write = access_is_write(prev.access)
+    let curr_write = access_is_write(access)
+    let layout_change = is_image && prev.layout != layout
+    let queue_handoff = prev.queue != queue
+
+    // Elide redundant Read-After-Read on the same queue and layout; accumulate reader stages.
+    if !prev_write && !curr_write && !layout_change && !queue_handoff {
+        h.states[existing.to_u64()] = TrackedResource {
+            resource_id
+            is_image
+            queue
+            stages: prev.stages | stages
+            access: prev.access | access
+            layout
+            gen: h.gen
+        }
+        return true
+    }
+
+    // RAW, WAR, WAW, layout transition, or cross-queue ownership transfer.
+    let src_access = if prev_write { prev.access } else { ACCESS_NONE }
+    if !hazard_push_barrier(mut h, Sync2Barrier {
+        resource_id
+        is_image
+        src_stages: prev.stages
+        dst_stages: stages
+        src_access
+        dst_access: access
+        old_layout: prev.layout
+        new_layout: layout
+        src_queue: prev.queue
+        dst_queue: queue
+        is_queue_handoff: queue_handoff
+    }) {
+        return false
+    }
+
+    h.states[existing.to_u64()] = TrackedResource {
+        resource_id
+        is_image
+        queue
+        stages
+        access
+        layout
+        gen: h.gen
+    }
+    true
+}
+
+/// Records a buffer access and appends any required `Sync2Barrier` without allocating.
+@inline @budget(max_heap_allocs: 0)
+pub fn HazardTracker.track_buffer(
+    mut h: HazardTracker,
+    resource_id: u64,
+    queue: QueueKind,
+    stages: u32,
+    access: u32,
+) -> bool {
+    hazard_track(mut h, resource_id, false, queue, stages, access, .Undefined)
+}
+
+/// Records an image access and target layout, appending any layout-transition or memory barrier.
+@inline @budget(max_heap_allocs: 0)
+pub fn HazardTracker.track_image(
+    mut h: HazardTracker,
+    resource_id: u64,
+    queue: QueueKind,
+    stages: u32,
+    access: u32,
+    layout: ImageLayout,
+) -> bool {
+    hazard_track(mut h, resource_id, true, queue, stages, access, layout)
+}
+
+/// Plans all synchronization barriers for a slice of `ResourceAccess` entries in one pass.
+@budget(max_heap_allocs: 0)
+pub fn HazardTracker.plan_pass(mut h: HazardTracker, accesses: [ResourceAccess]) -> bool {
+    let i: u64 = 0u64
+    while i < accesses.len() {
+        let a = accesses[i]
+        let ok = if a.is_image {
+            h.track_image(a.resource_id, a.queue, a.stages, a.access, a.layout)
+        } else {
+            h.track_buffer(a.resource_id, a.queue, a.stages, a.access)
+        }
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn HazardTracker.barrier_count(h: HazardTracker) -> u32 { h.barrier_count }
+
+@inline @budget(max_heap_allocs: 0)
+pub fn HazardTracker.tracked_count(h: HazardTracker) -> u32 { h.state_count }
+
+/// Borrows the currently queued `Sync2Barrier` slice (zero allocations).
+@inline @budget(max_heap_allocs: 0)
+pub fn HazardTracker.barriers(h: HazardTracker) -> [Sync2Barrier] {
+    h.barriers.view_of()[0u64..h.barrier_count.to_u64()]
+}
+
+/// Clears pending barriers while keeping tracked resource states intact for subsequent passes.
+@inline @budget(max_heap_allocs: 0)
+pub fn HazardTracker.clear_barriers(mut h: HazardTracker) {
+    h.barrier_count = 0u32
+}
+
+/// Drains pending barriers into caller-supplied `out` slice and resets the pending count to 0.
+/// Returns the number of barriers copied (`min(pending, out.len())`).
+@budget(max_heap_allocs: 0)
+pub fn HazardTracker.drain_barriers(mut h: HazardTracker, mut out: [Sync2Barrier]) -> u32 {
+    let count = std.num.min<u64>(h.barrier_count.to_u64(), out.len())
+    let i: u64 = 0u64
+    while i < count {
+        out[i] = h.barriers[i]
+        i += 1u64
+    }
+    h.barrier_count = 0u32
+    count.to_u32()
+}

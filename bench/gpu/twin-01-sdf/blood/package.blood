@@ -1,0 +1,16 @@
+/// `twin_01_sdf`: Blood + Vulkan 1.3 raymarched SDF + `@grad` analytical-normal twin
+/// matching `bench/gpu/twin-01-sdf/three/index.html` pixel-for-pixel.
+Package {
+    name: "twin_01_sdf"
+    src: "."
+    entry: "twin_01_sdf.main"
+    caps: [.Env, .Fs, .Stdio, .Clock, .Process]
+    deps: [
+        Dep { name: "gpu" },
+        Dep { name: "gpu.vulkan", allow_ffi: true },
+        Dep { name: "image" },
+    ]
+    batches: [
+        Batch { name: "twin_01_sdf", include: ["bench/gpu/twin-01-sdf/blood/*.blood"] }
+    ]
+}

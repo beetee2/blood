@@ -116,7 +116,7 @@ pub enum Command {
     Bench { req: BenchRequest }
     /// `mode` selects full source, one-line signature headers (`--sig`), or `@derive` expansions (`--expanded`).
     Show { names: Vec<str>, mode: ShowMode = ShowMode.Full, all: bool = false, kind: CallersKind = CallersKind.All }
-    Build { entry: str, out: str, target: str = "", dev: bool = false, symbols: bool = false, strip_blame: bool = false, no_fallback: bool = false, kind: blood.drive_core.LinkKind = blood.drive_core.LinkKind.Executable, state_type: Option<str> = Option.None, emit_header: Option<str> = Option.None, emit_ir: bool = false, rt_prefix: str = "", sanitizer: compiler.Sanitizer = compiler.Sanitizer.None, lto: Option<blood.drive_core.LtoMode> = Option.None, pgo: Option<blood.drive_core.PgoMode> = Option.None, opt: Option<blood.drive_core.OptLevel> = Option.None }
+    Build { entry: str, out: str, target: str = "", dev: bool = false, symbols: bool = false, strip_blame: bool = false, no_fallback: bool = false, kind: blood.drive_core.LinkKind = blood.drive_core.LinkKind.Executable, state_type: Option<str> = Option.None, emit_header: Option<str> = Option.None, emit_ir: bool = false, emit_spirv: bool = false, rt_prefix: str = "", sanitizer: compiler.Sanitizer = compiler.Sanitizer.None, lto: Option<blood.drive_core.LtoMode> = Option.None, pgo: Option<blood.drive_core.PgoMode> = Option.None, opt: Option<blood.drive_core.OptLevel> = Option.None }
     Run { target_entry: str = "", dev: bool = true, symbols: bool = false, target: str = "", args: Vec<str> = [] }
     Profile { req: ProfileRequest }
     Pkg { req: PkgRequest, offline: bool = false }
@@ -556,6 +556,7 @@ priv fn parse_verb_operands(kind: CommandVerb, verb: str, split: SplitFlags) -> 
                     if has_staticlib { mode_flags.push("--staticlib") }
                     if mode_flags.len() > 1u64 { fail CliError.UnknownFlag { flag: std.text.join(mode_flags, " with ") } }
                     let emit_val_ir = false
+                    let emit_spirv = false
                     if split.values.lookup("--emit") is Option.Some(emit_kind) {
                         if mode_flags.len() > 0u64 {
                             fail CliError.BadOperand { verb: verb.clone(), arg: "--emit", want: "--emit cannot combine with ${std.text.join(mode_flags, ", ")}", refusal: true }
@@ -568,11 +569,16 @@ priv fn parse_verb_operands(kind: CommandVerb, verb: str, split: SplitFlags) -> 
                             has_staticlib = true
                         } else if emit_kind == "ir" {
                             emit_val_ir = true
+                        } else if emit_kind == "spirv" {
+                            emit_spirv = true
                         } else if emit_kind != "exe" {
-                            fail CliError.BadOperand { verb: verb.clone(), arg: emit_kind, want: "exe, dylib, cdylib, staticlib or ir" }
+                            fail CliError.BadOperand { verb: verb.clone(), arg: emit_kind, want: "exe, dylib, cdylib, staticlib, ir or spirv" }
                         }
                         if emit_val_ir && split.switches.contains("--emit-ir") {
                             fail CliError.BadOperand { verb: verb.clone(), arg: "--emit", want: "--emit=ir cannot combine with --emit-ir", refusal: true }
+                        }
+                        if emit_spirv && out == "" {
+                            fail CliError.BadOperand { verb: verb.clone(), arg: "--emit=spirv", want: "--emit=spirv requires -o OUT.spv", refusal: true }
                         }
                     }
                     if has_staticlib && pgo is Option.Some(pm) && !(pm is blood.drive_core.PgoMode.Off) {
@@ -627,7 +633,7 @@ priv fn parse_verb_operands(kind: CommandVerb, verb: str, split: SplitFlags) -> 
                         }
                     }
                     let link_kind = if has_staticlib { blood.drive_core.LinkKind.StaticLib } else if has_cdylib { blood.drive_core.LinkKind.CDylib } else if has_dylib { blood.drive_core.LinkKind.Dylib } else if has_export_rt { blood.drive_core.LinkKind.HostExport } else { blood.drive_core.LinkKind.Executable }
-                    Command.Build { entry, out, target, dev: dev_mode, symbols, strip_blame, no_fallback, kind: link_kind, state_type: split.values.lookup("--state-type"), emit_header, emit_ir, rt_prefix: blood.drive_core.rt_prefix_effective(rt_prefix), sanitizer, lto, pgo, opt }
+                    Command.Build { entry, out, target, dev: dev_mode, symbols, strip_blame, no_fallback, kind: link_kind, state_type: split.values.lookup("--state-type"), emit_header, emit_ir, emit_spirv, rt_prefix: blood.drive_core.rt_prefix_effective(rt_prefix), sanitizer, lto, pgo, opt }
                 }
             }
         }

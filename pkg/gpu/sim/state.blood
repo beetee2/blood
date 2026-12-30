@@ -4,32 +4,27 @@ namespace gpu
 priv const SIM_U64_MAX: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
 priv const SIM_PAYLOAD_MASK: u64 = 0x7FFF_FFFF_FFFF_FFFFu64
 
-/// Reserved top bit distinguishing `Gpu.Sim` issuers and handles from future native backend IDs
-/// (native backends reserve bit 63 = 0).
-pub const SIM_ISSUER_TAG: u64 = 0x8000_0000_0000_0000u64
+/// Reserved top bit distinguishing `Gpu.Sim` handles from native hardware backend handles
+/// (native backends reserve bit 63 = 0; `SIM_ISSUER_TAG` lives in `driver_token.blood`).
 pub const SIM_HANDLE_TAG: u64 = 0x8000_0000_0000_0000u64
 
 /// Default per-allocation cap in `Gpu.Sim` (64 MiB) so huge test requests return `OutOfMemory`.
 pub const SIM_DEFAULT_MAX_ALLOC: u64 = 64u64 * 1024u64 * 1024u64
 
-/// Minimum byte alignment for `BUF_UNIFORM` bindings (WebGPU default).
-pub const WEBGPU_UNIFORM_OFFSET_ALIGN: u64 = 256u64
-/// Minimum byte alignment for `BUF_STORAGE` bindings (WebGPU default).
-pub const WEBGPU_STORAGE_OFFSET_ALIGN: u64 = 256u64
+priv const SIM_BDA_BASE: u64 = 0x0000_1000_0000_0000u64
+priv const SIM_BDA_ALIGN: u64 = 256u64
 
 priv const ENC_OPEN: u8 = 1u8
 priv const ENC_COMPUTE: u8 = 2u8
 priv const ENC_RENDER: u8 = 3u8
 priv const ENC_FINISHED: u8 = 4u8
 
-priv const BIND_BUF: u8 = 1u8
-priv const BIND_TEX: u8 = 2u8
-
 /// Operations that `SimGpuTape.inject_fault` can make fail deterministically.
 @derive(Copy, Eq, Show)
 pub enum SimFaultKind {
     CreateBuffer
     CreateTexture
+    CreateSampler
     CompileShader
     CreatePipeline
     BeginEncoder
@@ -41,7 +36,7 @@ pub enum SimFaultKind {
 
 /// Canonical trace record appended by `Gpu.Sim` for resource lifecycle ops, submitted commands,
 /// fences, and device loss. Note: `ClearColor` / `LoadOp` / `StoreOp` are validated on
-/// `begin_render`, not rasterized into texture bytes; bind-group builder and encoder-state setters
+/// `begin_render`/`begin_render_depth`, not rasterized into texture bytes; encoder-state setters
 /// are validated in place and do not emit separate trace rows.
 @derive(Copy, Eq, Show)
 pub enum SimOp {
@@ -51,6 +46,8 @@ pub enum SimOp {
     ReadBuffer { id: u64, offset: u64, len: u64 }
     CreateTexture { id: u64, width: u32, height: u32, format: TextureFormat }
     DestroyTexture { id: u64 }
+    CreateSampler { id: u64, slot: u32 }
+    DestroySampler { id: u64 }
     CompileShader { id: u64, format: ShaderFormat, len: u64 }
     DestroyShader { id: u64 }
     CreateComputePipeline { id: u64 }
@@ -61,8 +58,12 @@ pub enum SimOp {
     CopyBufToTex { src: u64, dst: u64, width: u32, height: u32 }
     CopyTexToBuf { src: u64, dst: u64, width: u32, height: u32 }
     Dispatch { x: u32, y: u32, z: u32 }
+    DispatchIndirect { indirect: u64, offset: u64 }
     Draw { vertices: u32, instances: u32 }
     DrawIndexed { indices: u32, instances: u32 }
+    DrawIndirect { indirect: u64, draw_count: u32 }
+    DrawIndexedIndirect { indirect: u64, draw_count: u32 }
+    DrawIndexedIndirectCount { indirect: u64, count_buf: u64, max_draw_count: u32 }
     Submit { fence: Fence }
     CompleteFence { fence: Fence }
     DeviceLost { device_gen: u64 }
@@ -88,6 +89,7 @@ priv struct SimBuf {
     priv id: u64
     priv device_gen: u64
     priv desc: BufferDesc
+    priv device_addr: u64
     priv data: Vec<u8>
 }
 
@@ -95,6 +97,8 @@ priv struct SimTex {
     priv id: u64
     priv device_gen: u64
     priv desc: TextureDesc
+    priv sampled_slot: u32
+    priv storage_slot: u32
     priv data: Vec<u8>
 }
 
@@ -105,23 +109,17 @@ priv struct SimObj {
 }
 
 @derive(Copy, Eq)
+priv struct SimComputePipe {
+    priv id: u64
+    priv device_gen: u64
+    priv push_bytes: u32
+}
+
+@derive(Copy, Eq)
 priv struct SimRenderPipe {
     priv id: u64
     priv device_gen: u64
     priv desc: RenderPipelineDesc
-}
-
-@derive(Copy, Eq)
-priv struct SimBindEntry {
-    priv binding: u32
-    priv kind: u8
-    priv res_id: u64
-}
-
-priv struct SimBindSet {
-    priv id: u64
-    priv device_gen: u64
-    priv entries: Vec<SimBindEntry>
 }
 
 @derive(Copy, Eq)
@@ -136,8 +134,12 @@ priv enum SimCmd {
     CopyBufToTex { src: u64, src_off: u64, dst: u64, width: u32, height: u32, bpp: u32, src_bpr: u64 }
     CopyTexToBuf { src: u64, dst: u64, dst_off: u64, width: u32, height: u32, bpp: u32, dst_bpr: u64 }
     Dispatch { x: u32, y: u32, z: u32 }
+    DispatchIndirect { indirect: u64, offset: u64 }
     Draw { vertices: u32, instances: u32 }
     DrawIndexed { indices: u32, instances: u32 }
+    DrawIndirect { indirect: u64, offset: u64, draw_count: u32, stride: u32 }
+    DrawIndexedIndirect { indirect: u64, offset: u64, draw_count: u32, stride: u32 }
+    DrawIndexedIndirectCount { indirect: u64, offset: u64, count_buf: u64, count_offset: u64, max_draw_count: u32, stride: u32 }
 }
 
 priv struct SimDepList {
@@ -148,8 +150,10 @@ priv struct SimDepList {
 priv struct SimEncoder {
     priv id: u64
     priv device_gen: u64
+    priv queue: QueueKind
     priv state: u8
     priv has_pipe: bool
+    priv pipe_push_bytes: u32
     priv render_stride: u32
     priv has_index: bool
     priv index_elem_bytes: u64
@@ -159,12 +163,13 @@ priv struct SimEncoder {
     priv render_target_h: u32
     priv render_target_fmt: TextureFormat
     priv render_target_samples: u32
+    priv render_depth_id: u64
+    priv render_depth_fmt: Option<TextureFormat>
     priv vbs: Vec<SimVbSlot>
     priv dep_bufs: SimDepList
     priv dep_texs: SimDepList
     priv dep_cpipes: SimDepList
     priv dep_rpipes: SimDepList
-    priv dep_groups: SimDepList
     priv cmds: Vec<SimCmd>
 }
 
@@ -174,22 +179,25 @@ priv struct SimState {
     priv lost: bool
     priv auto_complete: bool
     priv max_alloc_bytes: u64
+    priv caps: DeviceCaps
     priv next_id: u64
     priv next_serial: u64
+    priv next_bda: u64
+    priv next_sampled_slot: u32
+    priv next_storage_slot: u32
+    priv next_sampler_slot: u32
     priv buffers: Vec<SimBuf>
     priv textures: Vec<SimTex>
     priv buf_index: Map<u64, u64>
     priv tex_index: Map<u64, u64>
+    priv samplers: Vec<SimObj>
+    priv sampler_index: Map<u64, u64>
     priv shaders: Vec<SimObj>
     priv shader_index: Map<u64, u64>
-    priv compute_pipes: Vec<SimObj>
+    priv compute_pipes: Vec<SimComputePipe>
     priv cpipe_index: Map<u64, u64>
     priv render_pipes: Vec<SimRenderPipe>
     priv rpipe_index: Map<u64, u64>
-    priv bind_builders: Vec<SimBindSet>
-    priv bind_builder_index: Map<u64, u64>
-    priv bind_groups: Vec<SimBindSet>
-    priv bind_group_index: Map<u64, u64>
     priv encoders: Vec<SimEncoder>
     priv enc_index: Map<u64, u64>
     priv fences: Vec<SimFence>
@@ -197,6 +205,7 @@ priv struct SimState {
     priv pending_fence_count: u64
     priv faults: Vec<SimFault>
     priv ops: Vec<SimOp>
+    priv last_stats: PassStats
 }
 
 /// Mints a unique non-zero 63-bit issuer ID tagged with `SIM_ISSUER_TAG` (bit 63).
@@ -216,22 +225,25 @@ priv fn sim_state_new() -> SimState {
         lost: false
         auto_complete: true
         max_alloc_bytes: SIM_DEFAULT_MAX_ALLOC
+        caps: DeviceCaps {}
         next_id: 1u64
         next_serial: 1u64
+        next_bda: SIM_BDA_BASE
+        next_sampled_slot: 1u32
+        next_storage_slot: 1u32
+        next_sampler_slot: 1u32
         buffers: []
         textures: []
         buf_index: Map.new()
         tex_index: Map.new()
+        samplers: []
+        sampler_index: Map.new()
         shaders: []
         shader_index: Map.new()
         compute_pipes: []
         cpipe_index: Map.new()
         render_pipes: []
         rpipe_index: Map.new()
-        bind_builders: []
-        bind_builder_index: Map.new()
-        bind_groups: []
-        bind_group_index: Map.new()
         encoders: []
         enc_index: Map.new()
         fences: []
@@ -239,6 +251,7 @@ priv fn sim_state_new() -> SimState {
         pending_fence_count: 0u64
         faults: []
         ops: []
+        last_stats: PassStats {}
     }
 }
 
@@ -257,6 +270,22 @@ priv fn sim_alloc_id(mut st: SimState) -> Option<u64> {
     let local = st.next_id
     st.next_id = local + 1u64
     .Some(SIM_HANDLE_TAG | local)
+}
+
+/// Allocates a realistic non-zero, 256-byte-aligned synthetic GPU virtual address for BDA slices.
+priv fn sim_alloc_bda(mut st: SimState, size: u64) -> Option<u64> {
+    let span = align_up_u64(size, SIM_BDA_ALIGN)?
+    if st.next_bda > SIM_U64_MAX - span { return .None }
+    let addr = st.next_bda
+    st.next_bda = addr + span
+    .Some(addr)
+}
+
+priv fn sim_alloc_slot(mut counter: u32) -> Option<u32> {
+    if counter == INVALID_BINDLESS_SLOT { return .None }
+    let s = counter
+    counter = s + 1u32
+    .Some(s)
 }
 
 priv fn sim_owns(issuer: u64, raw: u64, expected_issuer: u64) -> bool {
@@ -313,15 +342,6 @@ priv fn sim_vb_size(vbs: [SimVbSlot], slot: u32) -> Option<u64> {
     .None
 }
 
-priv fn sim_record_group_deps(st: SimState, gi: u64, mut e: SimEncoder) {
-    let entries = st.bind_groups[gi].entries.view_of()
-    for i in 0..entries.len() {
-        let entry = entries[i]
-        if entry.kind == BIND_BUF { sim_push_unique(mut e.dep_bufs, entry.res_id) }
-        else { sim_push_unique(mut e.dep_texs, entry.res_id) }
-    }
-}
-
 priv trait SimIndexed {
     fn sim_id(x: Self) -> u64
     fn sim_gen(x: Self) -> u64
@@ -329,7 +349,7 @@ priv trait SimIndexed {
 impl SimIndexed for SimBuf { fn sim_id(x: SimBuf) -> u64 { x.id } fn sim_gen(x: SimBuf) -> u64 { x.device_gen } }
 impl SimIndexed for SimTex { fn sim_id(x: SimTex) -> u64 { x.id } fn sim_gen(x: SimTex) -> u64 { x.device_gen } }
 impl SimIndexed for SimObj { fn sim_id(x: SimObj) -> u64 { x.id } fn sim_gen(x: SimObj) -> u64 { x.device_gen } }
-impl SimIndexed for SimBindSet { fn sim_id(x: SimBindSet) -> u64 { x.id } fn sim_gen(x: SimBindSet) -> u64 { x.device_gen } }
+impl SimIndexed for SimComputePipe { fn sim_id(x: SimComputePipe) -> u64 { x.id } fn sim_gen(x: SimComputePipe) -> u64 { x.device_gen } }
 impl SimIndexed for SimEncoder { fn sim_id(x: SimEncoder) -> u64 { x.id } fn sim_gen(x: SimEncoder) -> u64 { x.device_gen } }
 impl SimIndexed for SimRenderPipe { fn sim_id(x: SimRenderPipe) -> u64 { x.id } fn sim_gen(x: SimRenderPipe) -> u64 { x.device_gen } }
 
@@ -364,9 +384,9 @@ priv fn sim_find_buf(st: SimState, id: u64) -> Option<u64> { sim_find_indexed(st
 priv fn sim_find_tex(st: SimState, id: u64) -> Option<u64> { sim_find_indexed(st.textures.view_of(), st.tex_index, id, st.device_gen) }
 priv fn sim_has_obj_idx(st: SimState, xs: [SimObj], index: Map<u64, u64>, id: u64) -> bool { sim_find_indexed(xs, index, id, st.device_gen) is .Some(_) }
 priv fn sim_remove_obj_idx(mut xs: Vec<SimObj>, mut index: Map<u64, u64>, id: u64) -> bool { sim_remove_indexed(mut xs, mut index, id) }
+priv fn sim_find_cpipe(st: SimState, id: u64) -> Option<u64> { sim_find_indexed(st.compute_pipes.view_of(), st.cpipe_index, id, st.device_gen) }
+priv fn sim_remove_cpipe(mut st: SimState, id: u64) -> bool { sim_remove_indexed(mut st.compute_pipes, mut st.cpipe_index, id) }
 priv fn sim_find_rpipe(st: SimState, id: u64) -> Option<u64> { sim_find_indexed(st.render_pipes.view_of(), st.rpipe_index, id, st.device_gen) }
-priv fn sim_find_bind_set(st: SimState, xs: Vec<SimBindSet>, index: Map<u64, u64>, id: u64) -> Option<u64> { sim_find_indexed(xs.view_of(), index, id, st.device_gen) }
-priv fn sim_remove_bind_set(mut xs: Vec<SimBindSet>, mut index: Map<u64, u64>, id: u64) { let _ = sim_remove_indexed(mut xs, mut index, id) }
 
 priv fn sim_find_enc(st: SimState, id: u64, expect_state: u8) -> Option<u64> {
     let .Some(i) = sim_find_indexed(st.encoders.view_of(), st.enc_index, id, st.device_gen) else { return .None }
@@ -378,28 +398,20 @@ priv fn sim_remove_buf(mut st: SimState, id: u64) -> bool { sim_remove_indexed(m
 priv fn sim_remove_tex(mut st: SimState, id: u64) -> bool { sim_remove_indexed(mut st.textures, mut st.tex_index, id) }
 priv fn sim_remove_rpipe(mut st: SimState, id: u64) -> bool { sim_remove_indexed(mut st.render_pipes, mut st.rpipe_index, id) }
 
-priv fn sim_entries_alive(st: SimState, entries: [SimBindEntry]) -> bool {
-    for i in 0..entries.len() {
-        let e = entries[i]
-        if e.kind == BIND_BUF {
-            if sim_find_buf(st, e.res_id) is .None { return false }
-        } else if sim_find_tex(st, e.res_id) is .None {
-            return false
-        }
-    }
-    true
+priv fn sim_indirect_span_ok(offset: u64, count: u32, stride: u32, total: u64) -> bool {
+    if count == 0u32 { return offset <= total }
+    let c = count.to_u64()
+    let s = stride.to_u64()
+    if s > 0u64 && c > SIM_U64_MAX / s { return false }
+    sim_range_ok(offset, c * s, total)
 }
 
 priv fn sim_validate_encoder_deps(st: SimState, ei: u64) -> bool {
     let e = st.encoders[ei]
     for i in 0..e.dep_bufs.items.len() { if sim_find_buf(st, e.dep_bufs.items[i]) is .None { return false } }
     for i in 0..e.dep_texs.items.len() { if sim_find_tex(st, e.dep_texs.items[i]) is .None { return false } }
-    for i in 0..e.dep_cpipes.items.len() { if !sim_has_obj_idx(st, st.compute_pipes.view_of(), st.cpipe_index, e.dep_cpipes.items[i]) { return false } }
+    for i in 0..e.dep_cpipes.items.len() { if sim_find_cpipe(st, e.dep_cpipes.items[i]) is .None { return false } }
     for i in 0..e.dep_rpipes.items.len() { if sim_find_rpipe(st, e.dep_rpipes.items[i]) is .None { return false } }
-    for i in 0..e.dep_groups.items.len() {
-        let .Some(gi) = sim_find_bind_set(st, st.bind_groups, st.bind_group_index, e.dep_groups.items[i]) else { return false }
-        if !sim_entries_alive(st, st.bind_groups[gi].entries.view_of()) { return false }
-    }
     for i in 0..e.cmds.len() {
         if !sim_validate_cmd(st, e.cmds[i]) { return false }
     }
@@ -432,11 +444,29 @@ priv fn sim_validate_cmd(st: SimState, cmd: SimCmd) -> bool {
                 && sim_range_ok(dst_off, 0u64, st.buffers[di].desc.size)
                 && plane_fits(st.buffers[di].desc.size - dst_off, dst_bpr, row, height)
         }
+        .DispatchIndirect { indirect, offset } => {
+            let .Some(bi) = sim_find_buf(st, indirect) else { return false }
+            sim_range_ok(offset, 12u64, st.buffers[bi].desc.size)
+        }
+        .DrawIndirect { indirect, offset, draw_count, stride } => {
+            let .Some(bi) = sim_find_buf(st, indirect) else { return false }
+            sim_indirect_span_ok(offset, draw_count, stride, st.buffers[bi].desc.size)
+        }
+        .DrawIndexedIndirect { indirect, offset, draw_count, stride } => {
+            let .Some(bi) = sim_find_buf(st, indirect) else { return false }
+            sim_indirect_span_ok(offset, draw_count, stride, st.buffers[bi].desc.size)
+        }
+        .DrawIndexedIndirectCount { indirect, offset, count_buf, count_offset, max_draw_count, stride } => {
+            let .Some(bi) = sim_find_buf(st, indirect) else { return false }
+            let .Some(ci) = sim_find_buf(st, count_buf) else { return false }
+            sim_indirect_span_ok(offset, max_draw_count, stride, st.buffers[bi].desc.size)
+                && sim_range_ok(count_offset, 4u64, st.buffers[ci].desc.size)
+        }
         .Dispatch { .. } | .Draw { .. } | .DrawIndexed { .. } => true
     }
 }
 
-priv fn sim_apply_cmd(mut st: SimState, cmd: SimCmd) {
+priv fn sim_apply_cmd(mut st: SimState, cmd: SimCmd, mut stats: PassStats) {
     match cmd {
         .CopyBuffer { src, src_off, dst, dst_off, len } => {
             let .Some(si) = sim_find_buf(st, src) else { return }
@@ -445,6 +475,7 @@ priv fn sim_apply_cmd(mut st: SimState, cmd: SimCmd) {
                 let tmp: Vec<u8> = std.slice.to_vec(st.buffers[si].data.view_of()[src_off..src_off + len])
                 let _ = std.slice.copy_bytes(mut st.buffers[di].data[dst_off..dst_off + len], tmp.view_of())
             }
+            stats.gpu_ns += 100u64
             st.ops.push(.CopyBuffer { src, dst, len })
         }
         .CopyBufToTex { src, src_off, dst, width, height, bpp, src_bpr } => {
@@ -453,6 +484,7 @@ priv fn sim_apply_cmd(mut st: SimState, cmd: SimCmd) {
             let row = width.to_u64() * bpp.to_u64()
             let src_len = st.buffers[si].data.len()
             let _ = copy_rows(mut st.textures[ti].data, row, st.buffers[si].data.view_of()[src_off..src_len], src_bpr, row, height)
+            stats.gpu_ns += 250u64
             st.ops.push(.CopyBufToTex { src, dst, width, height })
         }
         .CopyTexToBuf { src, dst, dst_off, width, height, bpp, dst_bpr } => {
@@ -461,10 +493,53 @@ priv fn sim_apply_cmd(mut st: SimState, cmd: SimCmd) {
             let row = width.to_u64() * bpp.to_u64()
             let dst_len = st.buffers[di].data.len()
             let _ = copy_rows(mut st.buffers[di].data[dst_off..dst_len], dst_bpr, st.textures[ti].data.view_of(), row, row, height)
+            stats.gpu_ns += 250u64
             st.ops.push(.CopyTexToBuf { src, dst, width, height })
         }
-        .Dispatch { x, y, z } => st.ops.push(.Dispatch { x, y, z })
-        .Draw { vertices, instances } => st.ops.push(.Draw { vertices, instances })
-        .DrawIndexed { indices, instances } => st.ops.push(.DrawIndexed { indices, instances })
+        .Dispatch { x, y, z } => {
+            let groups = x.to_u64() * y.to_u64() * z.to_u64()
+            stats.compute_invocations += groups
+            stats.gpu_ns += 500u64
+            st.ops.push(.Dispatch { x, y, z })
+        }
+        .DispatchIndirect { indirect, offset } => {
+            stats.compute_invocations += 1u64
+            stats.gpu_ns += 500u64
+            st.ops.push(.DispatchIndirect { indirect, offset })
+        }
+        .Draw { vertices, instances } => {
+            let v = vertices.to_u64() * instances.to_u64()
+            let prims = v / 3u64
+            stats.input_vertices += v
+            stats.vertex_invocations += v
+            stats.input_primitives += prims
+            stats.clipping_invocations += prims
+            stats.clipping_primitives += prims
+            stats.gpu_ns += 500u64
+            st.ops.push(.Draw { vertices, instances })
+        }
+        .DrawIndexed { indices, instances } => {
+            let v = indices.to_u64() * instances.to_u64()
+            let prims = v / 3u64
+            stats.input_vertices += v
+            stats.vertex_invocations += v
+            stats.input_primitives += prims
+            stats.clipping_invocations += prims
+            stats.clipping_primitives += prims
+            stats.gpu_ns += 500u64
+            st.ops.push(.DrawIndexed { indices, instances })
+        }
+        .DrawIndirect { indirect, draw_count, .. } => {
+            stats.gpu_ns += 500u64 * std.num.max<u64>(1u64, draw_count.to_u64())
+            st.ops.push(.DrawIndirect { indirect, draw_count })
+        }
+        .DrawIndexedIndirect { indirect, draw_count, .. } => {
+            stats.gpu_ns += 500u64 * std.num.max<u64>(1u64, draw_count.to_u64())
+            st.ops.push(.DrawIndexedIndirect { indirect, draw_count })
+        }
+        .DrawIndexedIndirectCount { indirect, count_buf, max_draw_count, .. } => {
+            stats.gpu_ns += 500u64
+            st.ops.push(.DrawIndexedIndirectCount { indirect, count_buf, max_draw_count })
+        }
     }
 }

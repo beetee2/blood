@@ -21,7 +21,65 @@ pub struct DefAttr { owner: std.meta.Def, args: Vec<std.meta.AttrArg> }
 pub struct TypeBound { target: std.meta.Def, args: Vec<std.meta.Ty> }
 /// `linear` is `<linear T>`: the parameter may stand for a linear type, so the body cannot discard a `T`.
 pub struct TypeParam { bounds: Vec<TypeBound>, linear: bool = false, default: Option<std.meta.Ty> = Option<std.meta.Ty>.None }
-pub struct Param { binder: std.meta.Binder, attrs: Vec<DefAttr>, default: Option<std.meta.Expr> = Option<std.meta.Expr>.None }
+/// GPU shader entry-point stage (`@vertex`, `@fragment`, `@compute(X, Y, Z)`).
+@derive(Eq, Copy)
+pub enum ShaderStage {
+    Vertex
+    Fragment
+    Compute { x: u32, y: u32, z: u32 }
+}
+
+/// Analytical forward-mode differentiation mode (`@grad`, `@jacobian`).
+@derive(Eq, Copy)
+pub enum ShaderDiff { Grad, Jacobian }
+
+/// Built-in shader variable binding (`@builtin(...)`) on a parameter or struct field.
+@derive(Eq, Copy)
+pub enum ShaderBuiltin {
+    GlobalId
+    LocalId
+    WorkgroupId
+    VertexId
+    InstanceId
+    FragCoord
+    ClipPos
+}
+
+/// Shader interface binding on a parameter or struct field (`@builtin(...)` or `@location(N)`).
+@derive(Eq, Copy)
+pub enum ShaderBinding {
+    Builtin { kind: ShaderBuiltin }
+    Location { index: u32 }
+}
+
+/// Parse a `@builtin(...)` identifier into a `ShaderBuiltin`.
+pub fn shader_builtin_from_name(name: str) -> Option<ShaderBuiltin> {
+    match name {
+        "global_id" => Option.Some(ShaderBuiltin.GlobalId)
+        "local_id" => Option.Some(ShaderBuiltin.LocalId)
+        "workgroup_id" => Option.Some(ShaderBuiltin.WorkgroupId)
+        "vertex_id" => Option.Some(ShaderBuiltin.VertexId)
+        "instance_id" => Option.Some(ShaderBuiltin.InstanceId)
+        "frag_coord" => Option.Some(ShaderBuiltin.FragCoord)
+        "clip_pos" => Option.Some(ShaderBuiltin.ClipPos)
+        _ => Option.None
+    }
+}
+
+/// Canonical source spelling of a `ShaderBuiltin`.
+pub fn shader_builtin_name(b: ShaderBuiltin) -> str {
+    match b {
+        ShaderBuiltin.GlobalId => "global_id"
+        ShaderBuiltin.LocalId => "local_id"
+        ShaderBuiltin.WorkgroupId => "workgroup_id"
+        ShaderBuiltin.VertexId => "vertex_id"
+        ShaderBuiltin.InstanceId => "instance_id"
+        ShaderBuiltin.FragCoord => "frag_coord"
+        ShaderBuiltin.ClipPos => "clip_pos"
+    }
+}
+
+pub struct Param { binder: std.meta.Binder, attrs: Vec<DefAttr>, default: Option<std.meta.Expr> = Option<std.meta.Expr>.None, shader_binding: Option<ShaderBinding> = Option<ShaderBinding>.None }
 pub struct DefField {
     name: str
     ty: std.meta.Ty
@@ -31,6 +89,8 @@ pub struct DefField {
     default: Option<std.meta.Expr>
     /// A struct field's written `@align(N)`, a power of two; 0 when none is written.
     align: u32 = 0
+    /// Optional shader binding (`@builtin(...)` or `@location(N)`) on a struct field.
+    shader_binding: Option<ShaderBinding> = Option<ShaderBinding>.None
 }
 pub struct DefVariant { name: str, private: bool, fields: Vec<DefField>, attrs: Vec<DefAttr> }
 @derive(Copy)
@@ -81,6 +141,10 @@ pub struct DefFn {
     interpolator: bool = false
     /// `@target_feature(x86: "...")`: optional CPU feature bits (`compiler.TARGET_FEATURE_WORDS`, `0` when absent). Realm-gated to std/compiler; omitted from interface projection.
     target_features: u16 = 0u16
+    /// `@vertex`, `@fragment`, or `@compute(X, Y, Z)` GPU shader entry-point stage.
+    shader_stage: Option<ShaderStage> = Option<ShaderStage>.None
+    /// `@grad` or `@jacobian` forward-mode analytical differentiation marker.
+    shader_diff: Option<ShaderDiff> = Option<ShaderDiff>.None
 }
 
 /// One `@target(os = ..)` word and the bit it sets in `DefOpSig.target_mask`, keyed by `std.os.Os`.

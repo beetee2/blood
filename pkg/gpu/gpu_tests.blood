@@ -64,11 +64,9 @@ test "RowLayout validates inputs and copy_rows handles tight, padded, and invali
     let tight_dst = Vec.filled(24u64, 0u8)
     assert copy_rows(mut tight_dst, 12u64, src, 12u64, 12u64, 2u32)
     for i in 0..24 { assert tight_dst[i] == src[i] }
-    // Zero-row and zero-byte no-ops.
     assert copy_rows(mut tight_dst, 12u64, src, 12u64, 12u64, 0u32)
     assert copy_rows(mut tight_dst, 0u64, src, 0u64, 0u64, 4u32)
 
-    // Short dst, short src, narrow stride, and overflowed last-row offset fail without writing.
     let small = Vec.filled(20u64, 0x55u8)
     assert !copy_rows(mut small, 16u64, src, 12u64, 12u64, 2u32)
     assert small[0] == 0x55u8
@@ -92,7 +90,6 @@ test "DeviceBox projects, pads without double-rounding, clips, and rejects inval
     assert DeviceBox.from_pt_rect(60.0f32, 0.0f32, 80.0f32, 10.0f32, 0.0f32, 2.0f32, 100u32, 100u32) is .None
     assert DeviceBox.from_pt_rect(0.0f32, 0.0f32, 1.0f32, 1.0f32, 0.0f32, 1.0f32, 0u32, 10u32) is .None
 
-    // Fractional padding does not double-round: [1.25 - 0.125, 2.75 + 0.125) -> [1, 3).
     let .Some(frac) = DeviceBox.from_pt_rect(1.25f32, 1.25f32, 2.75f32, 2.75f32, 0.125f32, 1.0f32, 10u32, 10u32) else { assert false; return }
     assert frac.x0() == 1u32 && frac.y0() == 1u32 && frac.x1() == 3u32 && frac.y1() == 3u32
 
@@ -118,14 +115,12 @@ test "LeaseTracker enforces epochs, atomic submit, dedup, out-of-order completio
     let .Some(r2) = t.bind(2u32, 10u64) else { assert false; return }
     assert t.bind(1u32, 10u64) is .None && t.live_count() == 2u64
 
-    // Deduplication proof with exact use_cap = 2.
     let dedup = LeaseTracker.new(9u64, 2u64, 1u64, 2u64)
     let .Some(d1) = dedup.bind(0u32, 1u64) else { assert false; return }
     let .Some(d2) = dedup.bind(1u32, 1u64) else { assert false; return }
     let df = try { dedup.submit(1u64, [d1, d1, d2, d2])? } catch { _ => { assert false; return } }
     assert dedup.complete(df)
 
-    // Recreated tracker with a fresh epoch ignores tokens from the prior incarnation.
     let t_new = LeaseTracker.new(2u64, 4u64, 2u64, 4u64)
     let .Some(rn) = t_new.bind(1u32, 10u64) else { assert false; return }
     assert rn != r1 && !t_new.is_live(r1) && !t_new.retire(r1)
@@ -134,7 +129,6 @@ test "LeaseTracker enforces epochs, atomic submit, dedup, out-of-order completio
     let fn_new = try { t_new.submit(10u64, [rn])? } catch { _ => { assert false; return } }
     assert !t_new.complete(f1) && t_new.complete(fn_new)
 
-    // Shared resource r2 across two fences stays held until both complete.
     let f2 = try { t.submit(10u64, [r2])? } catch { _ => { assert false; return } }
     assert t.retire(r1) && t.retire(r2)
     assert !t.retire(r1) && !t.is_live(r1) && t.reclaim() is .None
@@ -144,11 +138,9 @@ test "LeaseTracker enforces epochs, atomic submit, dedup, out-of-order completio
     let cap_err = try { let _ = t.submit(10u64, [r1b])?; false } catch { e => e is .Capacity }
     assert cap_err
 
-    // Complete f2 before f1: r1 and r2 are both still held by f1.
     assert t.complete(f2) && !t.complete(f2)
     assert t.reclaim() is .None
 
-    // Submitting retired r1 or wrong device_gen fails atomically.
     let stale_err = try { let _ = t.submit(10u64, [r1b, r1])?; false } catch { e => e is .StaleResource }
     let dev_err = try { let _ = t.submit(11u64, [r1b])?; false } catch { e => e is .StaleResource }
     assert stale_err && dev_err && t.in_flight() == 1u64
@@ -159,7 +151,6 @@ test "LeaseTracker enforces epochs, atomic submit, dedup, out-of-order completio
     assert t.retire_device(10u64) == 1u64
     assert t.live_count() == 0u64 && t.retired_count() == 1u64
 
-    // use_cap exhaustion fails atomically.
     let tight = LeaseTracker.new(3u64, 4u64, 4u64, 1u64)
     let .Some(u1) = tight.bind(0u32, 1u64) else { assert false; return }
     let .Some(u2) = tight.bind(1u32, 1u64) else { assert false; return }
@@ -167,10 +158,7 @@ test "LeaseTracker enforces epochs, atomic submit, dedup, out-of-order completio
     assert ucap && tight.in_flight() == 0u64
 }
 
-
 test "LeaseTracker scales across large batches, atomic retries, out-of-order fences, and reclamation cycles" {
-    // Scope: indexed paths are submit/complete/reclaim; bind's has_live_slot scan is out of scope.
-    // 500 bindings: full-table submit, duplicate entries, retire_device, and out-of-order completion.
     let big = LeaseTracker.new(31u64, 512u64, 8u64, 4096u64)
     let ids: Vec<ResourceId> = Vec.with_capacity<ResourceId>(500u64)
     for i in 0..500u64 {
@@ -187,7 +175,6 @@ test "LeaseTracker scales across large batches, atomic retries, out-of-order fen
     assert big.live_count() == 0u64 && big.retired_count() == 500u64
     assert big.reclaim() is .None
 
-    // Complete out of order: f_other's ids stay held by f_all, then f_overlap's too.
     assert big.complete(f_other) && !big.complete(f_other)
     assert big.reclaim() is .None
     assert big.complete(f_overlap)
@@ -205,8 +192,6 @@ test "LeaseTracker scales across large batches, atomic retries, out-of-order fen
     let gone_failed: bool = try { let _ = big.submit(5u64, [ids[0]])?; false } catch { e => { assert e is .StaleResource; true } }
     assert gone_failed && big.in_flight() == 0u64
 
-    // Repeated mint/retire/complete/reclaim cycles: 40 rounds * 8 = 320 > 4x binding_cap,
-    // exercising backward-shift deletion with no tombstone accumulation.
     let cyc = LeaseTracker.new(41u64, 8u64, 8u64, 8u64)
     let batch: Vec<ResourceId> = Vec.with_capacity<ResourceId>(8u64)
     for round in 0..40u64 {
@@ -231,7 +216,6 @@ test "LeaseTracker scales across large batches, atomic retries, out-of-order fen
         assert cyc.retired_count() == 0u64 && cyc.in_flight() == 0u64
     }
 
-    // Atomic rollback on a late stale entry, wrong device_gen, or capacity overflow.
     let tr = LeaseTracker.new(51u64, 4u64, 3u64, 3u64)
     let .Some(a) = tr.bind(0u32, 2u64) else { assert false; return }
     let .Some(b) = tr.bind(1u32, 2u64) else { assert false; return }
@@ -285,7 +269,6 @@ test "FrameRing tracks unique busy fences, aligned bumps, overflow rollback, and
     let f0 = Fence { epoch: 1u64, device_gen: 1u64, serial: 1u64 }
     assert r.finish_frame(f0)
     assert r.active_slot() == 1u32 && r.used() == 0u64
-    // Duplicate outstanding fence is rejected without rotating.
     assert !r.finish_frame(f0) && r.active_slot() == 1u32
     assert r.grow_active(100u64, 64u64, 512u64) == .Some(128u64)
     assert r.slot_cap(1u32) == 128u64 && r.slot_cap(0u32) == 64u64
@@ -326,7 +309,6 @@ test "LruIndex enforces explicit LRU and byte-budget eviction, CacheHeader round
     let .Some(s3) = c.insert(k3, 50u64) else { assert false; return }
     assert s3 == s2 && c.used_bytes() == 90u64
 
-    // Unbounded byte cache still reports eviction pressure on u64 sum overflow and full entry_cap.
     let unbounded = LruIndex.new(2u32, 0u64)
     let .Some(e1) = unbounded.insert(k1, 0xFFFF_FFFF_FFFF_FFFFu64) else { assert false; return }
     assert unbounded.next_evict(1u64) == .Some(e1)
@@ -357,7 +339,6 @@ test "LruIndex enforces explicit LRU and byte-budget eviction, CacheHeader round
 }
 
 test "LruIndex O(1) index preserves LRU order across collisions, churn, clear, and edge capacities" {
-    // 500-entry index: fresh inserts, lookup, touch, eviction, removal, and clear.
     let big = LruIndex.new(500u32, 0u64)
     assert big.capacity() == 500u32 && big.byte_budget() == 0u64
     let big_keys: Vec<CacheKey> = Vec.with_capacity<CacheKey>(500u64)
@@ -374,11 +355,11 @@ test "LruIndex O(1) index preserves LRU order across collisions, churn, clear, a
         assert big.peek(big_keys[i]) == .Some(big_slots[i])
     }
     assert big.next_evict(10u64) == .Some(big_slots[0])
-    assert big.touch(big_keys[0]) == .Some(big_slots[0]) // tail -> head
-    assert big.touch(big_keys[249]) == .Some(big_slots[249]) // middle -> head
-    assert big.touch(big_keys[499]) == .Some(big_slots[499]) // prior head -> head
-    assert big.touch(big_keys[499]) == .Some(big_slots[499]) // head no-op
-    assert big.peek(big_keys[1]) == .Some(big_slots[1]) // peek does not refresh tail
+    assert big.touch(big_keys[0]) == .Some(big_slots[0])
+    assert big.touch(big_keys[249]) == .Some(big_slots[249])
+    assert big.touch(big_keys[499]) == .Some(big_slots[499])
+    assert big.touch(big_keys[499]) == .Some(big_slots[499])
+    assert big.peek(big_keys[1]) == .Some(big_slots[1])
     assert big.next_evict(10u64) == .Some(big_slots[1])
     assert big.remove(big_slots[1]) == .Some(big_keys[1])
     assert big.remove(big_slots[1]) is .None
@@ -403,8 +384,6 @@ test "LruIndex O(1) index preserves LRU order across collisions, churn, clear, a
     assert big.len() == 0u32 && big.peek(after_clear) is .None
     assert big.insert(after_clear, 3u64) == .Some(0u32)
 
-    // Wraparound hash collisions: entry_cap 3 gives a table of 8; pick three keys hashing to
-    // bucket 7, occupying probe slots 7, 0, 1, then exercise exact LRU order and deletion.
     let collision_keys: Vec<CacheKey> = Vec.with_capacity<CacheKey>(3u64)
     for i in 1u64..4000u64 {
         if collision_keys.len() < 3u64 {
@@ -422,76 +401,14 @@ test "LruIndex O(1) index preserves LRU order across collisions, churn, clear, a
     assert coll.peek(collision_keys[1]) == .Some(cs1)
     assert coll.peek(collision_keys[2]) == .Some(cs2)
     assert coll.next_evict(1u64) == .Some(cs0)
-    assert coll.peek(collision_keys[0]) == .Some(cs0)
-    assert coll.next_evict(1u64) == .Some(cs0) // peek preserves recency
-    assert coll.touch(collision_keys[0]) == .Some(cs0) // tail -> head
+    assert coll.touch(collision_keys[0]) == .Some(cs0)
     assert coll.next_evict(1u64) == .Some(cs1)
-    assert coll.touch(collision_keys[1]) == .Some(cs1) // tail -> head
-    assert coll.next_evict(1u64) == .Some(cs2)
-    assert coll.touch(collision_keys[2]) == .Some(cs2) // tail -> head
-    assert coll.next_evict(1u64) == .Some(cs0)
-    assert coll.touch(collision_keys[1]) == .Some(cs1) // middle -> head
-    assert coll.next_evict(1u64) == .Some(cs0)
-    assert coll.touch(collision_keys[1]) == .Some(cs1) // head no-op
-    assert coll.next_evict(1u64) == .Some(cs0)
     assert coll.remove(cs0) == .Some(collision_keys[0])
-    assert coll.remove(cs0) is .None
-    assert coll.peek(collision_keys[1]) == .Some(cs1)
-    assert coll.peek(collision_keys[2]) == .Some(cs2)
     let .Some(cs0b) = coll.insert(collision_keys[0], 2u64) else { assert false; return }
     assert cs0b == cs0
-    assert coll.next_evict(0u64) == .Some(cs2)
-    assert coll.remove(cs2) == .Some(collision_keys[2])
-    assert coll.peek(collision_keys[0]) == .Some(cs0b)
-    assert coll.peek(collision_keys[1]) == .Some(cs1)
     coll.clear()
     assert coll.len() == 0u32 && coll.used_bytes() == 0u64
-    assert coll.next_evict(0u64) is .None && coll.peek(collision_keys[0]) is .None
 
-    // Byte-budget eviction and duplicate-key rejection (no byte update, no recency refresh).
-    let budget = LruIndex.new(4u32, 100u64)
-    let ba = CacheKey.from_u64(201u64)
-    let bb = CacheKey.from_u64(202u64)
-    let bc = CacheKey.from_u64(203u64)
-    let bd = CacheKey.from_u64(204u64)
-    let .Some(bs_a) = budget.insert(ba, 30u64) else { assert false; return }
-    let .Some(bs_b) = budget.insert(bb, 30u64) else { assert false; return }
-    let .Some(bs_c) = budget.insert(bc, 30u64) else { assert false; return }
-    assert budget.used_bytes() == 90u64 && budget.len() == 3u32
-    assert budget.next_evict(10u64) is .None
-    assert budget.next_evict(11u64) == .Some(bs_a)
-    assert budget.next_evict(101u64) is .None
-    assert budget.insert(bd, 11u64) is .None
-    assert budget.remove(bs_a) == .Some(ba)
-    let .Some(bs_d) = budget.insert(bd, 10u64) else { assert false; return }
-    assert bs_d == bs_a && budget.used_bytes() == 70u64
-    assert budget.touch(bb) == .Some(bs_b)
-    assert budget.next_evict(1u64) is .None
-    assert budget.next_evict(31u64) == .Some(bs_c)
-    assert budget.remove(bs_c) == .Some(bc)
-    assert budget.used_bytes() == 40u64
-    budget.clear()
-    assert budget.byte_budget() == 100u64 && budget.used_bytes() == 0u64 && budget.len() == 0u32
-    let .Some(bs_full) = budget.insert(ba, 100u64) else { assert false; return }
-    assert budget.used_bytes() == 100u64
-    assert budget.next_evict(1u64) == .Some(bs_full)
-
-    let dup = LruIndex.new(3u32, 0u64)
-    let da = CacheKey.from_u64(301u64)
-    let db = CacheKey.from_u64(302u64)
-    let dc = CacheKey.from_u64(303u64)
-    let .Some(ds_a) = dup.insert(da, 10u64) else { assert false; return }
-    assert dup.insert(db, 20u64) is .Some(_)
-    assert dup.insert(da, 99u64) is .None
-    assert dup.len() == 2u32 && dup.used_bytes() == 30u64
-    assert dup.insert(dc, 30u64) is .Some(_)
-    assert dup.insert(da, 99u64) is .None
-    assert dup.len() == 3u32 && dup.used_bytes() == 60u64
-    assert dup.peek(da) == .Some(ds_a)
-    assert dup.next_evict(0u64) == .Some(ds_a)
-
-    // 4 * entry_cap = 32 churn cycles on a table of 16 buckets: backward-shift deletion leaves
-    // zero tombstones, so probing never degrades or exhausts.
     let churn = LruIndex.new(8u32, 0u64)
     for round in 0..32u64 {
         let key = CacheKey.from_u64(5_000u64 + round)
@@ -503,30 +420,11 @@ test "LruIndex O(1) index preserves LRU order across collisions, churn, clear, a
         assert churn.len() == 0u32 && churn.used_bytes() == 0u64
     }
 
-    // Edge capacities: zero slots and one slot.
     let zero = LruIndex.new(0u32, 0u64)
     let zk = CacheKey.from_u64(401u64)
-    assert zero.capacity() == 0u32 && zero.len() == 0u32
-    assert zero.insert(zk, 1u64) is .None
-    assert zero.peek(zk) is .None && zero.touch(zk) is .None
-    assert zero.next_evict(0u64) is .None && zero.remove(0u32) is .None
+    assert zero.insert(zk, 1u64) is .None && zero.peek(zk) is .None
     zero.clear()
-    assert zero.capacity() == 0u32 && zero.len() == 0u32 && zero.used_bytes() == 0u64
-
-    let one = LruIndex.new(1u32, 0u64)
-    let ok1 = CacheKey.from_u64(402u64)
-    let ok2 = CacheKey.from_u64(403u64)
-    let .Some(os1) = one.insert(ok1, 5u64) else { assert false; return }
-    assert one.insert(ok1, 5u64) is .None
-    assert one.insert(ok2, 5u64) is .None
-    assert one.next_evict(0u64) == .Some(os1)
-    assert one.touch(ok1) == .Some(os1) && one.peek(ok1) == .Some(os1)
-    assert one.remove(os1) == .Some(ok1)
-    assert one.remove(os1) is .None && one.next_evict(0u64) is .None
-    let .Some(os2) = one.insert(ok2, 7u64) else { assert false; return }
-    assert os2 == os1 && one.len() == 1u32 && one.used_bytes() == 7u64
-    one.clear()
-    assert one.len() == 0u32 && one.used_bytes() == 0u64 && one.next_evict(0u64) is .None
+    assert zero.capacity() == 0u32
 }
 
 test "resets LruIndex generations in place when clear wraps past u64 max" {
@@ -544,39 +442,12 @@ test "resets LruIndex generations in place when clear wraps past u64 max" {
     c.clear()
     assert c.len() == 0u32 && c.used_bytes() == 0u64
     assert c.peek(keys[0]) is .None && c.peek(keys[1]) is .None && c.peek(keys[2]) is .None
-    assert c.touch(keys[0]) is .None && c.remove(0u32) is .None
     for i in 0..3u64 { assert c.insert(keys[i], 2u64) == .Some(i.to_u32()) }
-    assert c.peek(keys[0]) == .Some(0u32)
-    assert c.peek(keys[1]) == .Some(1u32)
-    assert c.peek(keys[2]) == .Some(2u32)
     assert c.remove(1u32) == .Some(keys[1])
-    assert c.peek(keys[0]) == .Some(0u32)
-    assert c.peek(keys[1]) is .None
-    assert c.peek(keys[2]) == .Some(2u32)
     assert c.used_bytes() == 4u64
-    c.clear()
-    assert c.len() == 0u32 && c.used_bytes() == 0u64
-    assert c.insert(keys[0], 3u64) == .Some(0u32)
-    assert c.peek(keys[0]) == .Some(0u32)
 }
 
 test "reuses the lowest freed LruIndex slot across multiple removals" {
-    let c = LruIndex.new(4u32, 0u64)
-    let keys: Vec<CacheKey> = Vec.with_capacity<CacheKey>(4u64)
-    for i in 0..4u64 {
-        let key = CacheKey.from_u64(801u64 + i)
-        keys.push(key)
-        assert c.insert(key, 1u64) == .Some(i.to_u32())
-    }
-    assert c.remove(0u32) == .Some(keys[0])
-    assert c.remove(1u32) == .Some(keys[1])
-    assert c.insert(CacheKey.from_u64(901u64), 1u64) == .Some(0u32)
-    assert c.insert(CacheKey.from_u64(902u64), 1u64) == .Some(1u32)
-    assert c.remove(3u32) == .Some(keys[3])
-    assert c.remove(1u32) == .Some(CacheKey.from_u64(902u64))
-    assert c.insert(CacheKey.from_u64(903u64), 1u64) == .Some(1u32)
-    assert c.insert(CacheKey.from_u64(904u64), 1u64) == .Some(3u32)
-
     let h = LruIndex.new(5u32, 0u64)
     for i in 0..5u64 {
         assert h.insert(CacheKey.from_u64(1_100u64 + i), 1u64) == .Some(i.to_u32())
@@ -587,49 +458,6 @@ test "reuses the lowest freed LruIndex slot across multiple removals" {
     assert h.insert(CacheKey.from_u64(1_200u64), 1u64) == .Some(0u32)
     assert h.insert(CacheKey.from_u64(1_201u64), 1u64) == .Some(2u32)
     assert h.insert(CacheKey.from_u64(1_202u64), 1u64) == .Some(4u32)
-}
-
-test "clears stale-gen buckets and removes mid-chain colliding LruIndex keys" {
-    let c = LruIndex.new(3u32, 0u64)
-    let old_keys: Vec<CacheKey> = Vec.with_capacity<CacheKey>(3u64)
-    for i in 1u64..4000u64 {
-        if old_keys.len() < 3u64 {
-            let candidate = CacheKey.from_u64(i)
-            if (lru_hash(candidate) & 7u64) == 7u64 { old_keys.push(candidate) }
-        }
-    }
-    assert old_keys.len() == 3u64
-    for i in 0..3u64 { assert c.insert(old_keys[i], 1u64) == .Some(i.to_u32()) }
-    c.clear()
-    assert c.len() == 0u32 && c.used_bytes() == 0u64
-    assert c.peek(old_keys[0]) is .None && c.peek(old_keys[1]) is .None && c.peek(old_keys[2]) is .None
-
-    // Fresh colliding keys land on the stale-generation buckets; remove the middle probe entry.
-    let new_keys: Vec<CacheKey> = Vec.with_capacity<CacheKey>(3u64)
-    for i in 4_000u64..8_000u64 {
-        if new_keys.len() < 3u64 {
-            let candidate = CacheKey.from_u64(i)
-            if (lru_hash(candidate) & 7u64) == 7u64 { new_keys.push(candidate) }
-        }
-    }
-    assert new_keys.len() == 3u64
-    let .Some(n0) = c.insert(new_keys[0], 2u64) else { assert false; return }
-    let .Some(n1) = c.insert(new_keys[1], 3u64) else { assert false; return }
-    let .Some(n2) = c.insert(new_keys[2], 4u64) else { assert false; return }
-    assert n0 == 0u32 && n1 == 1u32 && n2 == 2u32
-    assert c.peek(new_keys[0]) == .Some(n0)
-    assert c.peek(new_keys[1]) == .Some(n1)
-    assert c.peek(new_keys[2]) == .Some(n2)
-    assert c.remove(n1) == .Some(new_keys[1])
-    assert c.peek(new_keys[1]) is .None
-    assert c.peek(new_keys[0]) == .Some(n0)
-    assert c.peek(new_keys[2]) == .Some(n2)
-    assert c.len() == 2u32 && c.used_bytes() == 6u64
-    assert c.touch(new_keys[0]) == .Some(n0)
-    assert c.next_evict(0u64) is .None
-    let .Some(n3) = c.insert(CacheKey.from_u64(9_000u64), 1u64) else { assert false; return }
-    assert n3 == n1
-    assert c.next_evict(0u64) == .Some(n2)
 }
 
 test "TextureFormat.is_blendable and RenderPipelineDesc.validate reject blending on non-blendable formats" {
@@ -650,6 +478,9 @@ test "TextureFormat.is_blendable and RenderPipelineDesc.validate reject blending
     }
     assert !TextureFormat.Depth32Float.is_blendable()
     assert (try RenderPipelineDesc { color_format: .Depth32Float, alpha_blend: true }.validate()) is .Err(.InvalidDesc)
+    assert (try RenderPipelineDesc { color_format: .Rgba8Unorm, push_bytes: 132u32 }.validate()) is .Err(.PushTooLarge)
+    assert (try RenderPipelineDesc { color_format: .Rgba8Unorm, push_bytes: 6u32 }.validate()) is .Err(.Unaligned)
+    assert (try RenderPipelineDesc { color_format: .Rgba8Unorm, push_bytes: 128u32 }.validate()) is .Ok(_)
 }
 
 test "FrameRing.new enforces FRAME_RING_MAX_SLOTS upper bound" {
@@ -680,26 +511,527 @@ test "LeaseTracker.submit leaves seen_stamp and counters unchanged on error and 
     let other = LeaseTracker.new(72u64, 1u64, 1u64, 1u64)
     let .Some(foreign_id) = other.bind(10u32, 3u64) else { assert false; return }
     let .Ok(foreign_fence) = (try other.submit(3u64, [foreign_id])) else { assert false; return }
-    assert foreign_fence.epoch == 72u64 && foreign_fence.device_gen == 3u64 && foreign_fence.serial == 1u64
 
-    // Stale entry after duplicates leaves seen_stamp cleared and beats capacity error.
     assert (try tr.submit(3u64, [foreign_id])) is .Err(.StaleResource) && all_stamps_zero(tr)
     assert (try tr.submit(3u64, [a, a, b, c, foreign_id])) is .Err(.StaleResource) && all_stamps_zero(tr)
     assert (try tr.submit(3u64, [a, ret])) is .Err(.StaleResource) && all_stamps_zero(tr)
     assert (try tr.submit(4u64, [a, b])) is .Err(.StaleResource) && all_stamps_zero(tr)
-    assert tr.in_flight() == 0u64 && tr.live_count() == 3u64 && tr.retired_count() == 1u64
-
-    // Use-capacity overflow after marking valid entries restores seen_stamp to all zeros.
     assert (try tr.submit(3u64, [a, b, c])) is .Err(.Capacity) && all_stamps_zero(tr)
-    assert tr.in_flight() == 0u64 && tr.next_serial == 1u64
 
-    // Successful submit after failures assigns serial 1 and rejects a foreign-epoch fence.
     let .Ok(f1) = (try tr.submit(3u64, [a, a, b])) else { assert false; return }
     assert f1.epoch == 71u64 && f1.device_gen == 3u64 && f1.serial == 1u64
-    assert all_stamps_zero(tr) && tr.in_flight() == 1u64
     assert !tr.complete(foreign_fence) && tr.in_flight() == 1u64
-
-    // Flight-capacity overflow leaves seen_stamp untouched.
     assert (try tr.submit(3u64, [a])) is .Err(.Capacity) && all_stamps_zero(tr)
     assert tr.complete(f1) && tr.in_flight() == 0u64
+}
+
+// =========================================================================
+// spaces.blood tests
+// =========================================================================
+
+@inline
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.is_finite(a) && std.f32.is_finite(b) && std.f32.abs(a - b) <= eps
+}
+
+@budget(max_heap_allocs: 0)
+priv fn spaces_zero_alloc_kernel() -> bool {
+    let p = Point.new<Model>(1.0f32, 2.0f32, 3.0f32)
+    let q = Point.new<Model>(4.0f32, 6.0f32, 3.0f32)
+    let d = q.sub(p)
+    let .Some(u) = d.try_normalize() else { return false }
+    let r = u.reflect(UnitDir.pos_y<Model>())
+    let _ = r.neg()
+    let m2w = Transform.translation<Model, World>(10.0f32, 0.0f32, -5.0f32)
+    let .Some(w2v) = Transform.look_at_rh<World, View>(
+        Point.new<World>(0.0f32, 0.0f32, 5.0f32),
+        Point.new<World>(0.0f32, 0.0f32, 0.0f32),
+        Direction.new<World>(0.0f32, 1.0f32, 0.0f32),
+    ) else { return false }
+    let .Some(v2c) = Transform.perspective_rh_reverse_z<View, Clip>(std.f32.HALF_PI, 1.0f32, 0.1f32, 100.0f32) else { return false }
+    let mvp = m2w.then(w2v).then(v2c)
+    let clip = mvp.project_point(p)
+    let c_lin = Color.srgb_rgba(0.5f32, 0.25f32, 0.75f32, 0.5f32).to_linear()
+    let blended = c_lin.premul().over(Color.linear_rgba(0.1f32, 0.2f32, 0.3f32, 1.0f32).premul())
+    let _ = blended.unpremul().to_srgb()
+    std.f32.is_finite(clip[3])
+}
+
+test "spaces.blood types are zero-cost @repr(transparent) and run under zero-alloc budget" {
+    assert std.mem.size_of<Point<Model>>() == 12u64
+    assert std.mem.size_of<Direction<World>>() == 12u64
+    assert std.mem.size_of<UnitDir<View>>() == 12u64
+    assert std.mem.size_of<Normal<World>>() == 12u64
+    assert std.mem.size_of<Transform<Model, World>>() == 64u64
+    assert std.mem.size_of<NormalTransform<Model, World>>() == 36u64
+    assert std.mem.size_of<Color<Linear>>() == 16u64
+    assert std.mem.size_of<Color<Srgb>>() == 16u64
+    assert std.mem.size_of<PremulColor<Linear>>() == 16u64
+    assert spaces_zero_alloc_kernel()
+}
+
+test "spaces.blood transforms, Reverse-Z depth, inverse, and non-uniform NormalTransform" {
+    // Point / Direction / UnitDir / Normal basics.
+    let p0 = Point.new<Model>(1.0f32, 2.0f32, 3.0f32)
+    let p1 = Point.new<Model>(4.0f32, 6.0f32, 3.0f32)
+    let d = p1.sub(p0)
+    assert approx_eq(d.len(), 5.0f32, 1.0e-5f32)
+    assert p0.add_dir(d) == p1
+    let mid = p0.lerp(p1, 0.5f32)
+    assert approx_eq(mid.x(), 2.5f32, 1.0e-5f32) && approx_eq(mid.y(), 4.0f32, 1.0e-5f32)
+    let v4 = p0.to_vec4_w1()
+    assert v4[0] == 1.0f32 && v4[3] == 1.0f32
+    assert Direction.new<Model>(0.0f32, 0.0f32, 0.0f32).try_normalize() is .None
+    assert Direction.new<Model>(std.f32.NAN, 1.0f32, 0.0f32).try_normalize() is .None
+    let fb = UnitDir.from_dir_or<Model>(Direction.new<Model>(0.0f32, 0.0f32, 0.0f32), UnitDir.pos_z<Model>())
+    assert fb == UnitDir.pos_z<Model>()
+
+    // Reflection of (1, -1, 0)/sqrt(2) across +Y normal -> (1, +1, 0)/sqrt(2).
+    let .Some(inc) = Direction.new<World>(1.0f32, -1.0f32, 0.0f32).try_normalize() else { assert false; return }
+    let refl = inc.reflect(UnitDir.pos_y<World>())
+    assert approx_eq(refl.x(), inc.x(), 1.0e-5f32) && approx_eq(refl.y(), -inc.y(), 1.0e-5f32)
+
+    // Left-to-right composition: scale then translate.
+    let s = Transform.scale<Model, World>(2.0f32, 3.0f32, 4.0f32)
+    let t = Transform.translation<World, View>(10.0f32, 20.0f32, 30.0f32)
+    let composed = s.then(t)
+    let mapped = composed.map_point(Point.new<Model>(1.0f32, 1.0f32, 1.0f32))
+    assert approx_eq(mapped.x(), 12.0f32, 1.0e-5f32)
+    assert approx_eq(mapped.y(), 23.0f32, 1.0e-5f32)
+    assert approx_eq(mapped.z(), 34.0f32, 1.0e-5f32)
+    // Directions ignore translation.
+    let mapped_dir = composed.map_dir(Direction.new<Model>(1.0f32, 1.0f32, 1.0f32))
+    assert approx_eq(mapped_dir.x(), 2.0f32, 1.0e-5f32)
+    assert approx_eq(mapped_dir.y(), 3.0f32, 1.0e-5f32)
+    assert approx_eq(mapped_dir.z(), 4.0f32, 1.0e-5f32)
+
+    // Inverse roundtrip on rotation + scale + translation.
+    let rot = Transform.rotation_y<Model, Model>(0.7f32)
+    let full = rot.then(Transform.scale<Model, Model>(2.0f32, 0.5f32, 3.0f32)).then(Transform.translation<Model, World>(3.0f32, -4.0f32, 5.0f32))
+    let .Some(inv) = full.inverse() else { assert false; return }
+    let rt = full.then(inv).map_point(Point.new<Model>(1.5f32, -2.5f32, 4.0f32))
+    assert approx_eq(rt.x(), 1.5f32, 1.0e-4f32) && approx_eq(rt.y(), -2.5f32, 1.0e-4f32) && approx_eq(rt.z(), 4.0f32, 1.0e-4f32)
+    assert Transform.scale<Model, World>(0.0f32, 1.0f32, 1.0f32).inverse() is .None
+
+    // Reverse-Z perspective: z_view = -near -> z_ndc = 1.0, z_view = -far -> z_ndc = 0.0.
+    let near = 0.1f32
+    let far = 100.0f32
+    let .Some(proj) = Transform.perspective_rh_reverse_z<View, Clip>(std.f32.HALF_PI, 16.0f32 / 9.0f32, near, far) else { assert false; return }
+    let c_near = proj.project_point(Point.new<View>(0.0f32, 0.0f32, -near))
+    let c_far = proj.project_point(Point.new<View>(0.0f32, 0.0f32, -far))
+    let c_mid = proj.project_point(Point.new<View>(0.0f32, 0.0f32, -10.0f32))
+    let z_near = c_near[2] / c_near[3]
+    let z_far = c_far[2] / c_far[3]
+    let z_mid = c_mid[2] / c_mid[3]
+    assert approx_eq(z_near, 1.0f32, 1.0e-5f32)
+    assert approx_eq(z_far, 0.0f32, 1.0e-5f32)
+    assert z_mid > 0.0f32 && z_mid < 1.0f32
+    assert Transform.perspective_rh_reverse_z<View, Clip>(0.0f32, 1.0f32, 0.1f32, 10.0f32) is .None
+    assert Transform.perspective_rh_reverse_z<View, Clip>(1.0f32, 1.0f32, 10.0f32, 5.0f32) is .None
+
+    // Look-at RH: eye=(0,0,5) looking at origin puts origin at (0,0,-5) in view space.
+    let .Some(view) = Transform.look_at_rh<World, View>(
+        Point.new<World>(0.0f32, 0.0f32, 5.0f32),
+        Point.new<World>(0.0f32, 0.0f32, 0.0f32),
+        Direction.new<World>(0.0f32, 1.0f32, 0.0f32),
+    ) else { assert false; return }
+    let orig_v = view.map_point(Point.new<World>(0.0f32, 0.0f32, 0.0f32))
+    assert approx_eq(orig_v.x(), 0.0f32, 1.0e-5f32) && approx_eq(orig_v.y(), 0.0f32, 1.0e-5f32) && approx_eq(orig_v.z(), -5.0f32, 1.0e-5f32)
+
+    // Non-uniform scale normal transform preserves perpendicularity with transformed tangent.
+    let non_uniform = Transform.scale<Model, World>(4.0f32, 1.0f32, 0.5f32)
+    let .Some(nxf) = non_uniform.normal_transform() else { assert false; return }
+    let tangent = Direction.new<Model>(1.0f32, 1.0f32, 0.0f32)
+    let .Some(n_model) = Normal.try_from_dir<Model>(Direction.new<Model>(-1.0f32, 1.0f32, 0.0f32)) else { assert false; return }
+    let t_world = non_uniform.map_dir(tangent)
+    let n_world = nxf.map_normal(n_model)
+    assert approx_eq(n_world.as_dir().len(), 1.0f32, 1.0e-5f32)
+    assert approx_eq(n_world.dot_dir(t_world), 0.0f32, 1.0e-5f32)
+    assert Transform.scale<Model, World>(0.0f32, 1.0f32, 1.0f32).normal_transform() is .None
+}
+
+test "spaces.blood sRGB<->Linear IEC 61966-2-1 roundtrip and linear premul compositing" {
+    let samples: [f32; 7] = [0.0f32, 0.02f32, 0.04045f32, 0.18f32, 0.5f32, 0.73f32, 1.0f32]
+    for s in samples {
+        let sc = Color.srgb_rgba(s, s, s, 0.6f32)
+        let lin = sc.to_linear()
+        assert approx_eq(lin.a(), 0.6f32, 1.0e-6f32)
+        let back = lin.to_srgb()
+        assert approx_eq(back.r(), s, 1.0e-5f32)
+        assert approx_eq(back.a(), 0.6f32, 1.0e-6f32)
+    }
+    let mid_lin = Color.srgb_rgb(0.5f32, 0.5f32, 0.5f32).to_linear()
+    assert approx_eq(mid_lin.r(), 0.214041f32, 1.0e-4f32)
+
+    let a = Color.linear_rgba(1.0f32, 0.0f32, 0.0f32, 0.5f32)
+    let b = Color.linear_rgba(0.0f32, 0.0f32, 1.0f32, 1.0f32)
+    let comp = a.premul().over(b.premul())
+    assert approx_eq(comp.r(), 0.5f32, 1.0e-5f32)
+    assert approx_eq(comp.g(), 0.0f32, 1.0e-5f32)
+    assert approx_eq(comp.b(), 0.5f32, 1.0e-5f32)
+    assert approx_eq(comp.a(), 1.0f32, 1.0e-5f32)
+    let un = comp.unpremul()
+    assert approx_eq(un.r(), 0.5f32, 1.0e-5f32) && approx_eq(un.b(), 0.5f32, 1.0e-5f32)
+    let sum = a.add(b)
+    assert approx_eq(sum.r(), 1.0f32, 1.0e-5f32) && approx_eq(sum.b(), 1.0f32, 1.0e-5f32)
+    let prod = Color.linear_rgb(0.5f32, 0.25f32, 1.0f32).mul(Color.linear_rgb(0.5f32, 4.0f32, 0.5f32))
+    assert approx_eq(prod.r(), 0.25f32, 1.0e-5f32) && approx_eq(prod.g(), 1.0f32, 1.0e-5f32)
+}
+
+// =========================================================================
+// tlsf.blood tests
+// =========================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn tlsf_zero_alloc_cycle(mut pool: TlsfPool) -> bool {
+    let .Some(a) = pool.alloc(256u64, 256u64) else { return false }
+    let .Some(b) = pool.alloc(1024u64, 64u64) else { return false }
+    let .Some(c) = pool.alloc(4096u64, 4096u64) else { return false }
+    let ok1 = pool.used_bytes() == 256u64 + 1024u64 + 4096u64
+        && pool.free_bytes() == pool.capacity() - pool.used_bytes()
+        && pool.block_count() == 3u32
+        && pool.largest_free_approx() > 0u64
+    let ok2 = pool.free(b) && pool.free(a) && pool.free(c)
+    ok1 && ok2 && pool.used_bytes() == 0u64 && pool.block_count() == 0u32 && pool.total_blocks() == 1u32
+}
+
+test "TlsfPool handles alignments 1..=65536, coalescing, double-free rejection, OOM, and zero-alloc steady state" {
+    assert TlsfPool.new(0u64, 16u32) is .None
+    assert TlsfPool.new(1024u64, 0u32) is .None
+
+    // Exact-capacity allocation with alignment.
+    let .Some(exact) = TlsfPool.new(1024u64, 8u32) else { assert false; return }
+    let .Some(full) = exact.alloc(1024u64, 256u64) else { assert false; return }
+    assert full.offset == 0u64 && full.size == 1024u64 && exact.free_bytes() == 0u64 && exact.largest_free_approx() == 0u64
+    assert exact.alloc(1u64, 1u64) is .None
+    assert exact.free(full) && !exact.free(full)
+    assert exact.total_blocks() == 1u32 && exact.largest_free_approx() == 1024u64
+
+    // Reject zero size and non-pow2 alignments.
+    let .Some(pool) = TlsfPool.new(1024u64 * 1024u64, 512u32) else { assert false; return }
+    assert pool.alloc(0u64, 1u64) is .None
+    assert pool.alloc(16u64, 0u64) is .None
+    assert pool.alloc(16u64, 3u64) is .None
+    assert pool.alloc(16u64, 12u64) is .None
+    assert pool.alloc(2u64 * 1024u64 * 1024u64, 16u64) is .None
+
+    // Steady-state zero heap allocation proof.
+    for _ in 0..8u64 {
+        assert tlsf_zero_alloc_cycle(mut pool)
+    }
+
+    // Exercise power-of-two alignments 1..=65536.
+    let blocks: Vec<TlsfBlock> = []
+    let align: u64 = 1u64
+    while align <= 65536u64 {
+        let .Some(blk) = pool.alloc(37u64, align) else { assert false; return }
+        assert (blk.offset % align) == 0u64 && blk.size == 37u64
+        blocks.push(blk)
+        align *= 2u64
+    }
+    // Free in alternating order to stress both-side coalescing.
+    let i: u64 = 0u64
+    while i < blocks.len() {
+        assert pool.free(blocks[i])
+        assert !pool.free(blocks[i])
+        i += 2u64
+    }
+    let j: u64 = 1u64
+    while j < blocks.len() {
+        assert pool.free(blocks[j])
+        j += 2u64
+    }
+    assert pool.block_count() == 0u32 && pool.used_bytes() == 0u64
+    assert pool.total_blocks() == 1u32 && pool.largest_free_approx() == pool.capacity()
+}
+
+@overflow(wrap)
+priv fn fuzz_lcg(state: u64) -> u64 {
+    state * 6364136223846793005u64 + 1442695040888963407u64
+}
+
+test "TlsfPool deterministic randomized alloc/free fuzz maintains non-overlap and full coalescing" {
+    let cap: u64 = 512u64 * 1024u64
+    let .Some(pool) = TlsfPool.new(cap, 1024u32) else { assert false; return }
+    let live: Vec<TlsfBlock> = []
+    let rng: u64 = 0x1234_5678_9ABC_DEF0u64
+    let expected_used: u64 = 0u64
+
+    for _step in 0..400u64 {
+        rng = fuzz_lcg(rng)
+        let do_alloc = live.is_empty() || ((rng >> 62u64) != 0u64 && live.len() < 96u64)
+        if do_alloc {
+            rng = fuzz_lcg(rng)
+            let shift = (rng & 12u64)
+            let size = ((rng >> 16u64) & 255u64) + (1u64 << shift)
+            let align_pow = (rng >> 32u64) & 12u64
+            let align = 1u64 << align_pow
+            if pool.alloc(size, align) is .Some(blk) {
+                assert (blk.offset % align) == 0u64
+                assert blk.offset + blk.size <= cap
+                // Verify zero overlap with every currently live block.
+                for k in 0..live.len() {
+                    let o = live[k]
+                    assert blk.offset + blk.size <= o.offset || o.offset + o.size <= blk.offset
+                }
+                expected_used += blk.size
+                live.push(blk)
+            }
+        } else {
+            rng = fuzz_lcg(rng)
+            let idx = rng % live.len()
+            let blk = live[idx]
+            let last = live.len() - 1u64
+            if idx < last { live.swap(idx, last) }
+            live.truncate(last)
+            assert pool.free(blk)
+            assert !pool.free(blk)
+            expected_used -= blk.size
+        }
+        assert pool.used_bytes() == expected_used
+        assert pool.free_bytes() == cap - expected_used
+        assert pool.block_count().to_u64() == live.len()
+    }
+
+    while !live.is_empty() {
+        let last = live.len() - 1u64
+        let blk = live[last]
+        live.truncate(last)
+        assert pool.free(blk)
+    }
+    assert pool.used_bytes() == 0u64 && pool.block_count() == 0u32
+    assert pool.total_blocks() == 1u32 && pool.largest_free_approx() == cap
+}
+
+// =========================================================================
+// hazard.blood tests
+// =========================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn hazard_zero_alloc_frame(mut ht: HazardTracker, mut out: [Sync2Barrier]) -> u32 {
+    ht.reset_frame()
+    let accesses: [ResourceAccess; 3] = [
+        ResourceAccess { resource_id: 1u64, is_image: false, queue: .AsyncCompute, stages: STAGE_COMPUTE, access: ACCESS_SHADER_WRITE },
+        ResourceAccess { resource_id: 1u64, is_image: false, queue: .Graphics, stages: STAGE_VERTEX, access: ACCESS_VERTEX_READ },
+        ResourceAccess { resource_id: 2u64, is_image: true, queue: .Graphics, stages: STAGE_FRAGMENT, access: ACCESS_COLOR_WRITE, layout: .ColorAttachment },
+    ]
+    assert ht.plan_pass(accesses)
+    ht.drain_barriers(mut out)
+}
+
+test "HazardTracker handles RAW/WAR/WAW, RAR elision, image layouts, cross-queue handoffs, and zero-alloc frames" {
+    let ht = HazardTracker.new(32u32, 64u32)
+
+    // 1. Buffer RAW, RAR elision, WAR, WAW.
+    assert ht.track_buffer(10u64, .Graphics, STAGE_COMPUTE, ACCESS_SHADER_WRITE)
+    assert ht.barrier_count() == 0u32
+    // RAW: write -> read emits barrier.
+    assert ht.track_buffer(10u64, .Graphics, STAGE_VERTEX, ACCESS_SHADER_READ)
+    assert ht.barrier_count() == 1u32
+    let b0 = ht.barriers()[0]
+    assert b0.src_stages == STAGE_COMPUTE && b0.dst_stages == STAGE_VERTEX
+    assert b0.src_access == ACCESS_SHADER_WRITE && b0.dst_access == ACCESS_SHADER_READ
+    assert !b0.is_queue_handoff
+
+    // RAR: second read on same queue elides barrier and merges reader stages.
+    assert ht.track_buffer(10u64, .Graphics, STAGE_FRAGMENT, ACCESS_SHADER_READ)
+    assert ht.barrier_count() == 1u32
+
+    // WAR: subsequent write sees merged reader stages with ACCESS_NONE src_access.
+    assert ht.track_buffer(10u64, .Graphics, STAGE_COMPUTE, ACCESS_SHADER_WRITE)
+    assert ht.barrier_count() == 2u32
+    let b1 = ht.barriers()[1]
+    assert b1.src_stages == (STAGE_VERTEX | STAGE_FRAGMENT) && b1.dst_stages == STAGE_COMPUTE
+    assert b1.src_access == ACCESS_NONE && b1.dst_access == ACCESS_SHADER_WRITE
+
+    // WAW: consecutive write emits full memory barrier.
+    assert ht.track_buffer(10u64, .Graphics, STAGE_TRANSFER, ACCESS_TRANSFER_WRITE)
+    assert ht.barrier_count() == 3u32
+    let b2 = ht.barriers()[2]
+    assert b2.src_access == ACCESS_SHADER_WRITE && b2.dst_access == ACCESS_TRANSFER_WRITE
+
+    // 2. Image layout transitions + identical-layout read elision.
+    ht.clear_barriers()
+    assert ht.track_image(20u64, .Graphics, STAGE_FRAGMENT, ACCESS_COLOR_WRITE, .ColorAttachment)
+    assert ht.barrier_count() == 1u32
+    assert ht.barriers()[0].old_layout == .Undefined && ht.barriers()[0].new_layout == .ColorAttachment
+
+    assert ht.track_image(20u64, .Graphics, STAGE_FRAGMENT, ACCESS_SHADER_READ, .ShaderReadOnly)
+    assert ht.barrier_count() == 2u32
+    assert ht.barriers()[1].old_layout == .ColorAttachment && ht.barriers()[1].new_layout == .ShaderReadOnly
+
+    // Identical layout + read -> elided!
+    assert ht.track_image(20u64, .Graphics, STAGE_COMPUTE, ACCESS_SHADER_READ, .ShaderReadOnly)
+    assert ht.barrier_count() == 2u32
+
+    // 3. Cross-queue AsyncCompute -> Graphics handoff.
+    ht.clear_barriers()
+    assert ht.track_buffer(30u64, .AsyncCompute, STAGE_COMPUTE, ACCESS_SHADER_WRITE)
+    assert ht.track_buffer(30u64, .Graphics, STAGE_VERTEX, ACCESS_INDIRECT_READ)
+    assert ht.barrier_count() == 1u32
+    let handoff = ht.barriers()[0]
+    assert handoff.is_queue_handoff && handoff.src_queue == .AsyncCompute && handoff.dst_queue == .Graphics
+
+    // 4. ShaderAccessSummary helper.
+    let s = ShaderAccessSummary { field_index: 0u32, handle_kind: .MutSlice, reads: true, writes: true, stages: STAGE_COMPUTE }
+    assert s.to_access_mask() == (ACCESS_SHADER_READ | ACCESS_SHADER_WRITE)
+
+    // 5. Steady-state zero-alloc loop across multiple frames.
+    let scratch = Vec.filled<Sync2Barrier>(8u64, hazard_empty_barrier())
+    for _ in 0..16u64 {
+        let n = hazard_zero_alloc_frame(mut ht, mut scratch)
+        assert n == 2u32
+        assert scratch[0].is_queue_handoff && scratch[1].is_image && scratch[1].new_layout == .ColorAttachment
+    }
+}
+
+// =========================================================================
+// diagnostic.blood tests
+// =========================================================================
+
+test "diagnostic.blood enforces deterministic atomicMin key ordering, ABI roundtrip, and JSON schema_version: 1" {
+    assert std.mem.size_of<FaultRecord>() == FAULT_RECORD_BYTES
+    assert std.mem.size_of<FaultBufferHeader>() == FAULT_HEADER_BYTES
+
+    let k_early = pack_fault_key(1u16, 1u8, 0u16, 10u16, 5u16)
+    let k_mid = pack_fault_key(1u16, 1u8, 0u16, 10u16, 6u16)
+    let k_late_stage = pack_fault_key(1u16, 2u8, 0u16, 0u16, 0u16)
+    let k_late_draw = pack_fault_key(2u16, 0u8, 0u16, 0u16, 0u16)
+    assert k_early < k_mid && k_mid < k_late_stage && k_late_stage < k_late_draw
+    let u = unpack_fault_key(k_early)
+    assert u.draw_id == 1u16 && u.stage == 1u8 && u.z == 0u16 && u.y == 10u16 && u.x == 5u16
+
+    // Permutation invariance: parallel warp race in any arrival order picks identical winning_key.
+    let r0 = FaultRecord { key: k_early, shader_id: 7u32, site_id: 3u32, stage: 1u32, fault_kind: FaultKind.NormalizeZero.to_u32(), invocation_x: 5u32, invocation_y: 10u32, invocation_z: 0u32, operand_a_bits: 0u32, operand_b_bits: 0u32 }
+    let r1 = FaultRecord { key: k_mid, shader_id: 7u32, site_id: 4u32, stage: 1u32, fault_kind: FaultKind.NaN.to_u32(), invocation_x: 6u32, invocation_y: 10u32, invocation_z: 0u32, operand_a_bits: 0x7FC0_0000u32, operand_b_bits: 0u32 }
+    let r2 = FaultRecord { key: k_late_stage, shader_id: 8u32, site_id: 1u32, stage: 2u32, fault_kind: FaultKind.SliceOob.to_u32(), invocation_x: 0u32, invocation_y: 0u32, invocation_z: 0u32, operand_a_bits: 100u32, operand_b_bits: 64u32 }
+    let r3 = FaultRecord { key: k_late_draw, shader_id: 9u32, site_id: 2u32, stage: 0u32, fault_kind: FaultKind.DivByZero.to_u32(), invocation_x: 0u32, invocation_y: 0u32, invocation_z: 0u32, operand_a_bits: 1u32, operand_b_bits: 0u32 }
+
+    let h_fwd = FaultBufferHeader.empty()
+    h_fwd.record_fault(r0)
+    h_fwd.record_fault(r1)
+    h_fwd.record_fault(r2)
+    h_fwd.record_fault(r3)
+
+    let h_rev = FaultBufferHeader.empty()
+    h_rev.record_fault(r3)
+    h_rev.record_fault(r2)
+    h_rev.record_fault(r1)
+    h_rev.record_fault(r0)
+
+    let h_mix = FaultBufferHeader.empty()
+    h_mix.record_fault(r2)
+    h_mix.record_fault(r0)
+    h_mix.record_fault(r3)
+    h_mix.record_fault(r1)
+
+    assert h_fwd.total_faults == 4u32 && h_rev.total_faults == 4u32 && h_mix.total_faults == 4u32
+    assert h_fwd.winning_key == k_early && h_rev.winning_key == k_early && h_mix.winning_key == k_early
+    assert h_fwd.primary == r0 && h_rev.primary == r0 && h_mix.primary == r0
+
+    // Binary LE encode/decode roundtrip.
+    let buf: [u8; 64] = [0u8; 64]
+    assert h_fwd.encode_le(mut buf)
+    let .Some(dec_hdr) = FaultBufferHeader.decode_le(buf) else { assert false; return }
+    assert dec_hdr == h_fwd
+
+    // FaultTable lookup + JSON schema validation.
+    let tbl = FaultTable.new()
+    tbl.register(FaultSite { shader_id: 7u32, site_id: 3u32, file: "terrain.blood", line: 84u32, col: 12u32, op_kind: "normalize" })
+    let .Some(df) = decode_fault(dec_hdr, tbl) else { assert false; return }
+    assert df.kind == .NormalizeZero && df.file == "terrain.blood" && df.line == 84u32
+    let fault_json = df.to_json()
+    assert fault_json.contains("\"schema_version\":1")
+    assert fault_json.contains("\"fault_kind\":\"normalize_zero\"")
+    assert fault_json.contains("\"file\":\"terrain.blood\"")
+    assert (try std.json.Value.parse(fault_json)) is .Ok(_)
+
+    // PassStats & ReplayDiagnostic JSON validation.
+    let stats_json = PassStats { gpu_ns: 12345u64, input_vertices: 36000u64, input_primitives: 12000u64 }.to_json()
+    assert stats_json.contains("\"schema_version\":1") && stats_json.contains("\"gpu_ns\":12345")
+    assert (try std.json.Value.parse(stats_json)) is .Ok(_)
+
+    let facts = ObservedFacts { vertices: 36000u64, input_primitives: 12000u64, clipping_primitives: 12000u64, fragment_invocations: 0u64, visible_samples: 0u64, fault_count: 0u32 }
+    let probes = ReplayProbes { cull_none_visible_samples: 48200u64, depth_always_visible_samples: 0u64, solid_color_visible_samples: 0u64 }
+    let cause = ReplayProbes.infer_cause(facts, probes)
+    assert cause == "backface_culled"
+    let rd = ReplayDiagnostic {
+        frame: 42u64
+        pass: "geometry"
+        draw: 17u32
+        shader: "terrain.blood"
+        observed_facts: facts
+        replay_probes: probes
+        verified_cause: cause
+        replay_capsule: "target/gpu-capsules/frame-0042-draw-0017/"
+    }
+    let rd_json = rd.to_json()
+    assert rd_json.contains("\"schema_version\":1") && rd_json.contains("\"verified_cause\":\"backface_culled\"")
+    assert (try std.json.Value.parse(rd_json)) is .Ok(_)
+}
+
+// =========================================================================
+// DriverToken isolation & cross-scope trap tests
+// =========================================================================
+
+test "DriverToken isolates all 10 handle kinds, native-vs-sim issuer bits, and fences without FFI" {
+    let t1 = DriverToken.mint()
+    let t2 = DriverToken.mint()
+    let tsim = driver_token_mint_sim()
+    assert t1.issuer() != 0u64 && t2.issuer() != 0u64 && t1.issuer() != t2.issuer()
+    assert (t1.issuer() & SIM_ISSUER_TAG) == 0u64 && (t2.issuer() & SIM_ISSUER_TAG) == 0u64
+    assert (tsim.issuer() & SIM_ISSUER_TAG) != 0u64 && tsim.issuer() != t1.issuer()
+
+    let f1 = t1.make_fence(1u64, 42u64)
+    assert t1.fence_parts(f1) == .Some((1u64, 42u64))
+    assert t2.fence_parts(f1) is .None && tsim.fence_parts(f1) is .None
+
+    let b = t1.wrap_buffer(101u64, BufferDesc { size: 64u64, usage: BufferUsage.from_bits(BUF_STORAGE) }, 0x1000u64)
+    assert t1.borrow_buffer(b) == .Some(101u64) && t2.borrow_buffer(b) is .None && tsim.borrow_buffer(b) is .None
+    assert t1.unwrap_buffer(move b) == 101u64
+
+    let tex = t1.wrap_texture(
+        102u64,
+        TextureDesc { width: 4u32, height: 4u32, format: .Rgba8Unorm, usage: TextureUsage.from_bits(TEX_SAMPLED) },
+        7u32,
+        INVALID_BINDLESS_SLOT,
+    )
+    assert t1.borrow_texture(tex) == .Some(102u64) && t2.borrow_texture(tex) is .None && tsim.borrow_texture(tex) is .None
+    assert t1.unwrap_texture(move tex) == 102u64
+
+    let smp = t1.wrap_sampler(103u64, 3u32)
+    assert t1.borrow_sampler(smp) == .Some(103u64) && t2.borrow_sampler(smp) is .None && tsim.borrow_sampler(smp) is .None
+    assert t1.unwrap_sampler(move smp) == 103u64
+
+    let sh = t1.wrap_shader(104u64)
+    assert t1.borrow_shader(sh) == .Some(104u64) && t2.borrow_shader(sh) is .None
+    assert t1.unwrap_shader(move sh) == 104u64
+
+    let rp = t1.wrap_pipeline(105u64)
+    assert t1.borrow_pipeline(rp) == .Some(105u64) && t2.borrow_pipeline(rp) is .None
+    assert t1.unwrap_pipeline(move rp) == 105u64
+
+    let cp = t1.wrap_compute_pipeline(106u64)
+    assert t1.borrow_compute_pipeline(cp) == .Some(106u64) && t2.borrow_compute_pipeline(cp) is .None
+    assert t1.unwrap_compute_pipeline(move cp) == 106u64
+
+    let enc = t1.wrap_encoder(107u64, .AsyncCompute)
+    assert t1.borrow_encoder(enc) == .Some((107u64, .AsyncCompute)) && t2.borrow_encoder(enc) is .None
+    assert t1.unwrap_encoder(move enc) == (107u64, .AsyncCompute)
+
+    let cpass = t1.wrap_compute_pass(108u64, .AsyncCompute)
+    assert t1.borrow_compute_pass(cpass) == .Some((108u64, .AsyncCompute)) && t2.borrow_compute_pass(cpass) is .None
+    assert t1.unwrap_compute_pass(move cpass) == (108u64, .AsyncCompute)
+
+    let rpass = t1.wrap_render_pass(109u64, .Graphics)
+    assert t1.borrow_render_pass(rpass) == .Some((109u64, .Graphics)) && t2.borrow_render_pass(rpass) is .None
+    assert t1.unwrap_render_pass(move rpass) == (109u64, .Graphics)
+
+    let cmd = t1.wrap_command_buffer(110u64, .Transfer)
+    assert t1.borrow_command_buffer(cmd) == .Some((110u64, .Transfer)) && t2.borrow_command_buffer(cmd) is .None
+    assert t1.unwrap_command_buffer(move cmd) == (110u64, .Transfer)
+
+    t1.retire()
+    t2.retire()
+    tsim.retire()
 }

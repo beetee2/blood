@@ -371,6 +371,202 @@ pub fn sn_signal_safe_body(d: blood.Def, func: blood.DefFn) fails { blood.Reject
     }
 }
 
+/// Rejects an illegal GPU shader construct with a clear diagnostic naming the fix.
+priv fn sn_shader_reject(move text: str) -> blood.Rejected {
+    blood.Rejected { diags: [blood.Diag { site: blood.Site.Whole, code: blood.Code.UnsupportedType, args: [blood.DiagArg.Word { text }] }] }
+}
+
+/// Maximum push-constant struct size in bytes (Vulkan guaranteed baseline, D3D12 32-DWORD root constants, Metal setBytes).
+pub const SHADER_MAX_PUSH_BYTES: u64 = 128u64
+
+priv fn sn_shader_align_up(off: u64, al: u64) -> u64 {
+    if al <= 1u64 { return off }
+    let rem = off % al
+    if rem == 0u64 { off } else { off + (al - rem) }
+}
+
+/// Computes scalar-block `(size, align)` of a shader-legal type in `types`, rejecting illegal GPU types
+/// (`str`, `buf`, unsized host `[T]`, `fn`/closures, `view`/`mut` refs, `linear` handles, `Vec`/`Box`/`Map`/`Set`).
+priv fn sn_shader_type_layout(deps: blood.Sigs, home: u32, types: blood.Types, ty: blood.TyId, depth: u64) -> (u64, u64) fails { blood.Rejected } {
+    if depth > 32u64 { fail sn_shader_reject("GPU shader type nesting exceeds 32 levels (cyclic or unsupported type)") }
+    let ti = blood.Ordinal.index(ty)
+    if ti >= types.nodes.len() { fail sn_shader_reject("malformed type in GPU shader signature") }
+    match types.nodes[ti] {
+        blood.TyNode.Unit => (0u64, 1u64)
+        blood.TyNode.Bool => (1u64, 1u64)
+        blood.TyNode.Int { bits, .. } => {
+            let sz = (bits.to_u64() + 7u64) / 8u64
+            (sz, sz)
+        }
+        blood.TyNode.Float { bits } => {
+            if bits == 64u8 { fail sn_shader_reject("GPU shaders do not support `f64` in the portable Vulkan 1.3 subset; use `f32` or `f16`") }
+            let sz = (bits.to_u64() + 7u64) / 8u64
+            (sz, sz)
+        }
+        blood.TyNode.Simd { lane, width } => {
+            let (lsz, lal) = sn_shader_type_layout(deps, home, types, lane, depth + 1u64)?
+            let total = lsz * width.to_u64()
+            let al = if width == 3u32 { lsz * 4u64 } else { total }
+            (total, if al > lal { al } else { lal })
+        }
+        blood.TyNode.Array { len, elem } => {
+            let (esz, eal) = sn_shader_type_layout(deps, home, types, elem, depth + 1u64)?
+            (esz * len.to_u64(), eal)
+        }
+        blood.TyNode.Tuple { items } => {
+            let off: u64 = 0
+            let max_al: u64 = 1
+            for it in items {
+                let (sz, al) = sn_shader_type_layout(deps, home, types, it, depth + 1u64)?
+                if al > max_al { max_al = al }
+                off = sn_shader_align_up(off, al) + sz
+            }
+            (sn_shader_align_up(off, max_al), max_al)
+        }
+        blood.TyNode.Str => fail sn_shader_reject("GPU shaders cannot use heap string type `str`; use fixed scalar/vector data or GPU `Slice<T>`")
+        blood.TyNode.Buf { .. } => fail sn_shader_reject("GPU shaders cannot use heap-allocating `buf<T>` (`Vec`, `Box`, `Map`, `Set`); use `Slice<T>` / `MutSlice<T>`")
+        blood.TyNode.Slice { .. } => fail sn_shader_reject("GPU shaders cannot use unsized host slice `[T]`; use `Slice<T>` or `MutSlice<T>`")
+        blood.TyNode.Fn { .. } | blood.TyNode.Closure { .. } => fail sn_shader_reject("GPU shaders cannot pass function pointers or closures")
+        blood.TyNode.View { .. } | blood.TyNode.Mut { .. } => fail sn_shader_reject("GPU shaders cannot pass host borrow references (`view`/`mut`); pass `Copy` values or `Slice<T>`")
+        blood.TyNode.Named { slot, args } => {
+            for a in args {
+                let _ = sn_shader_type_layout(deps, home, types, a, depth + 1u64)?
+            }
+            let row = blood.row_from(deps, home, slot) ?? return (0u64, 1u64)
+            if row.to_u64() >= deps.sig_count() { return (0u64, 1u64) }
+            let sig = deps.sig_view(row.to_u64())
+            match sig.node {
+                blood.SigNode.Struct { fields, ownership, repr, align, .. } => {
+                    if ownership.is_linear() {
+                        fail sn_shader_reject("GPU shaders cannot contain `linear` host resource handles; pass shader-visible `Tex2d`/`StorageTex2d`/`SamplerId`/`Slice<T>` handles instead")
+                    }
+                    if repr is blood.StructRepr.Union {
+                        fail sn_shader_reject("GPU shaders do not allow `@repr(C, union)` structs")
+                    }
+                    let off: u64 = 0
+                    let max_al: u64 = if align > 0u32 { align.to_u64() } else { 1u64 }
+                    for f in fields {
+                        let (fsz, fal) = sn_shader_type_layout(deps, row, sig.types, f.ty, depth + 1u64)?
+                        let eff_al = if f.align.to_u64() > fal { f.align.to_u64() } else { fal }
+                        if eff_al > max_al { max_al = eff_al }
+                        off = sn_shader_align_up(off, eff_al) + fsz
+                    }
+                    (sn_shader_align_up(off, max_al), max_al)
+                }
+                blood.SigNode.Enum { variants, ownership, repr, .. } => {
+                    if ownership.is_linear() {
+                        fail sn_shader_reject("GPU shaders cannot contain `linear` enums")
+                    }
+                    for v in variants {
+                        if v.fields.len() != 0u64 {
+                            fail sn_shader_reject("GPU shaders only allow fieldless `@repr(u32)` / `@repr(i32)` enums")
+                        }
+                    }
+                    match repr {
+                        blood.EnumRepr.Int { int } | blood.EnumRepr.C { int } => match int {
+                            blood.IntRepr.U32 | blood.IntRepr.I32 => (4u64, 4u64)
+                            _ => fail sn_shader_reject("GPU shader enums must use `@repr(u32)` or `@repr(i32)`")
+                        }
+                        blood.EnumRepr.Default => (4u64, 4u64)
+                    }
+                }
+                blood.SigNode.Trait { .. } => fail sn_shader_reject("GPU shaders cannot use `dyn` trait objects")
+                _ => (0u64, 1u64)
+            }
+        }
+        blood.TyNode.Param { .. } => (0u64, 1u64)
+        blood.TyNode.Never => (0u64, 1u64)
+        blood.TyNode.Variant { .. } | blood.TyNode.Infer { .. } => fail sn_shader_reject("unsupported type in GPU shader signature")
+    }
+}
+
+/// Validates GPU shader entry points (`@vertex`, `@fragment`, `@compute(X, Y, Z)`) and `@grad`/`@jacobian` functions:
+/// enforces zero ambient effects (`needs`), zero `fails`, legal GPU subset types, `@repr(C)` `Copy` push-constant
+/// struct `<= 128 B` (at most one), valid `@builtin` stages, and no host-only expressions or direct recursion.
+pub fn sn_shader_check(d: blood.Def, deps: blood.Sigs, func: blood.DefFn, intrinsic: Option<str>, params: Vec<blood.SigParam>, ret: blood.TyId, needs: Vec<blood.SlotPath>, fails: Vec<blood.SlotPath>, types: blood.Types) fails { blood.Rejected, blood.Unsupported } {
+    let is_entry = func.shader_stage is Option.Some
+    let is_diff = func.shader_diff is Option.Some
+    if !is_entry && !is_diff { return }
+    if intrinsic is Option.Some {
+        fail sn_shader_reject("GPU shader or @grad/@jacobian function cannot be an @intrinsic")
+    }
+    if needs.len() != 0u64 {
+        fail sn_shader_reject("GPU shaders cannot require ambient host effects (`needs { ... }`, such as `std.sys.*` or `std.os.Libc`)")
+    }
+    if fails.len() != 0u64 {
+        fail sn_shader_reject("GPU shaders cannot declare `fails { ... }` error unwinding")
+    }
+    for e in d.exprs {
+        match e {
+            std.meta.ExprNode.Provide { .. } | std.meta.ExprNode.ProvideItems { .. } | std.meta.ExprNode.Region { .. } | std.meta.ExprNode.Scope { .. } | std.meta.ExprNode.Fork { .. } | std.meta.ExprNode.All { .. } | std.meta.ExprNode.Race { .. } | std.meta.ExprNode.WithTimeout { .. } => {
+                fail sn_shader_reject("GPU shaders cannot open `provide`, arena, or concurrency scopes")
+            }
+            std.meta.ExprNode.Defer { .. } => {
+                fail sn_shader_reject("GPU shaders do not support `defer` unwind handlers")
+            }
+            std.meta.ExprNode.Call { callee, .. } => {
+                if callee.id < d.refs.len() && d.refs[callee.id] is blood.DefRef.SelfRef {
+                    fail sn_shader_reject("GPU shaders do not support recursion")
+                }
+            }
+            _ => ()
+        }
+    }
+    let _ = sn_shader_type_layout(deps, std.u32.MAX, types, ret, 0u64)?
+    let Option.Some(stage) = func.shader_stage else {
+        for p in params { let _ = sn_shader_type_layout(deps, std.u32.MAX, types, p.ty, 0u64)? }
+        return
+    }
+    let push_count: u64 = 0
+    for i in 0u64..params.len() {
+        let p = params[i]
+        let (psz, _) = sn_shader_type_layout(deps, std.u32.MAX, types, p.ty, 0u64)?
+        let sb = if i < func.params.len() { func.params[i].shader_binding } else { Option<blood.ShaderBinding>.None }
+        match sb {
+            Option.Some(blood.ShaderBinding.Builtin { kind }) => {
+                let stage_ok = match (stage, kind) {
+                    (blood.ShaderStage.Compute { .. }, blood.ShaderBuiltin.GlobalId | blood.ShaderBuiltin.LocalId | blood.ShaderBuiltin.WorkgroupId) => true
+                    (blood.ShaderStage.Vertex, blood.ShaderBuiltin.VertexId | blood.ShaderBuiltin.InstanceId) => true
+                    (blood.ShaderStage.Fragment, blood.ShaderBuiltin.FragCoord) => true
+                    _ => false
+                }
+                if !stage_ok {
+                    fail sn_shader_reject("@builtin(${blood.shader_builtin_name(kind)}) is not valid as a parameter of this shader stage")
+                }
+            }
+            Option.Some(blood.ShaderBinding.Location { .. }) => ()
+            Option.None => {
+                push_count += 1u64
+                if push_count > 1u64 {
+                    fail sn_shader_reject("GPU shader entry point may have at most one push-constant struct parameter (annotate stage inputs with @builtin(...) or @location(N))")
+                }
+                let ti = blood.Ordinal.index(p.ty)
+                if ti >= types.nodes.len() { fail sn_shader_reject("push-constant parameter must be a @repr(C) Copy struct") }
+                let blood.TyNode.Named { slot, .. } = types.nodes[ti] else {
+                    fail sn_shader_reject("GPU shader push-constant parameter must be a `@repr(C)` `Copy` struct (<= 128 bytes)")
+                }
+                if blood.row_at(deps, slot) is Option.Some(row) && row.to_u64() < deps.sig_count() {
+                    let sig = deps.sig_view(row.to_u64())
+                    match sig.node {
+                        blood.SigNode.Struct { ownership, repr, .. } => {
+                            if !(repr is blood.StructRepr.C) {
+                                fail sn_shader_reject("GPU shader push-constant struct must be marked `@repr(C)` so host and SPIR-V scalar layouts match byte-for-byte")
+                            }
+                            if !(ownership is blood.DeclOwnership.Copy) {
+                                fail sn_shader_reject("GPU shader push-constant struct must be `Copy` (`@derive(Copy)`)")
+                            }
+                        }
+                        _ => fail sn_shader_reject("GPU shader push-constant parameter must be a `@repr(C)` `Copy` struct")
+                    }
+                }
+                if psz > SHADER_MAX_PUSH_BYTES {
+                    fail sn_shader_reject("GPU shader push-constant struct is ${psz} bytes, exceeding the 128-byte limit; move bulk data into a `Slice<T>` buffer")
+                }
+            }
+        }
+    }
+}
+
 /// Refusal for a misplaced or disallowed parameter default.
 priv fn sn_default_reject(move text: str) -> blood.Rejected {
     blood.Rejected { diags: [blood.Diag { site: blood.Site.Whole, code: blood.Code.UnsupportedType, args: [blood.DiagArg.Word { text }] }] }
@@ -494,6 +690,7 @@ priv fn sn_fn_header_ix(d: blood.Def, deps: blood.Sigs, func: blood.DefFn, move 
     let fails = blood.check.sn_fails(d, deps, func.errors)?
     blood.check.sn_export_check(deps, func, intrinsic, params, ret, needs, fails, types)?
     blood.check.sn_signal_safe_body(d, func)?
+    blood.check.sn_shader_check(d, deps, func, intrinsic, params, ret, needs, fails, types)?
     let param_base = match d.kind {
         blood.DefKind.Layer { params: lp, steps, .. } => lp.len() + blood.layer_lets(steps).len()
         _ => 0u64

@@ -1,0 +1,694 @@
+/// Optional dev-mode deterministic GPU fault instrumentation pass over Shader SSA IR.
+///
+/// Instruments:
+/// - `FDiv` (`DivByZero`)
+/// - `Sqrt` / `InverseSqrt` (`NegSqrt`)
+/// - `Pow` (`NegPow`), `Log` (`NaN`)
+/// - `Normalize` (`NormalizeZero` when `dot(v, v) == 0.0`)
+/// - `SliceBoundsCheck` (`SliceOob` when `index >= count`)
+/// - Final fragment `@location(0)` color stores (`NaN`, `Inf`)
+///
+/// Fault Buffer ABI (matches `pkg/gpu/diagnostic.blood` byte-for-byte, 832 bytes total):
+///   `FaultBufferHeader` (64 bytes, offset 0..64):
+///     +0  `total_faults: u32`       (OpAtomicIAdd +1)
+///     +4  `ring_write_cursor: u32`  (OpAtomicIAdd +1; secondary ring slot = prev_cursor & 15)
+///     +8  `winning_key: u64`        (initialized to 0xFFFF_FFFF_FFFF_FFFF; OpAtomicUMin)
+///     +16 `primary: FaultRecord`    (48 bytes; written when `key < prev_winning_key`)
+///   16-Slot Secondary Ring Table (768 bytes, offset 64..832):
+///     slot `i` at `64 + i * 48` (48 bytes each).
+///
+/// `FaultRecord` (48 bytes, `@repr(C)` scalar layout, align 8):
+///   +0  `key: u64`            ((draw_id & 0xFFFF) << 48) | ((stage & 0xF) << 44)
+///                             | ((z & 0xFFF) << 32) | ((y & 0xFFFF) << 16) | (x & 0xFFFF)
+///   +8  `shader_id: u32`
+///   +12 `site_id: u32`
+///   +16 `stage: u32`          (0 = Vertex, 1 = Fragment, 2 = Compute)
+///   +20 `fault_kind: u32`     (0=None, 1=NaN, 2=Inf, 3=DivByZero, 4=NormalizeZero, 5=NegPow, 6=NegSqrt, 7=SliceOob)
+///   +24 `invocation_x: u32`
+///   +28 `invocation_y: u32`
+///   +32 `invocation_z: u32`
+///   +36 `operand_a_bits: u32`
+///   +40 `operand_b_bits: u32`
+///   +44 `_pad: u32`
+namespace compiler.spirv;
+
+pub const FAULT_BUFFER_BYTES: u32 = 832u32
+pub const FAULT_HEADER_BYTES: u32 = 64u32
+pub const FAULT_PRIMARY_OFFSET: u32 = 16u32
+pub const FAULT_RECORD_BYTES: u32 = 48u32
+pub const FAULT_RING_OFFSET: u32 = 64u32
+pub const FAULT_RING_SLOTS: u32 = 16u32
+
+/// Runtime fault kind code written into `FaultRecord.fault_kind` (exact match with `pkg/gpu/diagnostic.blood`).
+@derive(Eq, Copy)
+pub enum FaultKind {
+    None
+    NaN
+    Inf
+    DivByZero
+    NormalizeZero
+    NegPow
+    NegSqrt
+    SliceOob
+}
+
+pub fn fault_kind_code(k: FaultKind) -> u32 {
+    match k {
+        FaultKind.None => 0u32
+        FaultKind.NaN => 1u32
+        FaultKind.Inf => 2u32
+        FaultKind.DivByZero => 3u32
+        FaultKind.NormalizeZero => 4u32
+        FaultKind.NegPow => 5u32
+        FaultKind.NegSqrt => 6u32
+        FaultKind.SliceOob => 7u32
+    }
+}
+
+pub fn fault_kind_name(k: FaultKind) -> str {
+    match k {
+        FaultKind.None => "None"
+        FaultKind.NaN => "NaN"
+        FaultKind.Inf => "Inf"
+        FaultKind.DivByZero => "DivByZero"
+        FaultKind.NormalizeZero => "NormalizeZero"
+        FaultKind.NegPow => "NegPow"
+        FaultKind.NegSqrt => "NegSqrt"
+        FaultKind.SliceOob => "SliceOob"
+    }
+}
+
+/// Pack deterministic monotonic 64-bit `winning_key` matching `pkg/gpu/diagnostic.blood` bit-for-bit:
+/// `((draw_id & 0xFFFF) << 48) | ((stage & 0xF) << 44) | ((z & 0xFFF) << 32) | ((y & 0xFFFF) << 16) | (x & 0xFFFF)`.
+pub fn pack_fault_key(draw_id: u32, stage: u32, inv_x: u32, inv_y: u32, inv_z: u32) -> u64 {
+    ((draw_id.to_u64() & 0xFFFFu64) << 48u64)
+        | ((stage.to_u64() & 0xFu64) << 44u64)
+        | ((inv_z.to_u64() & 0xFFFu64) << 32u64)
+        | ((inv_y.to_u64() & 0xFFFFu64) << 16u64)
+        | (inv_x.to_u64() & 0xFFFFu64)
+}
+
+/// One instrumented fault site recorded in the compiler's deterministic `FaultSiteTable`.
+pub struct FaultSite {
+    pub site_id: u32
+    pub file: str
+    pub line: u32
+    pub col: u32
+    pub op_kind: str
+    pub fault_kind: FaultKind
+}
+
+/// Deterministic fault-site table emitted alongside an instrumented SPIR-V binary.
+pub struct FaultSiteTable {
+    pub shader_id: u32
+    pub sites: Vec<FaultSite>
+    pub fault_buf_offset: u32 = 0u32
+    pub draw_id_offset: u32 = 0u32
+    pub push_size: u32 = 0u32
+}
+
+/// Configuration for `instrument_module_faults`.
+@derive(Copy)
+pub struct FaultInstConfig {
+    pub shader_id: u32 = 1u32
+    /// Optional index of an existing `u64` fault-buffer address field inside the push struct.
+    pub fault_buf_field_idx: Option<u32> = Option<u32>.None
+    /// Optional index of an existing `u32` draw-ID field inside the push struct.
+    pub draw_id_field_idx: Option<u32> = Option<u32>.None
+}
+
+priv fn fi_stage_code(s: SpirvStage) -> u32 {
+    match s {
+        SpirvStage.Vertex => 0u32
+        SpirvStage.Fragment => 1u32
+        SpirvStage.Compute { .. } => 2u32
+    }
+}
+
+priv fn fi_emit(mut m: SpirvModule, mut insts: Vec<SpirvInst>, ty: u32, move kind: SpirvInstKind) -> u32 {
+    let id = m.fresh_id()
+    insts.push(SpirvInst { id, ty, kind })
+    id
+}
+
+priv fn fi_emit_void(mut insts: Vec<SpirvInst>, void_ty: u32, move kind: SpirvInstKind) {
+    insts.push(SpirvInst { id: 0u32, ty: void_ty, kind })
+}
+
+/// Build the helper function `__blood_record_fault` matching `pkg/gpu/diagnostic.blood` byte-for-byte:
+/// - `OpAtomicIAdd` on `total_faults` (offset 0)
+/// - `OpAtomicIAdd` on `ring_write_cursor` (offset 4)
+/// - `OpAtomicUMin` on `winning_key` (offset 8)
+/// - Writes 48-byte `primary: FaultRecord` at offset 16 when `key < prev_min`
+/// - Writes 48-byte `FaultRecord` into secondary ring slot `64 + (prev_cursor & 15) * 48`.
+priv fn build_record_fault_helper(mut m: SpirvModule, shader_id: u32) -> u32 {
+    let void_ty = m.ty_void()
+    let bool_ty = m.ty_bool()
+    let u32_ty = m.ty_u32()
+    let u64_ty = m.ty_u64()
+
+    // Block-decorated PhysicalStorageBuffer structs matching `FaultBufferHeader` and `FaultRecord`.
+    let hdr_struct_ty = m.add_type(SpirvType.Struct {
+        name: "__BloodFaultHeader",
+        fields: [
+            SpirvStructField { name: "total_faults", ty: u32_ty, offset: 0u32 },
+            SpirvStructField { name: "ring_write_cursor", ty: u32_ty, offset: 4u32 },
+            SpirvStructField { name: "winning_key", ty: u64_ty, offset: 8u32 },
+        ],
+        is_block: true,
+    })
+    let rec_struct_ty = m.add_type(SpirvType.Struct {
+        name: "__BloodFaultRecord",
+        fields: [
+            SpirvStructField { name: "key", ty: u64_ty, offset: 0u32 },
+            SpirvStructField { name: "shader_id", ty: u32_ty, offset: 8u32 },
+            SpirvStructField { name: "site_id", ty: u32_ty, offset: 12u32 },
+            SpirvStructField { name: "stage", ty: u32_ty, offset: 16u32 },
+            SpirvStructField { name: "fault_kind", ty: u32_ty, offset: 20u32 },
+            SpirvStructField { name: "invocation_x", ty: u32_ty, offset: 24u32 },
+            SpirvStructField { name: "invocation_y", ty: u32_ty, offset: 28u32 },
+            SpirvStructField { name: "invocation_z", ty: u32_ty, offset: 32u32 },
+            SpirvStructField { name: "operand_a_bits", ty: u32_ty, offset: 36u32 },
+            SpirvStructField { name: "operand_b_bits", ty: u32_ty, offset: 40u32 },
+            SpirvStructField { name: "_pad", ty: u32_ty, offset: 44u32 },
+        ],
+        is_block: true,
+    })
+    let ptr_hdr_ty = m.ty_ptr(SpirvStorageClass.PhysicalStorageBuffer, hdr_struct_ty)
+    let ptr_rec_ty = m.ty_ptr(SpirvStorageClass.PhysicalStorageBuffer, rec_struct_ty)
+    let ptr_u64_ty = m.ty_ptr(SpirvStorageClass.PhysicalStorageBuffer, u64_ty)
+    let ptr_u32_ty = m.ty_ptr(SpirvStorageClass.PhysicalStorageBuffer, u32_ty)
+
+    // Parameters: (buf_addr: u64, draw_id: u32, stage: u32, site_id: u32, fault_kind: u32, inv_x: u32, inv_y: u32, inv_z: u32, op_a: u32, op_b: u32)
+    let p_addr = m.fresh_id()
+    let p_draw = m.fresh_id()
+    let p_stage = m.fresh_id()
+    let p_site = m.fresh_id()
+    let p_kind = m.fresh_id()
+    let p_x = m.fresh_id()
+    let p_y = m.fresh_id()
+    let p_z = m.fresh_id()
+    let p_a = m.fresh_id()
+    let p_b = m.fresh_id()
+
+    let bb_entry = m.fresh_id()
+    let bb_active = m.fresh_id()
+    let bb_primary = m.fresh_id()
+    let bb_ring = m.fresh_id()
+    let bb_done = m.fresh_id()
+
+    // Entry block: skip if buf_addr == 0
+    let entry_insts: Vec<SpirvInst> = []
+    let c0_u64 = fi_emit(mut m, mut entry_insts, u64_ty, SpirvInstKind.ConstU64 { value: 0u64 })
+    let has_buf = fi_emit(mut m, mut entry_insts, bool_ty, SpirvInstKind.INotEqual { lhs: p_addr, rhs: c0_u64 })
+
+    // Active block: pack key, atomicAdd total_faults & ring_write_cursor, atomicMin winning_key
+    let act_insts: Vec<SpirvInst> = []
+    let draw64 = fi_emit(mut m, mut act_insts, u64_ty, SpirvInstKind.UConvert { src: p_draw })
+    let stage64 = fi_emit(mut m, mut act_insts, u64_ty, SpirvInstKind.UConvert { src: p_stage })
+    let z64 = fi_emit(mut m, mut act_insts, u64_ty, SpirvInstKind.UConvert { src: p_z })
+    let y64 = fi_emit(mut m, mut act_insts, u64_ty, SpirvInstKind.UConvert { src: p_y })
+    let x64 = fi_emit(mut m, mut act_insts, u64_ty, SpirvInstKind.UConvert { src: p_x })
+
+    let m16 = fi_emit(mut m, mut act_insts, u64_ty, SpirvInstKind.ConstU64 { value: 0xFFFFu64 })
+    let m4 = fi_emit(mut m, mut act_insts, u64_ty, SpirvInstKind.ConstU64 { value: 0xFu64 })
+    let m12 = fi_emit(mut m, mut act_insts, u64_ty, SpirvInstKind.ConstU64 { value: 0xFFFu64 })
+    let s48 = fi_emit(mut m, mut act_insts, u64_ty, SpirvInstKind.ConstU64 { value: 48u64 })
+    let s44 = fi_emit(mut m, mut act_insts, u64_ty, SpirvInstKind.ConstU64 { value: 44u64 })
+    let s32 = fi_emit(mut m, mut act_insts, u64_ty, SpirvInstKind.ConstU64 { value: 32u64 })
+    let s16 = fi_emit(mut m, mut act_insts, u64_ty, SpirvInstKind.ConstU64 { value: 16u64 })
+
+    let d_m = fi_emit(mut m, mut act_insts, u64_ty, SpirvInstKind.BitAnd { lhs: draw64, rhs: m16 })
+    let d_s = fi_emit(mut m, mut act_insts, u64_ty, SpirvInstKind.Shl { lhs: d_m, rhs: s48 })
+    let st_m = fi_emit(mut m, mut act_insts, u64_ty, SpirvInstKind.BitAnd { lhs: stage64, rhs: m4 })
+    let st_s = fi_emit(mut m, mut act_insts, u64_ty, SpirvInstKind.Shl { lhs: st_m, rhs: s44 })
+    let z_m = fi_emit(mut m, mut act_insts, u64_ty, SpirvInstKind.BitAnd { lhs: z64, rhs: m12 })
+    let z_s = fi_emit(mut m, mut act_insts, u64_ty, SpirvInstKind.Shl { lhs: z_m, rhs: s32 })
+    let y_m = fi_emit(mut m, mut act_insts, u64_ty, SpirvInstKind.BitAnd { lhs: y64, rhs: m16 })
+    let y_s = fi_emit(mut m, mut act_insts, u64_ty, SpirvInstKind.Shl { lhs: y_m, rhs: s16 })
+    let x_m = fi_emit(mut m, mut act_insts, u64_ty, SpirvInstKind.BitAnd { lhs: x64, rhs: m16 })
+
+    let k1 = fi_emit(mut m, mut act_insts, u64_ty, SpirvInstKind.BitOr { lhs: d_s, rhs: st_s })
+    let k2 = fi_emit(mut m, mut act_insts, u64_ty, SpirvInstKind.BitOr { lhs: k1, rhs: z_s })
+    let k3 = fi_emit(mut m, mut act_insts, u64_ty, SpirvInstKind.BitOr { lhs: k2, rhs: y_s })
+    let key = fi_emit(mut m, mut act_insts, u64_ty, SpirvInstKind.BitOr { lhs: k3, rhs: x_m })
+
+    let hdr_ptr = fi_emit(mut m, mut act_insts, ptr_hdr_ty, SpirvInstKind.ConvertUToPtr { addr: p_addr })
+    let c0_u32 = fi_emit(mut m, mut act_insts, u32_ty, SpirvInstKind.ConstU32 { value: 0u32 })
+    let c1_u32 = fi_emit(mut m, mut act_insts, u32_ty, SpirvInstKind.ConstU32 { value: 1u32 })
+    let c2_u32 = fi_emit(mut m, mut act_insts, u32_ty, SpirvInstKind.ConstU32 { value: 2u32 })
+    let tot_ptr = fi_emit(mut m, mut act_insts, ptr_u32_ty, SpirvInstKind.AccessChain { base: hdr_ptr, indices: [c0_u32] })
+    let cur_ptr = fi_emit(mut m, mut act_insts, ptr_u32_ty, SpirvInstKind.AccessChain { base: hdr_ptr, indices: [c1_u32] })
+    let win_ptr = fi_emit(mut m, mut act_insts, ptr_u64_ty, SpirvInstKind.AccessChain { base: hdr_ptr, indices: [c2_u32] })
+
+    let _prev_tot = fi_emit(mut m, mut act_insts, u32_ty, SpirvInstKind.AtomicIAdd { ptr: tot_ptr, val: c1_u32 })
+    let prev_cursor = fi_emit(mut m, mut act_insts, u32_ty, SpirvInstKind.AtomicIAdd { ptr: cur_ptr, val: c1_u32 })
+    let prev_min = fi_emit(mut m, mut act_insts, u64_ty, SpirvInstKind.AtomicUMin { ptr: win_ptr, val: key })
+    let won_min = fi_emit(mut m, mut act_insts, bool_ty, SpirvInstKind.ULessThan { lhs: key, rhs: prev_min })
+
+    // Build 48-byte FaultRecord composite value once
+    let c_shader_id = fi_emit(mut m, mut act_insts, u32_ty, SpirvInstKind.ConstU32 { value: shader_id })
+    let rec_val = fi_emit(mut m, mut act_insts, rec_struct_ty, SpirvInstKind.CompositeConstruct {
+        elems: [key, c_shader_id, p_site, p_stage, p_kind, p_x, p_y, p_z, p_a, p_b, c0_u32],
+    })
+
+    // Primary slot block: store 48-byte FaultRecord at buf_addr + 16
+    let pri_insts: Vec<SpirvInst> = []
+    let c16_u64 = fi_emit(mut m, mut pri_insts, u64_ty, SpirvInstKind.ConstU64 { value: 16u64 })
+    let pri_addr = fi_emit(mut m, mut pri_insts, u64_ty, SpirvInstKind.IAdd { lhs: p_addr, rhs: c16_u64 })
+    let pri_ptr = fi_emit(mut m, mut pri_insts, ptr_rec_ty, SpirvInstKind.ConvertUToPtr { addr: pri_addr })
+    fi_emit_void(mut pri_insts, void_ty, SpirvInstKind.Store { ptr: pri_ptr, val: rec_val, align: 8u32 })
+
+    // Secondary ring block: store 48-byte FaultRecord at buf_addr + 64 + u64(prev_cursor & 15) * 48
+    let ring_insts: Vec<SpirvInst> = []
+    let c15_u32 = fi_emit(mut m, mut ring_insts, u32_ty, SpirvInstKind.ConstU32 { value: 15u32 })
+    let slot_u32 = fi_emit(mut m, mut ring_insts, u32_ty, SpirvInstKind.BitAnd { lhs: prev_cursor, rhs: c15_u32 })
+    let slot_u64 = fi_emit(mut m, mut ring_insts, u64_ty, SpirvInstKind.UConvert { src: slot_u32 })
+    let c48_u64 = fi_emit(mut m, mut ring_insts, u64_ty, SpirvInstKind.ConstU64 { value: 48u64 })
+    let c64_u64 = fi_emit(mut m, mut ring_insts, u64_ty, SpirvInstKind.ConstU64 { value: 64u64 })
+    let slot_off = fi_emit(mut m, mut ring_insts, u64_ty, SpirvInstKind.IMul { lhs: slot_u64, rhs: c48_u64 })
+    let ring_base = fi_emit(mut m, mut ring_insts, u64_ty, SpirvInstKind.IAdd { lhs: p_addr, rhs: c64_u64 })
+    let ring_addr = fi_emit(mut m, mut ring_insts, u64_ty, SpirvInstKind.IAdd { lhs: ring_base, rhs: slot_off })
+    let ring_ptr = fi_emit(mut m, mut ring_insts, ptr_rec_ty, SpirvInstKind.ConvertUToPtr { addr: ring_addr })
+    fi_emit_void(mut ring_insts, void_ty, SpirvInstKind.Store { ptr: ring_ptr, val: rec_val, align: 8u32 })
+
+    let fn_id = m.fresh_id()
+    m.funcs.push(SpirvFunc {
+        id: fn_id,
+        name: "__blood_record_fault",
+        ret_ty: void_ty,
+        params: [
+            (p_addr, u64_ty), (p_draw, u32_ty), (p_stage, u32_ty), (p_site, u32_ty),
+            (p_kind, u32_ty), (p_x, u32_ty), (p_y, u32_ty), (p_z, u32_ty),
+            (p_a, u32_ty), (p_b, u32_ty),
+        ],
+        blocks: [
+            SpirvBlock { id: bb_entry, insts: entry_insts, term: SpirvTerm.SelectionMergeBranch { merge_bb: bb_done, cond: has_buf, true_bb: bb_active, false_bb: bb_done } },
+            SpirvBlock { id: bb_active, insts: act_insts, term: SpirvTerm.SelectionMergeBranch { merge_bb: bb_ring, cond: won_min, true_bb: bb_primary, false_bb: bb_ring } },
+            SpirvBlock { id: bb_primary, insts: pri_insts, term: SpirvTerm.Branch { target: bb_ring } },
+            SpirvBlock { id: bb_ring, insts: ring_insts, term: SpirvTerm.Branch { target: bb_done } },
+            SpirvBlock { id: bb_done, insts: [], term: SpirvTerm.Return },
+        ],
+        is_entry: false,
+    })
+    fn_id
+}
+
+/// Ensure push-constant block contains fault buffer address (`u64`) and draw ID (`u32`), returning
+/// `(push_var_id, fault_buf_field_idx, draw_id_field_idx, fault_buf_offset, draw_id_offset, push_size)`.
+///
+/// Offset rule:
+/// - If the push struct already declares a `u64` field named `fault_buf_addr` (or `__fault_buf_addr`)
+///   and/or a `u32` field named `draw_id` (or `__fault_draw_id`), those fields are reused in place.
+/// - Otherwise, `__fault_buf_addr: u64` is appended at `scalar_align_up(user_push_size, 8)` and
+///   `__fault_draw_id: u32` at `fault_buf_offset + 8` (validated `<= 128 B`).
+/// - If the shader has no push struct, a 16-byte `__BloodFaultPush` block is synthesized at offsets `0` and `8`.
+priv fn ensure_fault_push_fields(mut m: SpirvModule, cfg: FaultInstConfig) -> Result<(u32, u32, u32, u32, u32, u32), str> {
+    let u64_ty = m.ty_u64()
+    let u32_ty = m.ty_u32()
+    if m.push_struct_ty is Option.Some(pty) && m.push_var_id is Option.Some(pvar) {
+        let SpirvType.Struct { name, fields, is_block } = m.types[pty.to_u64()].clone() else {
+            return Result.Err("push_struct_ty is not a struct")
+        }
+        let fb_opt = cfg.fault_buf_field_idx
+        let did_opt = cfg.draw_id_field_idx
+        for fi in 0u64..fields.len() {
+            let f = fields[fi]
+            if fb_opt is Option.None && f.ty == u64_ty && (f.name == "fault_buf_addr" || f.name == "__fault_buf_addr") {
+                fb_opt = Option.Some(fi.to_u32())
+            }
+            if did_opt is Option.None && f.ty == u32_ty && (f.name == "draw_id" || f.name == "__fault_draw_id") {
+                did_opt = Option.Some(fi.to_u32())
+            }
+        }
+        let changed = false
+        let fb_idx = match fb_opt {
+            Option.Some(idx) => idx
+            Option.None => {
+                let idx = fields.len().to_u32()
+                fields.push(SpirvStructField { name: "__fault_buf_addr", ty: u64_ty })
+                changed = true
+                idx
+            }
+        }
+        let did_idx = match did_opt {
+            Option.Some(idx) => idx
+            Option.None => {
+                let idx = fields.len().to_u32()
+                fields.push(SpirvStructField { name: "__fault_draw_id", ty: u32_ty })
+                changed = true
+                idx
+            }
+        }
+        if changed || !is_block {
+            m.types[pty.to_u64()] = SpirvType.Struct { name, fields, is_block: true }
+        }
+        let push_sz = verify_push_constant_layout(mut m, pty)?
+        let (fb_off, did_off) = match m.types[pty.to_u64()] {
+            SpirvType.Struct { fields: laid, .. } => (laid[fb_idx.to_u64()].offset, laid[did_idx.to_u64()].offset)
+            _ => (0u32, 8u32)
+        }
+        return Result.Ok((pvar, fb_idx, did_idx, fb_off, did_off, push_sz))
+    }
+    // Synthesize a minimal 16-byte push-constant block for fault metadata.
+    let pty = m.add_type(SpirvType.Struct {
+        name: "__BloodFaultPush",
+        fields: [
+            SpirvStructField { name: "__fault_buf_addr", ty: u64_ty, offset: 0u32 },
+            SpirvStructField { name: "__fault_draw_id", ty: u32_ty, offset: 8u32 },
+        ],
+        is_block: true,
+    })
+    let push_sz = verify_push_constant_layout(mut m, pty)?
+    let ptr_pty = m.ty_ptr(SpirvStorageClass.PushConstant, pty)
+    let pvar = m.fresh_id()
+    m.globals.push(SpirvGlobalVar { id: pvar, ptr_ty: ptr_pty, storage: SpirvStorageClass.PushConstant, name: "__blood_push" })
+    m.push_struct_ty = Option.Some(pty)
+    m.push_var_id = Option.Some(pvar)
+    Result.Ok((pvar, 0u32, 1u32, 0u32, 8u32, push_sz))
+}
+
+/// Find or create an Input builtin variable and emit prologue instructions to compute `(inv_x, inv_y, inv_z)` as `u32`.
+priv fn emit_inv_coords(mut m: SpirvModule, stage: SpirvStage, mut prologue: Vec<SpirvInst>) -> (u32, u32, u32) {
+    let u32_ty = m.ty_u32()
+    let f32_ty = m.ty_f32()
+    let c0 = fi_emit(mut m, mut prologue, u32_ty, SpirvInstKind.ConstU32 { value: 0u32 })
+    match stage {
+        SpirvStage.Compute { .. } => {
+            let gid_var: Option<u32> = for g in m.globals {
+                if g.builtin is Option.Some(SpirvBuiltin.GlobalInvocationId) { break Option.Some(g.id) }
+            } else { Option.None }
+            let vec3_u32 = m.ty_vec(u32_ty, 3u32)
+            let v_id = match gid_var {
+                Option.Some(id) => id
+                Option.None => {
+                    let pty = m.ty_ptr(SpirvStorageClass.Input, vec3_u32)
+                    let id = m.fresh_id()
+                    m.globals.push(SpirvGlobalVar { id, ptr_ty: pty, storage: SpirvStorageClass.Input, name: "__fault_global_id", builtin: Option.Some(SpirvBuiltin.GlobalInvocationId) })
+                    id
+                }
+            }
+            let v = fi_emit(mut m, mut prologue, vec3_u32, SpirvInstKind.Load { ptr: v_id })
+            let x = fi_emit(mut m, mut prologue, u32_ty, SpirvInstKind.CompositeExtract { composite: v, index: 0u32 })
+            let y = fi_emit(mut m, mut prologue, u32_ty, SpirvInstKind.CompositeExtract { composite: v, index: 1u32 })
+            let z = fi_emit(mut m, mut prologue, u32_ty, SpirvInstKind.CompositeExtract { composite: v, index: 2u32 })
+            (x, y, z)
+        }
+        SpirvStage.Fragment => {
+            let fc_var: Option<u32> = for g in m.globals {
+                if g.builtin is Option.Some(SpirvBuiltin.FragCoord) { break Option.Some(g.id) }
+            } else { Option.None }
+            let vec4_f32 = m.ty_vec(f32_ty, 4u32)
+            let v_id = match fc_var {
+                Option.Some(id) => id
+                Option.None => {
+                    let pty = m.ty_ptr(SpirvStorageClass.Input, vec4_f32)
+                    let id = m.fresh_id()
+                    m.globals.push(SpirvGlobalVar { id, ptr_ty: pty, storage: SpirvStorageClass.Input, name: "__fault_frag_coord", builtin: Option.Some(SpirvBuiltin.FragCoord) })
+                    id
+                }
+            }
+            let fc = fi_emit(mut m, mut prologue, vec4_f32, SpirvInstKind.Load { ptr: v_id })
+            let fx = fi_emit(mut m, mut prologue, f32_ty, SpirvInstKind.CompositeExtract { composite: fc, index: 0u32 })
+            let fy = fi_emit(mut m, mut prologue, f32_ty, SpirvInstKind.CompositeExtract { composite: fc, index: 1u32 })
+            let x = fi_emit(mut m, mut prologue, u32_ty, SpirvInstKind.ConvertFToU { src: fx })
+            let y = fi_emit(mut m, mut prologue, u32_ty, SpirvInstKind.ConvertFToU { src: fy })
+            (x, y, c0)
+        }
+        SpirvStage.Vertex => {
+            let i32_ty = m.ty_i32()
+            let vid_info: Option<(u32, u32)> = for g in m.globals {
+                if g.builtin is Option.Some(SpirvBuiltin.VertexIndex) {
+                    let pt = if g.ptr_ty.to_u64() < m.types.len() {
+                        match m.types[g.ptr_ty.to_u64()] {
+                            SpirvType.Ptr { pointee, .. } => pointee
+                            _ => i32_ty
+                        }
+                    } else { i32_ty }
+                    break Option.Some((g.id, pt))
+                }
+            } else { Option.None }
+            let (v_id, elem_ty) = match vid_info {
+                Option.Some(pair) => pair
+                Option.None => {
+                    let pty = m.ty_ptr(SpirvStorageClass.Input, i32_ty)
+                    let id = m.fresh_id()
+                    m.globals.push(SpirvGlobalVar { id, ptr_ty: pty, storage: SpirvStorageClass.Input, name: "__fault_vertex_id", builtin: Option.Some(SpirvBuiltin.VertexIndex) })
+                    (id, i32_ty)
+                }
+            }
+            let x = if elem_ty == u32_ty {
+                fi_emit(mut m, mut prologue, u32_ty, SpirvInstKind.Load { ptr: v_id })
+            } else {
+                let raw = fi_emit(mut m, mut prologue, elem_ty, SpirvInstKind.Load { ptr: v_id })
+                fi_emit(mut m, mut prologue, u32_ty, SpirvInstKind.Bitcast { src: raw })
+            }
+            (x, c0, c0)
+        }
+    }
+}
+
+/// Bitcast an `f32` SSA value to `u32` raw IEEE-754 bits for `FaultRecord.operand_{a,b}_bits`.
+priv fn f32_to_bits_u32(mut m: SpirvModule, mut insts: Vec<SpirvInst>, val: u32) -> u32 {
+    let u32_ty = m.ty_u32()
+    fi_emit(mut m, mut insts, u32_ty, SpirvInstKind.Bitcast { src: val })
+}
+
+/// Run the dev-mode deterministic fault instrumentation pass over `m`.
+/// Appends fault-check branches for `FDiv`, `Sqrt`, `InverseSqrt`, `Pow`, `Log`, `Normalize`,
+/// `SliceBoundsCheck`, and fragment color `Output` stores, returning the deterministic `FaultSiteTable`.
+pub fn instrument_module_faults(mut m: SpirvModule, cfg: FaultInstConfig) -> Result<FaultSiteTable, str> {
+    let (push_var, fb_idx, did_idx, fb_off, did_off, push_sz) = ensure_fault_push_fields(mut m, cfg)?
+    let helper_id = build_record_fault_helper(mut m, cfg.shader_id)
+
+    let void_ty = m.ty_void()
+    let bool_ty = m.ty_bool()
+    let u32_ty = m.ty_u32()
+    let u64_ty = m.ty_u64()
+    let f32_ty = m.ty_f32()
+    let ptr_push_u64 = m.ty_ptr(SpirvStorageClass.PushConstant, u64_ty)
+    let ptr_push_u32 = m.ty_ptr(SpirvStorageClass.PushConstant, u32_ty)
+
+    // Identify fragment location Output global IDs for final fragment color NaN/Inf check.
+    let frag_out_vars = Set.new<u32>()
+    for g in m.globals {
+        if g.storage is SpirvStorageClass.Output && g.location is Option.Some {
+            let _ = frag_out_vars.insert(g.id)
+        }
+    }
+
+    let sites: Vec<FaultSite> = []
+    let ep_count = m.entry_points.len()
+    for epi in 0u64..ep_count {
+        let ep = m.entry_points[epi].clone()
+        let Option.Some(fi) = spirv_find_func(m, ep.func_id) else { continue }
+        let func = m.funcs[fi].clone()
+        let stage_code = fi_stage_code(ep.stage)
+
+        // Build prologue: load fault_buf_addr, draw_id, stage_const, inv_x/y/z.
+        let prologue: Vec<SpirvInst> = []
+        let c_fb_idx = fi_emit(mut m, mut prologue, u32_ty, SpirvInstKind.ConstU32 { value: fb_idx })
+        let c_did_idx = fi_emit(mut m, mut prologue, u32_ty, SpirvInstKind.ConstU32 { value: did_idx })
+        let fb_ptr = fi_emit(mut m, mut prologue, ptr_push_u64, SpirvInstKind.AccessChain { base: push_var, indices: [c_fb_idx] })
+        let did_ptr = fi_emit(mut m, mut prologue, ptr_push_u32, SpirvInstKind.AccessChain { base: push_var, indices: [c_did_idx] })
+        let buf_addr = fi_emit(mut m, mut prologue, u64_ty, SpirvInstKind.Load { ptr: fb_ptr })
+        let draw_id = fi_emit(mut m, mut prologue, u32_ty, SpirvInstKind.Load { ptr: did_ptr })
+        let stage_const = fi_emit(mut m, mut prologue, u32_ty, SpirvInstKind.ConstU32 { value: stage_code })
+        let (inv_x, inv_y, inv_z) = emit_inv_coords(mut m, ep.stage, mut prologue)
+
+        let val_types = Map.new<u32, u32>()
+        for blk in func.blocks {
+            for inst in blk.insts {
+                if inst.id != 0u32 { val_types.insert(inst.id, inst.ty) }
+            }
+        }
+
+        let new_blocks: Vec<SpirvBlock> = []
+        let tail_of_block = Map.new<u32, u32>()
+        for bi in 0u64..func.blocks.len() {
+            let blk = func.blocks[bi].clone()
+            let orig_id = blk.id
+            let cur_id = blk.id
+            let cur_insts: Vec<SpirvInst> = []
+            if bi == 0u64 {
+                for pi in prologue { cur_insts.push(pi.clone()) }
+            }
+            for inst in blk.insts {
+                let pre_check: Option<(u32, FaultKind, str, u32, u32)> = match inst.kind {
+                    SpirvInstKind.FDiv { lhs, rhs } if inst.ty == f32_ty => {
+                        let z = fi_emit(mut m, mut cur_insts, f32_ty, SpirvInstKind.ConstF32 { bits: 0u32 })
+                        let is_z = fi_emit(mut m, mut cur_insts, bool_ty, SpirvInstKind.FOrdEqual { lhs: rhs, rhs: z })
+                        let oa = f32_to_bits_u32(mut m, mut cur_insts, lhs)
+                        let ob = f32_to_bits_u32(mut m, mut cur_insts, rhs)
+                        Option.Some((is_z, FaultKind.DivByZero, "FDiv", oa, ob))
+                    }
+                    SpirvInstKind.GlslExt { op: SpirvGlslOp.Sqrt, args } if inst.ty == f32_ty && args.len() == 1u64 => {
+                        let z = fi_emit(mut m, mut cur_insts, f32_ty, SpirvInstKind.ConstF32 { bits: 0u32 })
+                        let neg = fi_emit(mut m, mut cur_insts, bool_ty, SpirvInstKind.FOrdLessThan { lhs: args[0], rhs: z })
+                        let oa = f32_to_bits_u32(mut m, mut cur_insts, args[0])
+                        let ob = fi_emit(mut m, mut cur_insts, u32_ty, SpirvInstKind.ConstU32 { value: 0u32 })
+                        Option.Some((neg, FaultKind.NegSqrt, "Sqrt", oa, ob))
+                    }
+                    SpirvInstKind.GlslExt { op: SpirvGlslOp.InverseSqrt, args } if inst.ty == f32_ty && args.len() == 1u64 => {
+                        let z = fi_emit(mut m, mut cur_insts, f32_ty, SpirvInstKind.ConstF32 { bits: 0u32 })
+                        let lez = fi_emit(mut m, mut cur_insts, bool_ty, SpirvInstKind.FOrdLessThanEqual { lhs: args[0], rhs: z })
+                        let oa = f32_to_bits_u32(mut m, mut cur_insts, args[0])
+                        let ob = fi_emit(mut m, mut cur_insts, u32_ty, SpirvInstKind.ConstU32 { value: 0u32 })
+                        Option.Some((lez, FaultKind.NegSqrt, "InverseSqrt", oa, ob))
+                    }
+                    SpirvInstKind.GlslExt { op: SpirvGlslOp.Pow, args } if inst.ty == f32_ty && args.len() == 2u64 => {
+                        let z = fi_emit(mut m, mut cur_insts, f32_ty, SpirvInstKind.ConstF32 { bits: 0u32 })
+                        let neg = fi_emit(mut m, mut cur_insts, bool_ty, SpirvInstKind.FOrdLessThan { lhs: args[0], rhs: z })
+                        let oa = f32_to_bits_u32(mut m, mut cur_insts, args[0])
+                        let ob = f32_to_bits_u32(mut m, mut cur_insts, args[1])
+                        Option.Some((neg, FaultKind.NegPow, "Pow", oa, ob))
+                    }
+                    SpirvInstKind.GlslExt { op: SpirvGlslOp.Log, args } if inst.ty == f32_ty && args.len() == 1u64 => {
+                        let z = fi_emit(mut m, mut cur_insts, f32_ty, SpirvInstKind.ConstF32 { bits: 0u32 })
+                        let lez = fi_emit(mut m, mut cur_insts, bool_ty, SpirvInstKind.FOrdLessThanEqual { lhs: args[0], rhs: z })
+                        let oa = f32_to_bits_u32(mut m, mut cur_insts, args[0])
+                        let ob = fi_emit(mut m, mut cur_insts, u32_ty, SpirvInstKind.ConstU32 { value: 0u32 })
+                        Option.Some((lez, FaultKind.NaN, "Log", oa, ob))
+                    }
+                    SpirvInstKind.GlslExt { op: SpirvGlslOp.Normalize, args } if args.len() == 1u64 => {
+                        let len2 = fi_emit(mut m, mut cur_insts, f32_ty, SpirvInstKind.Dot { lhs: args[0], rhs: args[0] })
+                        let z = fi_emit(mut m, mut cur_insts, f32_ty, SpirvInstKind.ConstF32 { bits: 0u32 })
+                        let is_z = fi_emit(mut m, mut cur_insts, bool_ty, SpirvInstKind.FOrdEqual { lhs: len2, rhs: z })
+                        let oa = f32_to_bits_u32(mut m, mut cur_insts, len2)
+                        let ob = fi_emit(mut m, mut cur_insts, u32_ty, SpirvInstKind.ConstU32 { value: 0u32 })
+                        Option.Some((is_z, FaultKind.NormalizeZero, "Normalize", oa, ob))
+                    }
+                    SpirvInstKind.SliceBoundsCheck { index, count } => {
+                        let oob = fi_emit(mut m, mut cur_insts, bool_ty, SpirvInstKind.UGreaterThanEqual { lhs: index, rhs: count })
+                        Option.Some((oob, FaultKind.SliceOob, "SliceBoundsCheck", index, count))
+                    }
+                    SpirvInstKind.Store { ptr, val, .. } if ep.stage is SpirvStage.Fragment && frag_out_vars.contains(ptr) => {
+                        let vty = val_types.lookup(val) ?? f32_ty
+                        if vty.to_u64() < m.types.len() && m.types[vty.to_u64()] is SpirvType.Vec { lanes, .. } {
+                            let c0 = fi_emit(mut m, mut cur_insts, f32_ty, SpirvInstKind.CompositeExtract { composite: val, index: 0u32 })
+                            let bad = fi_emit(mut m, mut cur_insts, bool_ty, SpirvInstKind.IsNan { src: c0 })
+                            let inf0 = fi_emit(mut m, mut cur_insts, bool_ty, SpirvInstKind.IsInf { src: c0 })
+                            bad = fi_emit(mut m, mut cur_insts, bool_ty, SpirvInstKind.LogicalOr { lhs: bad, rhs: inf0 })
+                            for l in 1u32..lanes {
+                                let cl = fi_emit(mut m, mut cur_insts, f32_ty, SpirvInstKind.CompositeExtract { composite: val, index: l })
+                                let nl = fi_emit(mut m, mut cur_insts, bool_ty, SpirvInstKind.IsNan { src: cl })
+                                let il = fi_emit(mut m, mut cur_insts, bool_ty, SpirvInstKind.IsInf { src: cl })
+                                let b1 = fi_emit(mut m, mut cur_insts, bool_ty, SpirvInstKind.LogicalOr { lhs: nl, rhs: il })
+                                bad = fi_emit(mut m, mut cur_insts, bool_ty, SpirvInstKind.LogicalOr { lhs: bad, rhs: b1 })
+                            }
+                            let oa = f32_to_bits_u32(mut m, mut cur_insts, c0)
+                            let ob = fi_emit(mut m, mut cur_insts, u32_ty, SpirvInstKind.ConstU32 { value: 0u32 })
+                            Option.Some((bad, FaultKind.NaN, "FragmentOutput", oa, ob))
+                        } else {
+                            Option.None
+                        }
+                    }
+                    _ => Option.None
+                }
+
+                if pre_check is Option.Some((cond, fkind, op_name, oa, ob)) {
+                    let site_id = sites.len().to_u32()
+                    let (f_file, f_line, f_col) = match inst.loc {
+                        Option.Some(l) => (l.file.clone(), l.line, l.col)
+                        Option.None => ("<shader>", 0u32, 0u32)
+                    }
+                    sites.push(FaultSite { site_id, file: f_file, line: f_line, col: f_col, op_kind: op_name, fault_kind: fkind })
+
+                    let bb_trap = m.fresh_id()
+                    let bb_cont = m.fresh_id()
+                    let trap_insts: Vec<SpirvInst> = []
+                    let c_site = fi_emit(mut m, mut trap_insts, u32_ty, SpirvInstKind.ConstU32 { value: site_id })
+                    let c_kind = fi_emit(mut m, mut trap_insts, u32_ty, SpirvInstKind.ConstU32 { value: fault_kind_code(fkind) })
+                    let _ = fi_emit(mut m, mut trap_insts, void_ty, SpirvInstKind.FunctionCall {
+                        callee: helper_id,
+                        args: [buf_addr, draw_id, stage_const, c_site, c_kind, inv_x, inv_y, inv_z, oa, ob],
+                    })
+                    new_blocks.push(SpirvBlock {
+                        id: cur_id,
+                        insts: cur_insts,
+                        term: SpirvTerm.SelectionMergeBranch { merge_bb: bb_cont, cond, true_bb: bb_trap, false_bb: bb_cont },
+                    })
+                    new_blocks.push(SpirvBlock {
+                        id: bb_trap,
+                        insts: trap_insts,
+                        term: SpirvTerm.Branch { target: bb_cont },
+                    })
+                    cur_id = bb_cont
+                    cur_insts = []
+                }
+                if !(inst.kind is SpirvInstKind.SliceBoundsCheck) {
+                    cur_insts.push(inst.clone())
+                }
+            }
+            tail_of_block.insert(orig_id, cur_id)
+            new_blocks.push(SpirvBlock { id: cur_id, insts: cur_insts, term: blk.term })
+        }
+        // Rewrite Phi incoming predecessor IDs when a predecessor block was split by fault guards.
+        for nbi in 0u64..new_blocks.len() {
+            for ii in 0u64..new_blocks[nbi].insts.len() {
+                if new_blocks[nbi].insts[ii].kind is SpirvInstKind.Phi { incoming } {
+                    let updated: Vec<(u32, u32)> = Vec.with_capacity(incoming.len())
+                    for (vid, pbb) in incoming {
+                        updated.push((vid, tail_of_block.lookup(pbb) ?? pbb))
+                    }
+                    new_blocks[nbi].insts[ii].kind = SpirvInstKind.Phi { incoming: updated }
+                }
+            }
+        }
+        m.funcs[fi].blocks = new_blocks
+    }
+    Result.Ok(FaultSiteTable {
+        shader_id: cfg.shader_id,
+        sites,
+        fault_buf_offset: fb_off,
+        draw_id_offset: did_off,
+        push_size: push_sz,
+    })
+}
+
+/// Serialize `FaultSiteTable` to canonical `schema_version: 1` JSON.
+pub fn fault_site_table_to_json(t: FaultSiteTable) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"schema_version\":1,\"shader_id\":")
+    b.push_u64(t.shader_id.to_u64())
+    b.push_str(",\"fault_buf_offset\":")
+    b.push_u64(t.fault_buf_offset.to_u64())
+    b.push_str(",\"draw_id_offset\":")
+    b.push_u64(t.draw_id_offset.to_u64())
+    b.push_str(",\"push_size\":")
+    b.push_u64(t.push_size.to_u64())
+    b.push_str(",\"fault_buffer_bytes\":")
+    b.push_u64(FAULT_BUFFER_BYTES.to_u64())
+    b.push_str(",\"header_bytes\":")
+    b.push_u64(FAULT_HEADER_BYTES.to_u64())
+    b.push_str(",\"record_bytes\":")
+    b.push_u64(FAULT_RECORD_BYTES.to_u64())
+    b.push_str(",\"ring_offset\":")
+    b.push_u64(FAULT_RING_OFFSET.to_u64())
+    b.push_str(",\"ring_slots\":")
+    b.push_u64(FAULT_RING_SLOTS.to_u64())
+    b.push_str(",\"sites\":[")
+    for i in 0u64..t.sites.len() {
+        if i > 0u64 { b.push_str(",") }
+        let s = t.sites[i]
+        b.push_str("{\"site_id\":")
+        b.push_u64(s.site_id.to_u64())
+        b.push_str(",\"file\":\"")
+        b.push_str(s.file)
+        b.push_str("\",\"line\":")
+        b.push_u64(s.line.to_u64())
+        b.push_str(",\"col\":")
+        b.push_u64(s.col.to_u64())
+        b.push_str(",\"op_kind\":\"")
+        b.push_str(s.op_kind)
+        b.push_str("\",\"fault_kind\":\"")
+        b.push_str(fault_kind_name(s.fault_kind))
+        b.push_str("\",\"fault_kind_code\":")
+        b.push_u64(fault_kind_code(s.fault_kind).to_u64())
+        b.push_str("}")
+    }
+    b.push_str("],\"key_zero\":")
+    b.push_u64(pack_fault_key(0u32, 0u32, 0u32, 0u32, 0u32))
+    b.push_str("}")
+    try { b.to_str()? } catch { std.Malformed { .. } => "{}" }
+}

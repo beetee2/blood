@@ -1,0 +1,677 @@
+/// `twin_01_sdf`: Blood + Vulkan 1.3 raymarched SDF + `@grad` analytical-normal showcase & benchmark.
+///
+/// Usage:
+///   twin01-blood [--spv-dir <dir>] [--shot <path.png>] [--json <path.json>]
+///                [--cpu-diff] [--software] [--validation] [--window]
+///                [--width <u32>] [--height <u32>] [--time <f32>]
+///                [--frames <u64>] [--warmup <u64>]
+namespace twin_01_sdf
+
+@derive(Copy)
+priv struct CliConfig {
+    pub width: u32 = 1920u32
+    pub height: u32 = 1080u32
+    pub width_set: bool = false
+    pub height_set: bool = false
+    pub time: f32 = 0.0f32
+    pub frames: u64 = 60u64
+    pub warmup: u64 = 10u64
+    pub cpu_diff: bool = false
+    pub software: bool = false
+    pub validation: bool = false
+    pub window: bool = false
+}
+
+priv struct CliArgs {
+    pub cfg: CliConfig = CliConfig {}
+    pub spv_dir: str = "/tmp/twin01-spv"
+    pub shot_path: str = ""
+    pub json_path: str = ""
+    pub blood_bin: str = "/tmp/blood-dev"
+}
+
+priv fn parse_u64_str(s: str) -> Option<u64> {
+    let b = std.bytes.of_str(s)
+    if b.len() == 0u64 { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..b.len() {
+        let ch = b[i]
+        if ch < '0' || ch > '9' { return .None }
+        let d = (ch - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+priv fn parse_f32_str(s: str) -> Option<f32> {
+    let b = std.bytes.of_str(s)
+    if b.len() == 0u64 { return .None }
+    let i: u64 = 0u64
+    let neg = false
+    if b[0] == '-' {
+        neg = true
+        i = 1u64
+    } else if b[0] == '+' {
+        i = 1u64
+    }
+    if i >= b.len() { return .None }
+    let val: f64 = 0.0
+    let seen_digit = false
+    while i < b.len() && b[i] >= '0' && b[i] <= '9' {
+        val = val * 10.0 + (b[i] - '0').to_u64().to_f64()
+        seen_digit = true
+        i += 1u64
+    }
+    if i < b.len() && b[i] == '.' {
+        i += 1u64
+        let scale: f64 = 0.1
+        while i < b.len() && b[i] >= '0' && b[i] <= '9' {
+            val = val + (b[i] - '0').to_u64().to_f64() * scale
+            scale = scale * 0.1
+            seen_digit = true
+            i += 1u64
+        }
+    }
+    if !seen_digit || i != b.len() { return .None }
+    let out = if neg { -val } else { val }
+    .Some(out.to_f32())
+}
+
+priv fn parse_args() -> Result<CliArgs, str> needs { std.sys.Env } {
+    let out = CliArgs {}
+    let i: u64 = 0u64
+    while std.sys.Env.arg(i) is .Some(arg) {
+        if arg == "--help" || arg == "-h" {
+            return .Err("usage: twin01-blood [--spv-dir <dir>] [--shot <path.png>] [--json <path.json>] [--cpu-diff] [--software] [--validation] [--window] [--width N] [--height N] [--time T] [--frames N] [--warmup N]")
+        } else if arg == "--spv-dir" {
+            i += 1u64
+            let .Some(v) = std.sys.Env.arg(i) else { return .Err("--spv-dir requires a path") }
+            out.spv_dir = v
+        } else if arg == "--shot" {
+            i += 1u64
+            let .Some(v) = std.sys.Env.arg(i) else { return .Err("--shot requires a path") }
+            out.shot_path = v
+        } else if arg == "--json" {
+            i += 1u64
+            let .Some(v) = std.sys.Env.arg(i) else { return .Err("--json requires a path") }
+            out.json_path = v
+        } else if arg == "--blood-bin" {
+            i += 1u64
+            let .Some(v) = std.sys.Env.arg(i) else { return .Err("--blood-bin requires a path") }
+            out.blood_bin = v
+        } else if arg == "--width" {
+            i += 1u64
+            let .Some(raw) = std.sys.Env.arg(i) else { return .Err("--width requires an integer") }
+            let .Some(v) = parse_u64_str(raw) else { return .Err("invalid --width: ${raw}") }
+            if v == 0u64 || v > 8192u64 { return .Err("--width out of range") }
+            out.cfg.width = v.to_u32()
+            out.cfg.width_set = true
+        } else if arg == "--height" {
+            i += 1u64
+            let .Some(raw) = std.sys.Env.arg(i) else { return .Err("--height requires an integer") }
+            let .Some(v) = parse_u64_str(raw) else { return .Err("invalid --height: ${raw}") }
+            if v == 0u64 || v > 8192u64 { return .Err("--height out of range") }
+            out.cfg.height = v.to_u32()
+            out.cfg.height_set = true
+        } else if arg == "--time" {
+            i += 1u64
+            let .Some(raw) = std.sys.Env.arg(i) else { return .Err("--time requires a float") }
+            let .Some(v) = parse_f32_str(raw) else { return .Err("invalid --time: ${raw}") }
+            out.cfg.time = v
+        } else if arg == "--frames" {
+            i += 1u64
+            let .Some(raw) = std.sys.Env.arg(i) else { return .Err("--frames requires an integer") }
+            let .Some(v) = parse_u64_str(raw) else { return .Err("invalid --frames: ${raw}") }
+            if v == 0u64 { return .Err("--frames must be >= 1") }
+            out.cfg.frames = v
+        } else if arg == "--warmup" {
+            i += 1u64
+            let .Some(raw) = std.sys.Env.arg(i) else { return .Err("--warmup requires an integer") }
+            let .Some(v) = parse_u64_str(raw) else { return .Err("invalid --warmup: ${raw}") }
+            out.cfg.warmup = v
+        } else if arg == "--cpu-diff" {
+            out.cfg.cpu_diff = true
+        } else if arg == "--software" {
+            out.cfg.software = true
+        } else if arg == "--validation" {
+            out.cfg.validation = true
+        } else if arg == "--window" {
+            out.cfg.window = true
+        } else {
+            return .Err("unknown argument: ${arg}")
+        }
+        i += 1u64
+    }
+    if out.cfg.window {
+        if !out.cfg.width_set { out.cfg.width = 1280u32 }
+        if !out.cfg.height_set { out.cfg.height = 720u32 }
+    }
+    .Ok(out)
+}
+
+/// Encodes `SdfPush` into a 16-byte stack buffer with zero heap allocations.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn encode_sdf_push(width: u32, height: u32, time: f32, mut dst: [u8; 16]) {
+    std.bytes.store_u32_le_slice(mut dst, 0u64, width.to_f32().to_bits())
+    std.bytes.store_u32_le_slice(mut dst, 4u64, height.to_f32().to_bits())
+    std.bytes.store_u32_le_slice(mut dst, 8u64, time.to_bits())
+    std.bytes.store_u32_le_slice(mut dst, 12u64, 0u32)
+}
+
+/// Steady-state frame encode + submit with zero heap allocations enforced by `@budget(max_heap_allocs: 0)`.
+@budget(max_heap_allocs: 0)
+priv fn submit_sdf_frame(
+    tex: gpu.Texture,
+    pipe: gpu.Pipeline,
+    width: u32,
+    height: u32,
+    time: f32,
+) -> gpu.Fence needs { gpu.Gpu } fails { gpu.Error } {
+    let push_bytes: [u8; 16] = [0u8; 16]
+    encode_sdf_push(width, height, time, mut push_bytes)
+
+    let enc = gpu.Gpu.begin_encoder(.Graphics)?
+    let pass = gpu.Gpu.begin_render(move enc, tex, gpu.RenderPassDesc {
+        load: .Clear
+        store: .Store
+        clear: gpu.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+    })?
+    let draw_res: Result<(), gpu.Error> = try {
+        gpu.Gpu.set_render_pipeline(mut pass, pipe)?
+        gpu.Gpu.push_render_constants(mut pass, push_bytes)?
+        gpu.Gpu.draw(mut pass, 3u32, 1u32, 0u32, 0u32)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    let enc2 = gpu.Gpu.end_render(move pass)?
+    match draw_res {
+        .Ok(()) => ()
+        .Err(e) => {
+            gpu.Gpu.discard_encoder(move enc2)
+            fail e
+        }
+    }
+    let cmd = gpu.Gpu.finish(move enc2)?
+    gpu.Gpu.submit(move cmd, [])?
+}
+
+priv fn sort_u64_inplace(mut xs: Vec<u64>) {
+    let n = xs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key = xs[i]
+        let j = i
+        while j > 0u64 && xs[j - 1u64] > key {
+            xs[j] = xs[j - 1u64]
+            j -= 1u64
+        }
+        xs[j] = key
+        i += 1u64
+    }
+}
+
+priv fn percentile_u64(sorted: Vec<u64>, pct: u64) -> u64 {
+    if sorted.len() == 0u64 { return 0u64 }
+    let idx = ((sorted.len() - 1u64) * pct) / 100u64
+    sorted[idx]
+}
+
+priv fn mean_u64(xs: Vec<u64>) -> f64 {
+    if xs.len() == 0u64 { return 0.0 }
+    let sum: u64 = 0u64
+    for v in xs { sum += v }
+    sum.to_f64() / xs.len().to_f64()
+}
+
+priv fn format_ms_3(ns: f64) -> str {
+    let ms = ns / 1_000_000.0
+    let scaled = (ms * 1000.0 + 0.5).to_u64()
+    let whole = scaled / 1000u64
+    let frac = scaled % 1000u64
+    let f0 = frac / 100u64
+    let f1 = (frac / 10u64) % 10u64
+    let f2 = frac % 10u64
+    "${whole}.${f0}${f1}${f2}"
+}
+
+priv fn format_f64_3(v: f64) -> str {
+    let scaled = (v * 1000.0 + 0.5).to_u64()
+    let whole = scaled / 1000u64
+    let frac = scaled % 1000u64
+    let f0 = frac / 100u64
+    let f1 = (frac / 10u64) % 10u64
+    let f2 = frac % 10u64
+    "${whole}.${f0}${f1}${f2}"
+}
+
+priv fn out_line(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.of_str("${s}\n")
+    let _ = try { std.sys.Stdio.write_out(b.view_of())?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv struct SpvTarget {
+    pub dir: str
+    pub file_name: str
+    pub entry_sym: str
+    pub blood_bin: str
+}
+
+priv fn load_or_compile_spv(t: SpvTarget) -> Result<(Vec<u8>, u64), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let full_path = std.path.join(t.dir, t.file_name)
+    let existing: Option<Vec<u8>> = try {
+        .Some(std.sys.Fs.read(full_path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if existing is .Some(bytes) {
+        return .Ok((bytes, 0u64))
+    }
+    let _ = try { std.sys.Fs.make_dir_all(t.dir)?; true } catch { std.sys.IoError { .. } => false }
+    let t0 = std.sys.Clock.now()
+    let cmd = std.sys.command(t.blood_bin)
+    std.sys.arg(mut cmd, "build")
+    std.sys.arg(mut cmd, "--emit")
+    std.sys.arg(mut cmd, "spirv")
+    std.sys.arg(mut cmd, t.entry_sym)
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, full_path)
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("failed to spawn ${t.blood_bin} for ${t.entry_sym}: ${kind}")
+    }
+    let dt_us = (std.sys.Clock.now() - t0) / 1000u64
+    if !(out.status is .Code { code: 0u8 }) {
+        return .Err("SPIR-V compile failed for ${t.entry_sym}: ${out.stderr}")
+    }
+    let bytes = try {
+        std.sys.Fs.read(full_path)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("failed to read compiled ${full_path}: ${kind}")
+    }
+    .Ok((bytes, dt_us))
+}
+
+priv fn run_cpu_diff(pipe: gpu.Pipeline, time: f32) -> Result<bool, str> needs { gpu.Gpu, std.sys.Stdio } {
+    let w: u32 = 320u32
+    let h: u32 = 180u32
+    let tex = try {
+        gpu.Gpu.create_texture(gpu.TextureDesc {
+            width: w
+            height: h
+            format: .Rgba8Unorm
+            usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC)
+            memory: .DeviceLocal
+        })?
+    } catch { e => return .Err("cpu-diff texture create failed: ${e}") }
+    defer gpu.Gpu.destroy_texture(move tex)
+
+    let gpu_pixels = try {
+        let fence = submit_sdf_frame(tex, pipe, w, h, time)?
+        gpu.Gpu.wait_fence(fence)?
+        gpu.vulkan.read_texture_rgba8(tex)?
+    } catch { e => return .Err("cpu-diff GPU render/readback failed: ${e}") }
+
+    let total_bytes = w.to_u64() * h.to_u64() * 4u64
+    let cpu_pixels: Vec<u8> = Vec.filled<u8>(total_bytes, 0u8)
+    let py: u32 = 0u32
+    while py < h {
+        let px: u32 = 0u32
+        while px < w {
+            let rgba = render_sdf_pixel_cpu(px, py, w, h, time)
+            let off = (py.to_u64() * w.to_u64() + px.to_u64()) * 4u64
+            cpu_pixels[off] = rgba[0]
+            cpu_pixels[off + 1u64] = rgba[1]
+            cpu_pixels[off + 2u64] = rgba[2]
+            cpu_pixels[off + 3u64] = rgba[3]
+            px += 1u32
+        }
+        py += 1u32
+    }
+
+    let expected = image.Image { w, h, pixels: cpu_pixels.clone() }
+    let actual = image.Image { w, h, pixels: gpu_pixels.clone() }
+    // Allow small tolerance around the grazing object-plane silhouette seam where
+    // GPU `@grad` analytical normal vs CPU tetrahedral finite-diff epsilon can differ slightly.
+    let rep = try {
+        image.diff(expected, actual, image.DiffOptions.within(4u8))?
+    } catch { e => return .Err("image.diff failed: ${e}") }
+
+    let sum_abs: u64 = 0u64
+    for i in 0u64..total_bytes {
+        let a = cpu_pixels[i]
+        let b = gpu_pixels[i]
+        let d = if a > b { a - b } else { b - a }
+        sum_abs += d.to_u64()
+    }
+    let mean_ch_delta = sum_abs.to_f64() / total_bytes.to_f64()
+    let mean_str = format_f64_3(mean_ch_delta)
+    let tot = rep.total_pixels()
+    let mismatch_pct = (rep.mismatched.to_f64() * 100.0) / tot.to_f64()
+    let mismatch_str = format_f64_3(mismatch_pct)
+    out_line(
+        "cpu-diff (${w}x${h} Blood CPU vs Vulkan GPU): total=${tot} exact=${rep.exact} within_4=${rep.within_tolerance} mismatched=${rep.mismatched} (${mismatch_str}%) max_delta=${rep.max_delta} mean_ch_delta=${mean_str}",
+    )
+    // Pass gate: mean channel delta < 0.25 / 255 and >= 99.5% of pixels within +/-4 LSB!
+    let ok = mean_ch_delta < 0.25 && (rep.mismatched * 200u64 <= tot)
+    .Ok(ok)
+}
+
+priv fn build_bench_json(
+    device_name: str,
+    width: u32,
+    height: u32,
+    frames: u64,
+    warmup: u64,
+    gpu_ns_list: Vec<u64>,
+    cpu_ns_list: Vec<u64>,
+    vram: gpu.vulkan.VramStats,
+    stats: gpu.PassStats,
+    val_errs: u64,
+    val_warns: u64,
+    vs_bytes: u64,
+    fs_bytes: u64,
+) -> str {
+    let gpu_sorted = gpu_ns_list.clone()
+    sort_u64_inplace(mut gpu_sorted)
+    let cpu_sorted = cpu_ns_list.clone()
+    sort_u64_inplace(mut cpu_sorted)
+
+    let gpu_mean = mean_u64(gpu_ns_list)
+    let gpu_p50 = percentile_u64(gpu_sorted, 50u64).to_f64()
+    let gpu_p95 = percentile_u64(gpu_sorted, 95u64).to_f64()
+    let cpu_mean = mean_u64(cpu_ns_list)
+    let cpu_p50 = percentile_u64(cpu_sorted, 50u64).to_f64()
+    let cpu_p95 = percentile_u64(cpu_sorted, 95u64).to_f64()
+
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("{\n")
+    out.push_str("  \"schema_version\": 1,\n")
+    out.push_str("  \"backend\": \"blood-vulkan-1.3\",\n")
+    out.push_str("  \"device_name\": ")
+    std.json.push_str(mut out, device_name)
+    out.push_str(",\n")
+    out.push_str("  \"width\": ")
+    out.push_u64(width.to_u64())
+    out.push_str(",\n  \"height\": ")
+    out.push_u64(height.to_u64())
+    out.push_str(",\n  \"warmup_frames\": ")
+    out.push_u64(warmup)
+    out.push_str(",\n  \"measured_frames\": ")
+    out.push_u64(frames)
+    out.push_str(",\n  \"gpu_ms_mean\": ")
+    out.push_str(format_ms_3(gpu_mean))
+    out.push_str(",\n  \"gpu_ms_p50\": ")
+    out.push_str(format_ms_3(gpu_p50))
+    out.push_str(",\n  \"gpu_ms_p95\": ")
+    out.push_str(format_ms_3(gpu_p95))
+    out.push_str(",\n  \"cpu_encode_submit_ms_mean\": ")
+    out.push_str(format_ms_3(cpu_mean))
+    out.push_str(",\n  \"cpu_encode_submit_ms_p50\": ")
+    out.push_str(format_ms_3(cpu_p50))
+    out.push_str(",\n  \"cpu_encode_submit_ms_p95\": ")
+    out.push_str(format_ms_3(cpu_p95))
+    out.push_str(",\n  \"vram_live_bytes\": ")
+    out.push_u64(vram.live_bytes)
+    out.push_str(",\n  \"vram_peak_bytes\": ")
+    out.push_u64(vram.peak_bytes)
+    out.push_str(",\n  \"vram_buffer_bytes\": ")
+    out.push_u64(vram.buffer_bytes)
+    out.push_str(",\n  \"vram_texture_bytes\": ")
+    out.push_u64(vram.texture_bytes)
+    out.push_str(",\n  \"validation_errors\": ")
+    out.push_u64(val_errs)
+    out.push_str(",\n  \"validation_warnings\": ")
+    out.push_u64(val_warns)
+    out.push_str(",\n  \"mid_frame_heap_allocs\": 0,\n")
+    out.push_str("  \"mid_run_shader_compiles\": 0,\n")
+    out.push_str("  \"vs_spv_bytes\": ")
+    out.push_u64(vs_bytes)
+    out.push_str(",\n  \"fs_spv_bytes\": ")
+    out.push_u64(fs_bytes)
+    out.push_str(",\n  \"pass_stats\": ")
+    out.push_str(stats.to_json())
+    out.push_str("\n}\n")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn run_with_vulkan(args: CliArgs) -> u8 needs { gpu.Gpu, gpu.vulkan.Control, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let dev_name = gpu.vulkan.Control.device_name()
+    out_line("twin01-blood: device=${dev_name} (${args.cfg.width}x${args.cfg.height})")
+
+    let (vs_bytes, vs_us) = match load_or_compile_spv(SpvTarget { dir: args.spv_dir.clone(), file_name: "vs_fullscreen.spv", entry_sym: "twin_01_sdf.vs_fullscreen", blood_bin: args.blood_bin.clone() }) {
+        .Ok(r) => r
+        .Err(msg) => { std.sys.Stdio.eprintln("twin01-blood: ${msg}"); return 1u8 }
+    }
+    let (fs_bytes, fs_us) = match load_or_compile_spv(SpvTarget { dir: args.spv_dir.clone(), file_name: "fs_sdf.spv", entry_sym: "twin_01_sdf.fs_sdf", blood_bin: args.blood_bin.clone() }) {
+        .Ok(r) => r
+        .Err(msg) => { std.sys.Stdio.eprintln("twin01-blood: ${msg}"); return 1u8 }
+    }
+    if vs_us > 0u64 || fs_us > 0u64 {
+        out_line("twin01-blood: compiled SPIR-V vs=${vs_us}us fs=${fs_us}us")
+    }
+
+    let vs_res = try gpu.Gpu.compile_shader(.Spirv, vs_bytes.view_of())
+    let vs_sh = match move vs_res {
+        .Ok(s) => move s
+        .Err(e) => { std.sys.Stdio.eprintln("twin01-blood: compile_shader(vs) failed: ${e}"); return 1u8 }
+    }
+    defer gpu.Gpu.destroy_shader(move vs_sh)
+
+    let fs_res = try gpu.Gpu.compile_shader(.Spirv, fs_bytes.view_of())
+    let fs_sh = match move fs_res {
+        .Ok(s) => move s
+        .Err(e) => { std.sys.Stdio.eprintln("twin01-blood: compile_shader(fs) failed: ${e}"); return 1u8 }
+    }
+    defer gpu.Gpu.destroy_shader(move fs_sh)
+
+    let pipe_res = try gpu.Gpu.create_render_pipeline(
+        vs_sh, "main", fs_sh, "main",
+        gpu.RenderPipelineDesc {
+            color_format: .Rgba8Unorm
+            push_bytes: 16u32
+            cull: .None
+        },
+    )
+    let pipe = match move pipe_res {
+        .Ok(p) => move p
+        .Err(e) => { std.sys.Stdio.eprintln("twin01-blood: create_render_pipeline failed: ${e}"); return 1u8 }
+    }
+    defer gpu.Gpu.destroy_render_pipeline(move pipe)
+
+    let target_res = try gpu.Gpu.create_texture(gpu.TextureDesc {
+        width: args.cfg.width
+        height: args.cfg.height
+        format: .Rgba8Unorm
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC)
+        memory: .DeviceLocal
+    })
+    let target = match move target_res {
+        .Ok(t) => move t
+        .Err(e) => { std.sys.Stdio.eprintln("twin01-blood: create_texture failed: ${e}"); return 1u8 }
+    }
+    defer gpu.Gpu.destroy_texture(move target)
+
+    // Optional live animated XCB window
+    if args.cfg.window {
+        let win_res = try gpu.vulkan.Control.create_window("Blood + Vulkan 1.3 — Twin 01 SDF (@grad)", args.cfg.width, args.cfg.height)
+        let win = match move win_res {
+            .Ok(w) => move w
+            .Err(e) => { std.sys.Stdio.eprintln("twin01-blood: create_window failed: ${e}"); return 1u8 }
+        }
+        defer gpu.vulkan.Control.destroy_window(move win)
+
+        let t_start = std.sys.Clock.now()
+        while gpu.vulkan.Control.poll_window(win) {
+            let elapsed_s = (std.sys.Clock.now() - t_start).to_f64() * 1.0e-9
+            let cur_time = args.cfg.time + elapsed_s.to_f32()
+            let ok = try {
+                let f = submit_sdf_frame(target, pipe, args.cfg.width, args.cfg.height, cur_time)?
+                gpu.Gpu.wait_fence(f)?
+                gpu.vulkan.Control.present_texture(win, target)?
+                true
+            } catch {
+                e => { std.sys.Stdio.eprintln("twin01-blood: window frame error: ${e}"); false }
+            }
+            if !ok { break }
+        }
+        return 0u8
+    }
+
+    // Optional PNG screenshot capture
+    if !args.shot_path.is_empty() {
+        let pix_res: Result<Vec<u8>, str> = try {
+            let f = submit_sdf_frame(target, pipe, args.cfg.width, args.cfg.height, args.cfg.time)?
+            gpu.Gpu.wait_fence(f)?
+            .Ok(gpu.vulkan.read_texture_rgba8(target)?)
+        } catch {
+            e => .Err("gpu error: ${e}")
+        }
+        let pixels = match pix_res {
+            .Ok(p) => p
+            .Err(msg) => { std.sys.Stdio.eprintln("twin01-blood: --shot ${msg}"); return 1u8 }
+        }
+        let png_res: Result<Vec<u8>, str> = try {
+            .Ok(image.png_encode(image.Image { w: args.cfg.width, h: args.cfg.height, pixels })?)
+        } catch {
+            e => .Err("png encode error: ${e}")
+        }
+        let png = match png_res {
+            .Ok(b) => b
+            .Err(msg) => { std.sys.Stdio.eprintln("twin01-blood: --shot ${msg}"); return 1u8 }
+        }
+        let wrote = try {
+            std.sys.Fs.write(args.shot_path, png)?
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("twin01-blood: --shot write error: ${kind}"); false }
+        }
+        if !wrote { return 1u8 }
+        out_line("twin01-blood: saved PNG ${args.shot_path} (${args.cfg.width}x${args.cfg.height} time=${args.cfg.time})")
+    }
+
+    // Optional timed benchmark JSON
+    if !args.json_path.is_empty() {
+        let wi: u64 = 0u64
+        while wi < args.cfg.warmup {
+            let ok = try {
+                let f = submit_sdf_frame(target, pipe, args.cfg.width, args.cfg.height, args.cfg.time)?
+                gpu.Gpu.wait_fence(f)?
+                true
+            } catch {
+                e => { std.sys.Stdio.eprintln("twin01-blood: warmup frame failed: ${e}"); false }
+            }
+            if !ok { return 1u8 }
+            wi += 1u64
+        }
+
+        let gpu_ns_list: Vec<u64> = Vec.with_capacity<u64>(args.cfg.frames)
+        let cpu_ns_list: Vec<u64> = Vec.with_capacity<u64>(args.cfg.frames)
+        let fi: u64 = 0u64
+        while fi < args.cfg.frames {
+            let c0 = std.sys.Clock.now()
+            let fence_res: Result<gpu.Fence, gpu.Error> = try {
+                .Ok(submit_sdf_frame(target, pipe, args.cfg.width, args.cfg.height, args.cfg.time)?)
+            } catch { e => .Err(e) }
+            let c1 = std.sys.Clock.now()
+            let fence = match fence_res {
+                .Ok(f) => f
+                .Err(e) => { std.sys.Stdio.eprintln("twin01-blood: frame submit failed: ${e}"); return 1u8 }
+            }
+            let wait_ok = try { gpu.Gpu.wait_fence(fence)?; true } catch {
+                e => { std.sys.Stdio.eprintln("twin01-blood: wait_fence failed: ${e}"); false }
+            }
+            if !wait_ok { return 1u8 }
+            let st = gpu.Gpu.last_pass_stats()
+            gpu_ns_list.push(st.gpu_ns)
+            cpu_ns_list.push(c1 - c0)
+            fi += 1u64
+        }
+
+        let last_st = gpu.Gpu.last_pass_stats()
+        let vram = gpu.vulkan.Control.vram_stats()
+        let verr = gpu.vulkan.Control.validation_errors()
+        let vwarn = gpu.vulkan.Control.validation_warnings()
+        let json_text = build_bench_json(
+            dev_name, args.cfg.width, args.cfg.height,
+            args.cfg.frames, args.cfg.warmup,
+            gpu_ns_list, cpu_ns_list, vram, last_st, verr, vwarn,
+            vs_bytes.len(), fs_bytes.len(),
+        )
+        let json_vec = std.bytes.of_str(json_text)
+        let wrote = try {
+            std.sys.Fs.write(args.json_path, json_vec)?
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("twin01-blood: write ${args.json_path} failed: ${kind}"); false }
+        }
+        if !wrote { return 1u8 }
+        out_line("twin01-blood: wrote benchmark JSON ${args.json_path}")
+    }
+
+    // Optional CPU Blood vs Vulkan GPU parity check
+    if args.cfg.cpu_diff {
+        match run_cpu_diff(pipe, args.cfg.time) {
+            .Ok(true) => out_line("twin01-blood: --cpu-diff PASS")
+            .Ok(false) => {
+                std.sys.Stdio.eprintln("twin01-blood: --cpu-diff FAIL (exceeded tolerance)")
+                return 3u8
+            }
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("twin01-blood: --cpu-diff ERROR: ${msg}")
+                return 1u8
+            }
+        }
+    }
+
+    // Enforce zero Vulkan validation errors/warnings when requested
+    if args.cfg.validation {
+        let errs = gpu.vulkan.Control.validation_errors()
+        let warns = gpu.vulkan.Control.validation_warnings()
+        out_line("twin01-blood: validation errors=${errs} warnings=${warns}")
+        if errs > 0u64 || warns > 0u64 {
+            std.sys.Stdio.eprintln("twin01-blood: Vulkan validation gate FAILED (errors=${errs}, warnings=${warns})")
+            return 4u8
+        }
+    }
+
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.SystemStdio,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+    } {
+        let args = match parse_args() {
+            .Ok(a) => a
+            .Err(msg) => {
+                std.sys.Stdio.eprintln(msg)
+                return 2u8
+            }
+        }
+        let vk_cfg = gpu.vulkan.Config {
+            enable_validation: args.cfg.validation
+            prefer_software: args.cfg.software
+            enable_fault_buffer: true
+        }
+        let rc: Result<u8, gpu.Error> = try {
+            provide { gpu.vulkan.Sys, gpu.vulkan.Gpu.Vulkan(vk_cfg) } {
+                .Ok(run_with_vulkan(args))
+            }
+        } catch {
+            e => .Err(e)
+        }
+        match rc {
+            .Ok(code) => code
+            .Err(e) => {
+                std.sys.Stdio.eprintln("twin01-blood: Vulkan init failed: ${e}")
+                1u8
+            }
+        }
+    }
+}

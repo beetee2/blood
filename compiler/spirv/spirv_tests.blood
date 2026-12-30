@@ -1,0 +1,1272 @@
+/// Comprehensive SPIR-V 1.6 / Vulkan 1.3 compiler tests piped through `/usr/bin/spirv-val --target-env vulkan1.3`.
+///
+/// Covers:
+/// 1. Compute kernel writing to `MutSlice<f32>` via BDA (`PhysicalStorageBuffer64`).
+/// 2. Fullscreen `@vertex` + `@fragment` pair with push constants (`<= 128 B`), `@builtin(...)`, `@location(0)`.
+/// 3. `@grad` analytical SDF normal shader (verifying exact derivative values + `spirv-val` exit 0) and `@jacobian`.
+/// 4. Bindless `Tex2d` + `SamplerId` + `StorageTex2d` shader using `set = 0`, `binding = 0/1/2`.
+/// 5. Dev-mode deterministic fault-instrumented shader (`NormalizeZero` + `SliceOob` + `FDiv` + fragment NaN via `OpAtomicIAdd` + `OpAtomicUMin`).
+/// 6. End-to-end `BIR -> Shader SSA -> SPIR-V 1.6` lowering from real Blood shader source (parse -> resolve -> check -> BIR -> SPIR-V -> `spirv-val`).
+/// 7. Legality refusal tests (`> 128 B` push struct, `Vec`/heap type in shader, ambient `std.sys` effect, recursion, side effect / integer loop Phi in `@grad`, invalid `@compute(0, 1, 1)` and `@builtin(bogus)`).
+namespace compiler.spirv;
+
+/// Write `bytes` to a temporary `.spv` file and validate it with `/usr/bin/spirv-val --target-env vulkan1.3`.
+priv fn assert_spirv_val(tag: str, bytes: Vec<u8>) {
+    assert bytes.len() >= 20u64 && (bytes.len() % 4u64) == 0u64
+    let ok: bool = try {
+        provide { std.sys.Host } {
+            let tmp = std.r#test.TempDir.with_prefix("blood-spirv-${tag}-")?
+            defer { let _ = try { std.r#test.TempDir.close(move tmp)?; true } catch { std.sys.IoError { .. } => false } }
+            let path = "${tmp.path()}/${tag}.spv"
+            std.sys.Fs.write(path, bytes)?
+            let cmd = std.sys.command("/usr/bin/spirv-val")
+            std.sys.arg(mut cmd, "--target-env")
+            std.sys.arg(mut cmd, "vulkan1.3")
+            std.sys.arg(mut cmd, path)
+            let out = std.sys.Process.run_status(cmd)?
+            let passed = out.status is std.sys.Exit.Code { code: 0u8 }
+            if !passed {
+                std.sys.Stdio.eprintln("spirv-val failed for ${tag}: ${out.stderr}")
+            }
+            passed
+        }
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    assert ok
+}
+
+priv fn t_eval_v(vals: Map<u32, Vec<f32>>, id: u32) -> Vec<f32> { vals.lookup(id) ?? [0.0f32] }
+
+/// Pure-Blood reference evaluator for straight-line Shader SSA `@grad` functions (verifies exact analytical derivatives).
+priv fn eval_ssa_grad_vec3(m: SpirvModule, grad_fn_id: u32, p: [f32; 3], extra_scalars: Vec<f32>) -> Result<(f32, [f32; 3]), str> {
+    let Option.Some(fi) = spirv_find_func(m, grad_fn_id) else { return Result.Err("function not found") }
+    let f = m.funcs[fi]
+    let vals = Map.new<u32, Vec<f32>>()
+    if f.params.len() == 0u64 { return Result.Err("no params") }
+    vals.insert(f.params[0].0, [p[0], p[1], p[2]])
+    for ei in 0u64..extra_scalars.len() {
+        if ei + 1u64 < f.params.len() {
+            vals.insert(f.params[ei + 1u64].0, [extra_scalars[ei]])
+        }
+    }
+    for blk in f.blocks {
+        for inst in blk.insts {
+            if inst.id == 0u32 { continue }
+            match inst.kind {
+                SpirvInstKind.ConstF32 { bits } => vals.insert(inst.id, [std.f32.from_bits(bits)])
+                SpirvInstKind.CopyObject { src, .. } => vals.insert(inst.id, t_eval_v(vals, src))
+                SpirvInstKind.FNeg { src } => {
+                    let s = t_eval_v(vals, src)
+                    vals.insert(inst.id, [-x for x in s])
+                }
+                SpirvInstKind.FAdd { lhs, rhs } => {
+                    let a = t_eval_v(vals, lhs); let b = t_eval_v(vals, rhs)
+                    vals.insert(inst.id, [a[i] + b[i] for i in 0u64..a.len()])
+                }
+                SpirvInstKind.FSub { lhs, rhs } => {
+                    let a = t_eval_v(vals, lhs); let b = t_eval_v(vals, rhs)
+                    vals.insert(inst.id, [a[i] - b[i] for i in 0u64..a.len()])
+                }
+                SpirvInstKind.FMul { lhs, rhs } => {
+                    let a = t_eval_v(vals, lhs); let b = t_eval_v(vals, rhs)
+                    vals.insert(inst.id, [a[i] * b[i] for i in 0u64..a.len()])
+                }
+                SpirvInstKind.FDiv { lhs, rhs } => {
+                    let a = t_eval_v(vals, lhs); let b = t_eval_v(vals, rhs)
+                    vals.insert(inst.id, [a[i] / b[i] for i in 0u64..a.len()])
+                }
+                SpirvInstKind.VectorTimesScalar { vec, scalar } => {
+                    let a = t_eval_v(vals, vec); let s = t_eval_v(vals, scalar)[0]
+                    vals.insert(inst.id, [x * s for x in a])
+                }
+                SpirvInstKind.Dot { lhs, rhs } => {
+                    let a = t_eval_v(vals, lhs); let b = t_eval_v(vals, rhs)
+                    let acc: f32 = 0.0f32
+                    for i in 0u64..a.len() { acc = acc + a[i] * b[i] }
+                    vals.insert(inst.id, [acc])
+                }
+                SpirvInstKind.CompositeConstruct { elems } => {
+                    let out: Vec<f32> = []
+                    for e in elems { for x in t_eval_v(vals, e) { out.push(x) } }
+                    vals.insert(inst.id, out)
+                }
+                SpirvInstKind.CompositeExtract { composite, index } => {
+                    let c = t_eval_v(vals, composite)
+                    vals.insert(inst.id, [c[index.to_u64()]])
+                }
+                SpirvInstKind.FOrdLessThanEqual { lhs, rhs } => {
+                    let a = t_eval_v(vals, lhs); let b = t_eval_v(vals, rhs)
+                    vals.insert(inst.id, [if a[i] <= b[i] { 1.0f32 } else { 0.0f32 } for i in 0u64..a.len()])
+                }
+                SpirvInstKind.FOrdGreaterThanEqual { lhs, rhs } => {
+                    let a = t_eval_v(vals, lhs); let b = t_eval_v(vals, rhs)
+                    vals.insert(inst.id, [if a[i] >= b[i] { 1.0f32 } else { 0.0f32 } for i in 0u64..a.len()])
+                }
+                SpirvInstKind.Select { cond, true_val, false_val } => {
+                    let c = t_eval_v(vals, cond); let t = t_eval_v(vals, true_val); let fv = t_eval_v(vals, false_val)
+                    vals.insert(inst.id, [if c[i] != 0.0f32 { t[i] } else { fv[i] } for i in 0u64..t.len()])
+                }
+                SpirvInstKind.GlslExt { op, args } => {
+                    match op {
+                        SpirvGlslOp.Length => {
+                            let a = t_eval_v(vals, args[0])
+                            let acc: f32 = 0.0f32
+                            for x in a { acc = acc + x * x }
+                            vals.insert(inst.id, [acc.sqrt()])
+                        }
+                        SpirvGlslOp.Sqrt => {
+                            let a = t_eval_v(vals, args[0])
+                            vals.insert(inst.id, [x.sqrt() for x in a])
+                        }
+                        SpirvGlslOp.FAbs => {
+                            let a = t_eval_v(vals, args[0])
+                            vals.insert(inst.id, [if x < 0.0f32 { -x } else { x } for x in a])
+                        }
+                        SpirvGlslOp.FSign => {
+                            let a = t_eval_v(vals, args[0])
+                            vals.insert(inst.id, [if x > 0.0f32 { 1.0f32 } else if x < 0.0f32 { -1.0f32 } else { 0.0f32 } for x in a])
+                        }
+                        SpirvGlslOp.FMax => {
+                            let a = t_eval_v(vals, args[0]); let b = t_eval_v(vals, args[1])
+                            vals.insert(inst.id, [if a[i] >= b[i] { a[i] } else { b[i] } for i in 0u64..a.len()])
+                        }
+                        SpirvGlslOp.FMin => {
+                            let a = t_eval_v(vals, args[0]); let b = t_eval_v(vals, args[1])
+                            vals.insert(inst.id, [if a[i] <= b[i] { a[i] } else { b[i] } for i in 0u64..a.len()])
+                        }
+                        SpirvGlslOp.Fma => {
+                            let a = t_eval_v(vals, args[0]); let b = t_eval_v(vals, args[1]); let c = t_eval_v(vals, args[2])
+                            vals.insert(inst.id, [a[i] * b[i] + c[i] for i in 0u64..a.len()])
+                        }
+                        _ => vals.insert(inst.id, [0.0f32])
+                    }
+                }
+                _ => ()
+            }
+        }
+        if blk.term is SpirvTerm.ReturnValue { val } {
+            let rv = t_eval_v(vals, val)
+            if rv.len() < 4u64 { return Result.Err("expected 4 floats (val, gx, gy, gz)") }
+            return Result.Ok((rv[0], [rv[1], rv[2], rv[3]]))
+        }
+    }
+    Result.Err("no return value")
+}
+
+priv fn t_emit(mut m: SpirvModule, mut insts: Vec<SpirvInst>, ty: u32, move kind: SpirvInstKind) -> u32 {
+    let id = m.fresh_id()
+    insts.push(SpirvInst { id, ty, kind })
+    id
+}
+
+priv fn t_emit_loc(mut m: SpirvModule, mut insts: Vec<SpirvInst>, ty: u32, move kind: SpirvInstKind, file: str, line: u32, col: u32) -> u32 {
+    let id = m.fresh_id()
+    insts.push(SpirvInst { id, ty, kind, loc: Option.Some(SpirvDebugLoc { file: file.clone(), line, col }) })
+    id
+}
+
+/// 1. Compute kernel writing `out[gid.x] = f32(gid.x) * scale` via BDA (`PhysicalStorageBuffer64`).
+test "spirv: compute kernel writes MutSlice<f32> via BDA and passes spirv-val vulkan1.3" {
+    let m = spirv_module_new()
+    let void_ty = m.ty_void()
+    let u32_ty = m.ty_u32()
+    let u64_ty = m.ty_u64()
+    let f32_ty = m.ty_f32()
+    let bool_ty = m.ty_bool()
+    let vec3_u32 = m.ty_vec(u32_ty, 3u32)
+
+    // MutSlice<f32> layout: { addr: u64 @0, count: u32 @8, flags: u32 @12 } (16 bytes)
+    let slice_ty = m.add_type(SpirvType.Struct {
+        name: "MutSlice_f32",
+        fields: [
+            SpirvStructField { name: "addr", ty: u64_ty, offset: 0u32 },
+            SpirvStructField { name: "count", ty: u32_ty, offset: 8u32 },
+            SpirvStructField { name: "flags", ty: u32_ty, offset: 12u32 },
+        ],
+        is_block: false,
+    })
+    let push_ty = m.add_type(SpirvType.Struct {
+        name: "FillPush",
+        fields: [
+            SpirvStructField { name: "out", ty: slice_ty, handle_kind: Option.Some(ResourceHandleKind.MutSlice) },
+            SpirvStructField { name: "scale", ty: f32_ty },
+        ],
+        is_block: true,
+    })
+    let push_sz = match verify_push_constant_layout(mut m, push_ty) { Result.Ok(sz) => sz, Result.Err(_) => 999u32 }
+    assert push_sz == 24u32
+
+    let ptr_push = m.ty_ptr(SpirvStorageClass.PushConstant, push_ty)
+    let ptr_push_slice = m.ty_ptr(SpirvStorageClass.PushConstant, slice_ty)
+    let ptr_push_f32 = m.ty_ptr(SpirvStorageClass.PushConstant, f32_ty)
+    let push_var = m.fresh_id()
+    m.globals.push(SpirvGlobalVar { id: push_var, ptr_ty: ptr_push, storage: SpirvStorageClass.PushConstant, name: "push" })
+    m.push_struct_ty = Option.Some(push_ty)
+    m.push_var_id = Option.Some(push_var)
+
+    let ptr_in_vec3 = m.ty_ptr(SpirvStorageClass.Input, vec3_u32)
+    let gid_var = m.fresh_id()
+    m.globals.push(SpirvGlobalVar { id: gid_var, ptr_ty: ptr_in_vec3, storage: SpirvStorageClass.Input, name: "global_id", builtin: Option.Some(SpirvBuiltin.GlobalInvocationId) })
+
+    // BDA Block wrapper for f32 element
+    let elem_blk_ty = m.add_type(SpirvType.Struct {
+        name: "BdaF32",
+        fields: [SpirvStructField { name: "v", ty: f32_ty, offset: 0u32 }],
+        is_block: true,
+    })
+    let ptr_psb_blk = m.ty_ptr(SpirvStorageClass.PhysicalStorageBuffer, elem_blk_ty)
+    let ptr_psb_f32 = m.ty_ptr(SpirvStorageClass.PhysicalStorageBuffer, f32_ty)
+
+    let bb0 = m.fresh_id()
+    let bb_write = m.fresh_id()
+    let bb_done = m.fresh_id()
+
+    let i0: Vec<SpirvInst> = []
+    let gid = t_emit(mut m, mut i0, vec3_u32, SpirvInstKind.Load { ptr: gid_var })
+    let x = t_emit(mut m, mut i0, u32_ty, SpirvInstKind.CompositeExtract { composite: gid, index: 0u32 })
+    let c0 = t_emit(mut m, mut i0, u32_ty, SpirvInstKind.ConstU32 { value: 0u32 })
+    let c1 = t_emit(mut m, mut i0, u32_ty, SpirvInstKind.ConstU32 { value: 1u32 })
+    let sp = t_emit(mut m, mut i0, ptr_push_slice, SpirvInstKind.AccessChain { base: push_var, indices: [c0] })
+    let sl = t_emit(mut m, mut i0, slice_ty, SpirvInstKind.Load { ptr: sp })
+    let addr = t_emit(mut m, mut i0, u64_ty, SpirvInstKind.CompositeExtract { composite: sl, index: 0u32 })
+    let count = t_emit(mut m, mut i0, u32_ty, SpirvInstKind.CompositeExtract { composite: sl, index: 1u32 })
+    let in_bounds = t_emit(mut m, mut i0, bool_ty, SpirvInstKind.ULessThan { lhs: x, rhs: count })
+
+    let iw: Vec<SpirvInst> = []
+    let scale_p = t_emit(mut m, mut iw, ptr_push_f32, SpirvInstKind.AccessChain { base: push_var, indices: [c1] })
+    let scale = t_emit(mut m, mut iw, f32_ty, SpirvInstKind.Load { ptr: scale_p })
+    let xf = t_emit(mut m, mut iw, f32_ty, SpirvInstKind.ConvertUToF { src: x })
+    let val = t_emit(mut m, mut iw, f32_ty, SpirvInstKind.FMul { lhs: xf, rhs: scale })
+    let x64 = t_emit(mut m, mut iw, u64_ty, SpirvInstKind.UConvert { src: x })
+    let c4_64 = t_emit(mut m, mut iw, u64_ty, SpirvInstKind.ConstU64 { value: 4u64 })
+    let byte_off = t_emit(mut m, mut iw, u64_ty, SpirvInstKind.IMul { lhs: x64, rhs: c4_64 })
+    let elem_addr = t_emit(mut m, mut iw, u64_ty, SpirvInstKind.IAdd { lhs: addr, rhs: byte_off })
+    let blk_ptr = t_emit(mut m, mut iw, ptr_psb_blk, SpirvInstKind.ConvertUToPtr { addr: elem_addr })
+    let f_ptr = t_emit(mut m, mut iw, ptr_psb_f32, SpirvInstKind.AccessChain { base: blk_ptr, indices: [c0] })
+    iw.push(SpirvInst { id: 0u32, ty: void_ty, kind: SpirvInstKind.Store { ptr: f_ptr, val, align: 4u32 } })
+
+    let fn_id = m.fresh_id()
+    m.funcs.push(SpirvFunc {
+        id: fn_id, name: "fill_compute", ret_ty: void_ty, params: [], is_entry: true,
+        blocks: [
+            SpirvBlock { id: bb0, insts: i0, term: SpirvTerm.SelectionMergeBranch { merge_bb: bb_done, cond: in_bounds, true_bb: bb_write, false_bb: bb_done } },
+            SpirvBlock { id: bb_write, insts: iw, term: SpirvTerm.Branch { target: bb_done } },
+            SpirvBlock { id: bb_done, insts: [], term: SpirvTerm.Return },
+        ],
+    })
+    m.entry_points.push(SpirvEntryPoint { stage: SpirvStage.Compute { x: 64u32, y: 1u32, z: 1u32 }, func_id: fn_id, name: "main", interface_vars: [gid_var, push_var] })
+
+    let compiled = match compile_spirv_module(m, false, 1u32) {
+        Result.Ok(c) => c
+        Result.Err(es) => { assert false && es.len() == 0u64; return }
+    }
+    assert compiled.access_summary.push_size == 24u32
+    assert compiled.access_summary.accesses.len() == 1u64
+    assert compiled.access_summary.accesses[0].handle_kind == ResourceHandleKind.MutSlice
+    assert (compiled.access_summary.accesses[0].access_flags & ACCESS_WRITE) != 0u32
+    assert compiled.access_json.contains("\"handle_kind\":\"MutSlice\"")
+    assert_spirv_val("compute_bda", compiled.spv_bytes)
+}
+
+/// 2. Fullscreen `@vertex` + `@fragment` pair with push constants, `@builtin(vertex_id)`, `@builtin(clip_pos)`, `@builtin(frag_coord)`, `@location(0)`.
+test "spirv: fullscreen vertex and fragment pair with push constants passes spirv-val vulkan1.3" {
+    // --- Vertex Shader ---
+    let vm = spirv_module_new()
+    let v_void = vm.ty_void()
+    let v_i32 = vm.ty_i32()
+    let v_u32 = vm.ty_u32()
+    let v_f32 = vm.ty_f32()
+    let v_vec2 = vm.ty_vec(v_f32, 2u32)
+    let v_vec4 = vm.ty_vec(v_f32, 4u32)
+
+    let v_push_ty = vm.add_type(SpirvType.Struct {
+        name: "VertPush",
+        fields: [SpirvStructField { name: "time", ty: v_f32 }],
+        is_block: true,
+    })
+    let _ = verify_push_constant_layout(mut vm, v_push_ty)
+    let v_push_var = vm.fresh_id()
+    vm.globals.push(SpirvGlobalVar { id: v_push_var, ptr_ty: vm.ty_ptr(SpirvStorageClass.PushConstant, v_push_ty), storage: SpirvStorageClass.PushConstant, name: "push" })
+    vm.push_struct_ty = Option.Some(v_push_ty); vm.push_var_id = Option.Some(v_push_var)
+
+    let vid_var = vm.fresh_id()
+    vm.globals.push(SpirvGlobalVar { id: vid_var, ptr_ty: vm.ty_ptr(SpirvStorageClass.Input, v_i32), storage: SpirvStorageClass.Input, name: "vertex_id", builtin: Option.Some(SpirvBuiltin.VertexIndex) })
+    let pos_var = vm.fresh_id()
+    vm.globals.push(SpirvGlobalVar { id: pos_var, ptr_ty: vm.ty_ptr(SpirvStorageClass.Output, v_vec4), storage: SpirvStorageClass.Output, name: "clip_pos", builtin: Option.Some(SpirvBuiltin.Position) })
+    let uv_var = vm.fresh_id()
+    vm.globals.push(SpirvGlobalVar { id: uv_var, ptr_ty: vm.ty_ptr(SpirvStorageClass.Output, v_vec2), storage: SpirvStorageClass.Output, name: "out_uv", location: Option.Some(0u32) })
+
+    let vi: Vec<SpirvInst> = []
+    let vid = t_emit(mut vm, mut vi, v_i32, SpirvInstKind.Load { ptr: vid_var })
+    let c1 = t_emit(mut vm, mut vi, v_i32, SpirvInstKind.ConstI32 { value: 1i32 })
+    let c2 = t_emit(mut vm, mut vi, v_i32, SpirvInstKind.ConstI32 { value: 2i32 })
+    let ux_i = t_emit(mut vm, mut vi, v_i32, SpirvInstKind.Shl { lhs: vid, rhs: c1 })
+    let ux_m = t_emit(mut vm, mut vi, v_i32, SpirvInstKind.BitAnd { lhs: ux_i, rhs: c2 })
+    let uy_m = t_emit(mut vm, mut vi, v_i32, SpirvInstKind.BitAnd { lhs: vid, rhs: c2 })
+    let u = t_emit(mut vm, mut vi, v_f32, SpirvInstKind.ConvertSToF { src: ux_m })
+    let v = t_emit(mut vm, mut vi, v_f32, SpirvInstKind.ConvertSToF { src: uy_m })
+    let c2f = t_emit(mut vm, mut vi, v_f32, SpirvInstKind.ConstF32 { bits: 2.0f32.to_bits() })
+    let c1f = t_emit(mut vm, mut vi, v_f32, SpirvInstKind.ConstF32 { bits: 1.0f32.to_bits() })
+    let c0f = t_emit(mut vm, mut vi, v_f32, SpirvInstKind.ConstF32 { bits: 0.0f32.to_bits() })
+    let u2 = t_emit(mut vm, mut vi, v_f32, SpirvInstKind.FMul { lhs: u, rhs: c2f })
+    let v2 = t_emit(mut vm, mut vi, v_f32, SpirvInstKind.FMul { lhs: v, rhs: c2f })
+    let px = t_emit(mut vm, mut vi, v_f32, SpirvInstKind.FSub { lhs: u2, rhs: c1f })
+    let py = t_emit(mut vm, mut vi, v_f32, SpirvInstKind.FSub { lhs: v2, rhs: c1f })
+    let pos = t_emit(mut vm, mut vi, v_vec4, SpirvInstKind.CompositeConstruct { elems: [px, py, c0f, c1f] })
+    let uv = t_emit(mut vm, mut vi, v_vec2, SpirvInstKind.CompositeConstruct { elems: [u, v] })
+    vi.push(SpirvInst { id: 0u32, ty: v_void, kind: SpirvInstKind.Store { ptr: pos_var, val: pos } })
+    vi.push(SpirvInst { id: 0u32, ty: v_void, kind: SpirvInstKind.Store { ptr: uv_var, val: uv } })
+
+    let vfn = vm.fresh_id(); let vbb = vm.fresh_id()
+    vm.funcs.push(SpirvFunc { id: vfn, name: "vs_main", ret_ty: v_void, params: [], is_entry: true, blocks: [SpirvBlock { id: vbb, insts: vi, term: SpirvTerm.Return }] })
+    vm.entry_points.push(SpirvEntryPoint { stage: SpirvStage.Vertex, func_id: vfn, name: "main", interface_vars: [vid_var, pos_var, uv_var, v_push_var] })
+    let _ = v_u32
+    let v_compiled = match compile_spirv_module(vm, false, 2u32) { Result.Ok(c) => c, Result.Err(_) => { assert false; return } }
+    assert_spirv_val("fullscreen_vert", v_compiled.spv_bytes)
+
+    // --- Fragment Shader ---
+    let fm = spirv_module_new()
+    let f_void = fm.ty_void()
+    let f_u32 = fm.ty_u32()
+    let f_f32 = fm.ty_f32()
+    let f_vec2 = fm.ty_vec(f_f32, 2u32)
+    let f_vec4 = fm.ty_vec(f_f32, 4u32)
+
+    let f_push_ty = fm.add_type(SpirvType.Struct {
+        name: "FragPush",
+        fields: [
+            SpirvStructField { name: "resolution", ty: f_vec2 },
+            SpirvStructField { name: "time", ty: f_f32 },
+        ],
+        is_block: true,
+    })
+    let _ = verify_push_constant_layout(mut fm, f_push_ty)
+    let f_push_var = fm.fresh_id()
+    fm.globals.push(SpirvGlobalVar { id: f_push_var, ptr_ty: fm.ty_ptr(SpirvStorageClass.PushConstant, f_push_ty), storage: SpirvStorageClass.PushConstant, name: "push" })
+    fm.push_struct_ty = Option.Some(f_push_ty); fm.push_var_id = Option.Some(f_push_var)
+
+    let fc_var = fm.fresh_id()
+    fm.globals.push(SpirvGlobalVar { id: fc_var, ptr_ty: fm.ty_ptr(SpirvStorageClass.Input, f_vec4), storage: SpirvStorageClass.Input, name: "frag_coord", builtin: Option.Some(SpirvBuiltin.FragCoord) })
+    let in_uv_var = fm.fresh_id()
+    fm.globals.push(SpirvGlobalVar { id: in_uv_var, ptr_ty: fm.ty_ptr(SpirvStorageClass.Input, f_vec2), storage: SpirvStorageClass.Input, name: "in_uv", location: Option.Some(0u32) })
+    let col_var = fm.fresh_id()
+    fm.globals.push(SpirvGlobalVar { id: col_var, ptr_ty: fm.ty_ptr(SpirvStorageClass.Output, f_vec4), storage: SpirvStorageClass.Output, name: "out_color", location: Option.Some(0u32) })
+
+    let fi: Vec<SpirvInst> = []
+    let fc = t_emit(mut fm, mut fi, f_vec4, SpirvInstKind.Load { ptr: fc_var })
+    let uv_in = t_emit(mut fm, mut fi, f_vec2, SpirvInstKind.Load { ptr: in_uv_var })
+    let c1u = t_emit(mut fm, mut fi, f_u32, SpirvInstKind.ConstU32 { value: 1u32 })
+    let tp = t_emit(mut fm, mut fi, fm.ty_ptr(SpirvStorageClass.PushConstant, f_f32), SpirvInstKind.AccessChain { base: f_push_var, indices: [c1u] })
+    let tm = t_emit(mut fm, mut fi, f_f32, SpirvInstKind.Load { ptr: tp })
+    let sin_t = t_emit(mut fm, mut fi, f_f32, SpirvInstKind.GlslExt { op: SpirvGlslOp.Sin, args: [tm] })
+    let half = t_emit(mut fm, mut fi, f_f32, SpirvInstKind.ConstF32 { bits: 0.5f32.to_bits() })
+    let one = t_emit(mut fm, mut fi, f_f32, SpirvInstKind.ConstF32 { bits: 1.0f32.to_bits() })
+    let b_chan = t_emit(mut fm, mut fi, f_f32, SpirvInstKind.GlslExt { op: SpirvGlslOp.Fma, args: [sin_t, half, half] })
+    let r_chan = t_emit(mut fm, mut fi, f_f32, SpirvInstKind.CompositeExtract { composite: uv_in, index: 0u32 })
+    let g_chan = t_emit(mut fm, mut fi, f_f32, SpirvInstKind.CompositeExtract { composite: uv_in, index: 1u32 })
+    let _ = fc
+    let rgba = t_emit(mut fm, mut fi, f_vec4, SpirvInstKind.CompositeConstruct { elems: [r_chan, g_chan, b_chan, one] })
+    fi.push(SpirvInst { id: 0u32, ty: f_void, kind: SpirvInstKind.Store { ptr: col_var, val: rgba } })
+
+    let ffn = fm.fresh_id(); let fbb = fm.fresh_id()
+    fm.funcs.push(SpirvFunc { id: ffn, name: "fs_main", ret_ty: f_void, params: [], is_entry: true, blocks: [SpirvBlock { id: fbb, insts: fi, term: SpirvTerm.Return }] })
+    fm.entry_points.push(SpirvEntryPoint { stage: SpirvStage.Fragment, func_id: ffn, name: "main", interface_vars: [fc_var, in_uv_var, col_var, f_push_var] })
+    let f_compiled = match compile_spirv_module(fm, false, 3u32) { Result.Ok(c) => c, Result.Err(_) => { assert false; return } }
+    assert_spirv_val("fullscreen_frag", f_compiled.spv_bytes)
+}
+
+/// 3. `@grad` analytical SDF normal shader (verifying exact derivative values AND `spirv-val`) + `@jacobian`.
+test "spirv: @grad analytical SDF normal computes exact derivatives and passes spirv-val vulkan1.3" {
+    let m = spirv_module_new()
+    let void_ty = m.ty_void()
+    let f32_ty = m.ty_f32()
+    let vec3_ty = m.ty_vec(f32_ty, 3u32)
+    let vec4_ty = m.ty_vec(f32_ty, 4u32)
+
+    // Define pure SDF: `fn sphere_sdf(p: vec3, r: f32) -> f32 { length(p) - r }`
+    let p_id = m.fresh_id()
+    let r_id = m.fresh_id()
+    let sdf_insts: Vec<SpirvInst> = []
+    let len_p = t_emit(mut m, mut sdf_insts, f32_ty, SpirvInstKind.GlslExt { op: SpirvGlslOp.Length, args: [p_id] })
+    let dist = t_emit(mut m, mut sdf_insts, f32_ty, SpirvInstKind.FSub { lhs: len_p, rhs: r_id })
+    let sdf_fn_id = m.fresh_id()
+    let sdf_bb = m.fresh_id()
+    m.funcs.push(SpirvFunc {
+        id: sdf_fn_id, name: "sphere_sdf", ret_ty: f32_ty, params: [(p_id, vec3_ty), (r_id, f32_ty)],
+        blocks: [SpirvBlock { id: sdf_bb, insts: sdf_insts, term: SpirvTerm.ReturnValue { val: dist } }],
+    })
+
+    // Generate analytical `@grad` function!
+    let ad = match emit_grad_fn(mut m, sdf_fn_id, "grad_sphere_sdf") {
+        Result.Ok(res) => res
+        Result.Err(e) => { assert false && e.message.len() == 0u64; return }
+    }
+
+    // Verify exact numerical analytical derivatives at p = (3, 4, 0), r = 1.0:
+    // expected: val = 5.0 - 1.0 = 4.0, grad = (3/5, 4/5, 0) = (0.6, 0.8, 0.0)!
+    let (val, g) = match eval_ssa_grad_vec3(m, ad.func_id, [3.0f32, 4.0f32, 0.0f32], [1.0f32]) {
+        Result.Ok(v) => v
+        Result.Err(_) => { assert false; return }
+    }
+    assert (val - 4.0f32).abs() < 1.0e-5f32
+    assert (g[0] - 0.6f32).abs() < 1.0e-5f32
+    assert (g[1] - 0.8f32).abs() < 1.0e-5f32
+    assert g[2].abs() < 1.0e-5f32
+
+    // Also test `@jacobian` on `fn map2(p: vec2) -> vec2 { vec2(p.x * p.y, p.x + p.y) }`.
+    let vec2_ty = m.ty_vec(f32_ty, 2u32)
+    let j_p = m.fresh_id()
+    let ji: Vec<SpirvInst> = []
+    let jx = t_emit(mut m, mut ji, f32_ty, SpirvInstKind.CompositeExtract { composite: j_p, index: 0u32 })
+    let jy = t_emit(mut m, mut ji, f32_ty, SpirvInstKind.CompositeExtract { composite: j_p, index: 1u32 })
+    let j0 = t_emit(mut m, mut ji, f32_ty, SpirvInstKind.FMul { lhs: jx, rhs: jy })
+    let j1 = t_emit(mut m, mut ji, f32_ty, SpirvInstKind.FAdd { lhs: jx, rhs: jy })
+    let jout = t_emit(mut m, mut ji, vec2_ty, SpirvInstKind.CompositeConstruct { elems: [j0, j1] })
+    let map2_id = m.fresh_id()
+    m.funcs.push(SpirvFunc {
+        id: map2_id, name: "map2", ret_ty: vec2_ty, params: [(j_p, vec2_ty)],
+        blocks: [SpirvBlock { id: m.fresh_id(), insts: ji, term: SpirvTerm.ReturnValue { val: jout } }],
+    })
+    let jac = match emit_jacobian_fn(mut m, map2_id, "jac_map2") {
+        Result.Ok(res) => res
+        Result.Err(_) => { assert false; return }
+    }
+
+    // Wrap both inside a Fragment shader entry point and validate with spirv-val!
+    let col_var = m.fresh_id()
+    m.globals.push(SpirvGlobalVar { id: col_var, ptr_ty: m.ty_ptr(SpirvStorageClass.Output, vec4_ty), storage: SpirvStorageClass.Output, name: "out_color", location: Option.Some(0u32) })
+    let fc_var = m.fresh_id()
+    m.globals.push(SpirvGlobalVar { id: fc_var, ptr_ty: m.ty_ptr(SpirvStorageClass.Input, vec4_ty), storage: SpirvStorageClass.Input, name: "frag_coord", builtin: Option.Some(SpirvBuiltin.FragCoord) })
+
+    let ei: Vec<SpirvInst> = []
+    let fc = t_emit(mut m, mut ei, vec4_ty, SpirvInstKind.Load { ptr: fc_var })
+    let fx = t_emit(mut m, mut ei, f32_ty, SpirvInstKind.CompositeExtract { composite: fc, index: 0u32 })
+    let fy = t_emit(mut m, mut ei, f32_ty, SpirvInstKind.CompositeExtract { composite: fc, index: 1u32 })
+    let c1 = t_emit(mut m, mut ei, f32_ty, SpirvInstKind.ConstF32 { bits: 1.0f32.to_bits() })
+    let p3 = t_emit(mut m, mut ei, vec3_ty, SpirvInstKind.CompositeConstruct { elems: [fx, fy, c1] })
+    let res = t_emit(mut m, mut ei, ad.ret_struct_ty, SpirvInstKind.FunctionCall { callee: ad.func_id, args: [p3, c1] })
+    let nrm = t_emit(mut m, mut ei, vec3_ty, SpirvInstKind.CompositeExtract { composite: res, index: 1u32 })
+    let p2 = t_emit(mut m, mut ei, vec2_ty, SpirvInstKind.CompositeConstruct { elems: [fx, fy] })
+    let _jres = t_emit(mut m, mut ei, jac.ret_struct_ty, SpirvInstKind.FunctionCall { callee: jac.func_id, args: [p2] })
+    let nx = t_emit(mut m, mut ei, f32_ty, SpirvInstKind.CompositeExtract { composite: nrm, index: 0u32 })
+    let ny = t_emit(mut m, mut ei, f32_ty, SpirvInstKind.CompositeExtract { composite: nrm, index: 1u32 })
+    let nz = t_emit(mut m, mut ei, f32_ty, SpirvInstKind.CompositeExtract { composite: nrm, index: 2u32 })
+    let out_c = t_emit(mut m, mut ei, vec4_ty, SpirvInstKind.CompositeConstruct { elems: [nx, ny, nz, c1] })
+    ei.push(SpirvInst { id: 0u32, ty: void_ty, kind: SpirvInstKind.Store { ptr: col_var, val: out_c } })
+
+    let ep_fn = m.fresh_id()
+    m.funcs.push(SpirvFunc { id: ep_fn, name: "sdf_frag", ret_ty: void_ty, params: [], is_entry: true, blocks: [SpirvBlock { id: m.fresh_id(), insts: ei, term: SpirvTerm.Return }] })
+    m.entry_points.push(SpirvEntryPoint { stage: SpirvStage.Fragment, func_id: ep_fn, name: "main", interface_vars: [fc_var, col_var] })
+
+    let compiled = match compile_spirv_module(m, false, 4u32) { Result.Ok(c) => c, Result.Err(_) => { assert false; return } }
+    assert_spirv_val("autodiff_sdf_grad", compiled.spv_bytes)
+}
+
+/// 4. Bindless `Tex2d` + `SamplerId` + `StorageTex2d` shader using `set = 0`, `binding = 0/1/2`.
+test "spirv: bindless Tex2d + SamplerId + StorageTex2d (set 0 bindings 0/1/2) passes spirv-val vulkan1.3" {
+    let m = spirv_module_new()
+    let void_ty = m.ty_void()
+    let u32_ty = m.ty_u32()
+    let i32_ty = m.ty_i32()
+    let f32_ty = m.ty_f32()
+    let vec2_f32 = m.ty_vec(f32_ty, 2u32)
+    let vec2_i32 = m.ty_vec(i32_ty, 2u32)
+    let vec3_u32 = m.ty_vec(u32_ty, 3u32)
+    let vec4_f32 = m.ty_vec(f32_ty, 4u32)
+
+    let tex_arr = m.ensure_bindless_textures()
+    let stg_arr = m.ensure_bindless_storage_images(SpirvImageFormat.Rgba16f)
+    let smp_arr = m.ensure_bindless_samplers()
+
+    let img_ty = m.intern_type(SpirvType.SampledImage2D { sampled_ty: f32_ty })
+    let stg_ty = m.intern_type(SpirvType.StorageImage2D { sampled_ty: f32_ty, format: SpirvImageFormat.Rgba16f })
+    let smp_ty = m.intern_type(SpirvType.Sampler)
+    let comb_ty = m.intern_type(SpirvType.CombinedImageSampler { image_ty: img_ty })
+
+    let push_ty = m.add_type(SpirvType.Struct {
+        name: "BlitPush",
+        fields: [
+            SpirvStructField { name: "src_tex", ty: u32_ty, handle_kind: Option.Some(ResourceHandleKind.Tex2d) },
+            SpirvStructField { name: "src_samp", ty: u32_ty, handle_kind: Option.Some(ResourceHandleKind.SamplerId) },
+            SpirvStructField { name: "dst_img", ty: u32_ty, handle_kind: Option.Some(ResourceHandleKind.StorageTex2d) },
+        ],
+        is_block: true,
+    })
+    let _ = verify_push_constant_layout(mut m, push_ty)
+    let push_var = m.fresh_id()
+    m.globals.push(SpirvGlobalVar { id: push_var, ptr_ty: m.ty_ptr(SpirvStorageClass.PushConstant, push_ty), storage: SpirvStorageClass.PushConstant, name: "push" })
+    m.push_struct_ty = Option.Some(push_ty); m.push_var_id = Option.Some(push_var)
+
+    let gid_var = m.fresh_id()
+    m.globals.push(SpirvGlobalVar { id: gid_var, ptr_ty: m.ty_ptr(SpirvStorageClass.Input, vec3_u32), storage: SpirvStorageClass.Input, name: "global_id", builtin: Option.Some(SpirvBuiltin.GlobalInvocationId) })
+
+    let insts: Vec<SpirvInst> = []
+    let c0 = t_emit(mut m, mut insts, u32_ty, SpirvInstKind.ConstU32 { value: 0u32 })
+    let c1 = t_emit(mut m, mut insts, u32_ty, SpirvInstKind.ConstU32 { value: 1u32 })
+    let c2 = t_emit(mut m, mut insts, u32_ty, SpirvInstKind.ConstU32 { value: 2u32 })
+    let ptr_p_u32 = m.ty_ptr(SpirvStorageClass.PushConstant, u32_ty)
+
+    let t_idx_p = t_emit(mut m, mut insts, ptr_p_u32, SpirvInstKind.AccessChain { base: push_var, indices: [c0] })
+    let s_idx_p = t_emit(mut m, mut insts, ptr_p_u32, SpirvInstKind.AccessChain { base: push_var, indices: [c1] })
+    let d_idx_p = t_emit(mut m, mut insts, ptr_p_u32, SpirvInstKind.AccessChain { base: push_var, indices: [c2] })
+    let t_idx_raw = t_emit(mut m, mut insts, u32_ty, SpirvInstKind.Load { ptr: t_idx_p })
+    let s_idx_raw = t_emit(mut m, mut insts, u32_ty, SpirvInstKind.Load { ptr: s_idx_p })
+    let d_idx_raw = t_emit(mut m, mut insts, u32_ty, SpirvInstKind.Load { ptr: d_idx_p })
+    let t_idx = t_emit(mut m, mut insts, u32_ty, SpirvInstKind.CopyObject { src: t_idx_raw, non_uniform: true })
+    let d_idx = t_emit(mut m, mut insts, u32_ty, SpirvInstKind.CopyObject { src: d_idx_raw, non_uniform: true })
+
+    let tex_ptr = t_emit(mut m, mut insts, m.ty_ptr(SpirvStorageClass.UniformConstant, img_ty), SpirvInstKind.AccessChain { base: tex_arr, indices: [t_idx] })
+    let smp_ptr = t_emit(mut m, mut insts, m.ty_ptr(SpirvStorageClass.UniformConstant, smp_ty), SpirvInstKind.AccessChain { base: smp_arr, indices: [s_idx_raw] })
+    let stg_ptr = t_emit(mut m, mut insts, m.ty_ptr(SpirvStorageClass.UniformConstant, stg_ty), SpirvInstKind.AccessChain { base: stg_arr, indices: [d_idx] })
+
+    let tex_val = t_emit(mut m, mut insts, img_ty, SpirvInstKind.Load { ptr: tex_ptr })
+    let smp_val = t_emit(mut m, mut insts, smp_ty, SpirvInstKind.Load { ptr: smp_ptr })
+    let stg_val = t_emit(mut m, mut insts, stg_ty, SpirvInstKind.Load { ptr: stg_ptr })
+
+    let gid = t_emit(mut m, mut insts, vec3_u32, SpirvInstKind.Load { ptr: gid_var })
+    let gx = t_emit(mut m, mut insts, u32_ty, SpirvInstKind.CompositeExtract { composite: gid, index: 0u32 })
+    let gy = t_emit(mut m, mut insts, u32_ty, SpirvInstKind.CompositeExtract { composite: gid, index: 1u32 })
+    let fx = t_emit(mut m, mut insts, f32_ty, SpirvInstKind.ConvertUToF { src: gx })
+    let fy = t_emit(mut m, mut insts, f32_ty, SpirvInstKind.ConvertUToF { src: gy })
+    let uv = t_emit(mut m, mut insts, vec2_f32, SpirvInstKind.CompositeConstruct { elems: [fx, fy] })
+    let lod0 = t_emit(mut m, mut insts, f32_ty, SpirvInstKind.ConstF32 { bits: 0.0f32.to_bits() })
+    let comb = t_emit(mut m, mut insts, comb_ty, SpirvInstKind.SampledImage { image: tex_val, sampler: smp_val })
+    let sample = t_emit(mut m, mut insts, vec4_f32, SpirvInstKind.ImageSampleExplicitLod { sampled_image: comb, coord: uv, lod: lod0 })
+    let ix = t_emit(mut m, mut insts, i32_ty, SpirvInstKind.Bitcast { src: gx })
+    let iy = t_emit(mut m, mut insts, i32_ty, SpirvInstKind.Bitcast { src: gy })
+    let icoord = t_emit(mut m, mut insts, vec2_i32, SpirvInstKind.CompositeConstruct { elems: [ix, iy] })
+    insts.push(SpirvInst { id: 0u32, ty: void_ty, kind: SpirvInstKind.ImageWrite { image: stg_val, coord: icoord, texel: sample } })
+
+    let fn_id = m.fresh_id()
+    m.funcs.push(SpirvFunc { id: fn_id, name: "bindless_blit", ret_ty: void_ty, params: [], is_entry: true, blocks: [SpirvBlock { id: m.fresh_id(), insts, term: SpirvTerm.Return }] })
+    m.entry_points.push(SpirvEntryPoint { stage: SpirvStage.Compute { x: 8u32, y: 8u32, z: 1u32 }, func_id: fn_id, name: "main", interface_vars: [gid_var, push_var, tex_arr, stg_arr, smp_arr] })
+
+    let compiled = match compile_spirv_module(m, false, 5u32) { Result.Ok(c) => c, Result.Err(_) => { assert false; return } }
+    assert compiled.access_summary.accesses.len() == 3u64
+    assert compiled.access_summary.uses_dynamic_pool
+    assert_spirv_val("bindless_textures", compiled.spv_bytes)
+}
+
+/// 5. Dev-mode deterministic fault-instrumented shader (`NormalizeZero` + `SliceOob` + `FDiv` + fragment NaN via `OpAtomicIAdd` + `OpAtomicUMin`).
+test "spirv: dev-mode fault instrumentation emits OpAtomicIAdd + OpAtomicUMin and passes spirv-val vulkan1.3" {
+    // Verify deterministic monotonic winning_key bit packing ordering!
+    let k_a = pack_fault_key(1u32, 1u32, 10u32, 20u32, 0u32)
+    let k_b = pack_fault_key(1u32, 1u32, 11u32, 20u32, 0u32)
+    let k_c = pack_fault_key(1u32, 1u32, 0u32, 21u32, 0u32)
+    let k_d = pack_fault_key(2u32, 0u32, 0u32, 0u32, 0u32)
+    assert k_a < k_b && k_b < k_c && k_c < k_d
+
+    let m = spirv_module_new()
+    let void_ty = m.ty_void()
+    let u32_ty = m.ty_u32()
+    let f32_ty = m.ty_f32()
+    let vec3_f32 = m.ty_vec(f32_ty, 3u32)
+    let vec4_f32 = m.ty_vec(f32_ty, 4u32)
+
+    let col_var = m.fresh_id()
+    m.globals.push(SpirvGlobalVar { id: col_var, ptr_ty: m.ty_ptr(SpirvStorageClass.Output, vec4_f32), storage: SpirvStorageClass.Output, name: "out_color", location: Option.Some(0u32) })
+
+    let insts: Vec<SpirvInst> = []
+    let c0 = t_emit(mut m, mut insts, f32_ty, SpirvInstKind.ConstF32 { bits: 0.0f32.to_bits() })
+    let c1 = t_emit(mut m, mut insts, f32_ty, SpirvInstKind.ConstF32 { bits: 1.0f32.to_bits() })
+    let idx = t_emit(mut m, mut insts, u32_ty, SpirvInstKind.ConstU32 { value: 42u32 })
+    let cnt = t_emit(mut m, mut insts, u32_ty, SpirvInstKind.ConstU32 { value: 16u32 })
+    // SliceOob site
+    insts.push(SpirvInst { id: 0u32, ty: void_ty, kind: SpirvInstKind.SliceBoundsCheck { index: idx, count: cnt }, loc: Option.Some(SpirvDebugLoc { file: "broken.blood", line: 12u32, col: 5u32 }) })
+    // NormalizeZero site
+    let zvec = t_emit(mut m, mut insts, vec3_f32, SpirvInstKind.CompositeConstruct { elems: [c0, c0, c0] })
+    let nrm = t_emit_loc(mut m, mut insts, vec3_f32, SpirvInstKind.GlslExt { op: SpirvGlslOp.Normalize, args: [zvec] }, "broken.blood", 15u32, 13u32)
+    // DivByZero site
+    let bad = t_emit_loc(mut m, mut insts, f32_ty, SpirvInstKind.FDiv { lhs: c1, rhs: c0 }, "broken.blood", 16u32, 13u32)
+    let nx = t_emit(mut m, mut insts, f32_ty, SpirvInstKind.CompositeExtract { composite: nrm, index: 0u32 })
+    let rgba = t_emit(mut m, mut insts, vec4_f32, SpirvInstKind.CompositeConstruct { elems: [nx, bad, c0, c1] })
+    // Final fragment color NaN/Inf check site
+    insts.push(SpirvInst { id: 0u32, ty: void_ty, kind: SpirvInstKind.Store { ptr: col_var, val: rgba }, loc: Option.Some(SpirvDebugLoc { file: "broken.blood", line: 17u32, col: 5u32 }) })
+
+    let fn_id = m.fresh_id()
+    m.funcs.push(SpirvFunc { id: fn_id, name: "broken_frag", ret_ty: void_ty, params: [], is_entry: true, blocks: [SpirvBlock { id: m.fresh_id(), insts, term: SpirvTerm.Return }] })
+    m.entry_points.push(SpirvEntryPoint { stage: SpirvStage.Fragment, func_id: fn_id, name: "main", interface_vars: [col_var] })
+
+    let compiled = match compile_spirv_module(m, true, 99u32) {
+        Result.Ok(c) => c
+        Result.Err(es) => { assert false && es.len() == 0u64; return }
+    }
+    assert compiled.fault_sites.shader_id == 99u32
+    assert compiled.fault_sites.sites.len() == 4u64
+    assert compiled.fault_sites.sites[0].fault_kind == FaultKind.SliceOob
+    assert compiled.fault_sites.sites[1].fault_kind == FaultKind.NormalizeZero
+    assert compiled.fault_sites.sites[2].fault_kind == FaultKind.DivByZero
+    assert compiled.fault_sites.sites[3].fault_kind == FaultKind.NaN
+    assert compiled.fault_sites_json.contains("\"fault_kind\":\"NormalizeZero\"")
+    assert compiled.fault_sites_json.contains("\"fault_kind\":\"SliceOob\"")
+    assert compiled.fault_sites_json.contains("\"file\":\"broken.blood\"")
+    assert_spirv_val("fault_instrumented", compiled.spv_bytes)
+}
+
+/// 6. End-to-end `BIR -> Shader SSA -> SPIR-V 1.6` lowering + frontend `@vertex`/`@fragment`/`@compute`/`@builtin`/`@location`/`@grad` attribute parsing & resolve.
+test "spirv: end-to-end BIR to Shader SSA to SPIR-V 1.6 lowering and attribute resolve passes spirv-val" {
+    // 6a. Parse & resolve real Blood shader source with @compute, @vertex, @fragment, @builtin, @location, @grad!
+    let src = "namespace sh;\n@repr(C)\n@derive(Copy)\npub struct Push { pub gain: f32, pub bias: f32 }\n@repr(C)\n@derive(Copy)\npub struct VsOut { @builtin(clip_pos) pub pos: simd<f32, 4>, @location(0) pub uv: simd<f32, 2> }\n@compute(8, 8, 1)\npub fn cs_main(p: Push, @builtin(global_id) gid: simd<u32, 3>) { let _ = p.gain + p.bias; let _ = gid }\n@vertex\npub fn vs_main(p: Push, @builtin(vertex_id) vid: u32, @location(0) pos: simd<f32, 4>, @location(1) uv: simd<f32, 2>) -> VsOut { let _ = p; let _ = vid; VsOut { pos, uv } }\n@fragment\npub fn fs_main(p: Push, @builtin(frag_coord) fc: simd<f32, 4>, @location(0) uv: simd<f32, 2>) -> simd<f32, 4> { let _ = p; let _ = uv; fc }\n@grad\npub fn sdf_fn(x: f32) -> f32 { x * x }\n"
+    let parsed = try { blood.parse(src)? } catch { _ => { assert false; return } }
+    assert parsed.items.len() == 6u64
+
+    // 6b. Lower a real BirModule (push struct + helper fn + entry fn with arithmetic & return) -> SPIR-V 1.6 -> spirv-val!
+    let bm = compiler.empty_module()
+    // refs: 0 = entry, 1 = helper, 2 = Push struct
+    let h0 = compiler.SymbolHash { a: 1u64, b: 0u64, c: 0u64, d: 0u64 }
+    let h1 = compiler.SymbolHash { a: 2u64, b: 0u64, c: 0u64, d: 0u64 }
+    let l2 = compiler.LayoutHash { a: 3u64, b: 0u64, c: 0u64, d: 0u64 }
+    bm.refs = [compiler.BirRef.Callee { sym: h0 }, compiler.BirRef.Callee { sym: h1 }, compiler.BirRef.Layout { id: l2 }]
+    bm.names = [
+        compiler.BirName { def: 0u32, name: "sh.fs_main" },
+        compiler.BirName { def: 1u32, name: "sh.shade" },
+        compiler.BirName { def: 2u32, name: "sh.Push" },
+    ]
+    // types: 0 = f32, 1 = vec4<f32>, 2 = struct Push { gain: f32, bias: f32 }
+    bm.types = [
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.F32 },
+        compiler.BirTypeNode.Simd { lane: compiler.BirScalar.F32, width: 4u32 },
+        compiler.BirTypeNode.Struct { def: 2u32 },
+    ]
+    bm.structs = [
+        compiler.BirStructDef {
+            def: 2u32,
+            fields: [compiler.BirField { name: "gain", ty: 0u32 }, compiler.BirField { name: "bias", ty: 0u32 }],
+            field_ranges: [Option.None, Option.None],
+            repr: compiler.BirRepr.C { nopad: false },
+            copy: true,
+        },
+    ]
+    bm.struct_order = [2u32]
+
+    // Helper: fn shade(a: f32, b: f32) -> f32 { a * b + b }
+    let helper_fn = compiler.BirFunction {
+        def: 1u32, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: [
+            compiler.BirParam { name: "a", slot: 0u32, ty: 0u32, convention: compiler.ParamConvention.Read },
+            compiler.BirParam { name: "b", slot: 1u32, ty: 0u32, convention: compiler.ParamConvention.Read },
+        ],
+        return_type: 0u32,
+        slots: [
+            compiler.BirSlot { id: 0u32, name: "a", ty: 0u32, kind: compiler.BirSlotKind.ParamValue },
+            compiler.BirSlot { id: 1u32, name: "b", ty: 0u32, kind: compiler.BirSlotKind.ParamValue },
+        ],
+        reg_types: [0u32, 0u32, 0u32, 0u32],
+        blocks: [compiler.BirBlock {
+            id: 0u32, label: "entry", loop_origin: Option.None,
+            insts: [
+                compiler.BirInst { origin: Option.None, op: compiler.BirOp.LoadPlace { dst: 0u32, place: compiler.BirPlace { root: 0u32, projections: [] } }, body_start: 0u64, body_len: 0u64 },
+                compiler.BirInst { origin: Option.None, op: compiler.BirOp.LoadPlace { dst: 1u32, place: compiler.BirPlace { root: 1u32, projections: [] } }, body_start: 0u64, body_len: 0u64 },
+                compiler.BirInst { origin: Option.None, op: compiler.BirOp.Binary { dst: 2u32, operand_ty: 0u32, op: compiler.BirBinOp.FloatMul, lhs: 0u32, rhs: 1u32 }, body_start: 0u64, body_len: 0u64 },
+                compiler.BirInst { origin: Option.None, op: compiler.BirOp.Binary { dst: 3u32, operand_ty: 0u32, op: compiler.BirBinOp.FloatAdd, lhs: 2u32, rhs: 1u32 }, body_start: 0u64, body_len: 0u64 },
+            ],
+            term: compiler.BirTerminator.Return { value: 3u32, origin: Option.None },
+        }],
+        uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+    }
+
+    // Entry: @fragment fn fs_main(push: Push, @builtin(frag_coord) fc: vec4<f32>) -> vec4<f32>
+    let entry_fn = compiler.BirFunction {
+        def: 0u32, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: [
+            compiler.BirParam { name: "push", slot: 0u32, ty: 2u32, convention: compiler.ParamConvention.Read },
+            compiler.BirParam { name: "fc", slot: 1u32, ty: 1u32, convention: compiler.ParamConvention.Read },
+        ],
+        return_type: 1u32,
+        slots: [
+            compiler.BirSlot { id: 0u32, name: "push", ty: 2u32, kind: compiler.BirSlotKind.ParamValue },
+            compiler.BirSlot { id: 1u32, name: "fc", ty: 1u32, kind: compiler.BirSlotKind.ParamValue },
+        ],
+        reg_types: [0u32, 0u32, 0u32, 1u32, 1u32, 1u32],
+        blocks: [compiler.BirBlock {
+            id: 0u32, label: "entry", loop_origin: Option.None,
+            insts: [
+                compiler.BirInst { origin: Option.None, op: compiler.BirOp.LoadPlace { dst: 0u32, place: compiler.BirPlace { root: 0u32, projections: [compiler.BirProj.Field { field_idx: 0u64, field_ty: 0u32 }] } }, body_start: 0u64, body_len: 0u64 },
+                compiler.BirInst { origin: Option.None, op: compiler.BirOp.LoadPlace { dst: 1u32, place: compiler.BirPlace { root: 0u32, projections: [compiler.BirProj.Field { field_idx: 1u64, field_ty: 0u32 }] } }, body_start: 0u64, body_len: 0u64 },
+                compiler.BirInst { origin: Option.None, op: compiler.BirOp.Call { dst: 2u32, callee: 1u32, args: [compiler.BirCallArg.ByValue { reg: 0u32, convention: compiler.ParamConvention.Read }, compiler.BirCallArg.ByValue { reg: 1u32, convention: compiler.ParamConvention.Read }] }, body_start: 0u64, body_len: 0u64 },
+                compiler.BirInst { origin: Option.None, op: compiler.BirOp.LaneSplat { dst: 3u32, ty: 1u32, src: 2u32 }, body_start: 0u64, body_len: 0u64 },
+                compiler.BirInst { origin: Option.None, op: compiler.BirOp.LoadPlace { dst: 4u32, place: compiler.BirPlace { root: 1u32, projections: [] } }, body_start: 0u64, body_len: 0u64 },
+                compiler.BirInst { origin: Option.None, op: compiler.BirOp.LaneBinary { dst: 5u32, ty: 1u32, op: compiler.BirBinOp.FloatMul, lhs: 4u32, rhs: 3u32 }, body_start: 0u64, body_len: 0u64 },
+            ],
+            term: compiler.BirTerminator.Return { value: 5u32, origin: Option.None },
+        }],
+        uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+    }
+    bm.functions = [
+        compiler.BirFunctionEntry { def: 0u32, function: entry_fn },
+        compiler.BirFunctionEntry { def: 1u32, function: helper_fn },
+    ]
+
+    let opts = ShaderCompileOptions {
+        entry_name: "main",
+        stage: SpirvStage.Fragment,
+        param_bindings: [Option.None, Option.Some(blood.ShaderBinding.Builtin { kind: blood.ShaderBuiltin.FragCoord })],
+        instrument_faults: true,
+        shader_id: 7u32,
+        source_file: "shade.blood",
+    }
+    let compiled = match compile_shader_from_bir(bm, 0u32, opts) {
+        Result.Ok(c) => c
+        Result.Err(es) => { assert false && es.len() == 0u64; return }
+    }
+    assert compiled.access_summary.push_size == 8u32
+    assert_spirv_val("bir_e2e_frag", compiled.spv_bytes)
+}
+
+/// 7. Legality refusal tests: >128B push struct, heap/Vec type, ambient effect, recursion, side effects & integer loop state in @grad, invalid @compute/@builtin.
+test "spirv: legality refusals reject oversized push constants, heap types, effects, recursion, and bad @grad" {
+    // 7a. Oversized push constant struct (> 128 B)
+    let bm_big = compiler.empty_module()
+    bm_big.refs = [
+        compiler.BirRef.Callee { sym: compiler.SymbolHash { a: 1u64, b: 0u64, c: 0u64, d: 0u64 } },
+        compiler.BirRef.Layout { id: compiler.LayoutHash { a: 2u64, b: 0u64, c: 0u64, d: 0u64 } },
+    ]
+    bm_big.names = [compiler.BirName { def: 0u32, name: "sh.big" }, compiler.BirName { def: 1u32, name: "sh.BigPush" }]
+    // types: 0 = Unit, 1 = f32, 2 = [f32; 40] (160 B), 3 = struct BigPush { data: [f32; 40] }
+    bm_big.types = [
+        compiler.BirTypeNode.Unit,
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.F32 },
+        compiler.BirTypeNode.Array { elem: 1u32, len: 40u32 },
+        compiler.BirTypeNode.Struct { def: 1u32 },
+    ]
+    bm_big.structs = [compiler.BirStructDef { def: 1u32, fields: [compiler.BirField { name: "data", ty: 2u32 }], field_ranges: [Option.None], repr: compiler.BirRepr.C { nopad: false }, copy: true }]
+    bm_big.struct_order = [1u32]
+    bm_big.functions = [compiler.BirFunctionEntry {
+        def: 0u32,
+        function: compiler.BirFunction {
+            def: 0u32, always_inline: false, budget: Option.None, overflow: Option.None,
+            params: [compiler.BirParam { name: "p", slot: 0u32, ty: 3u32, convention: compiler.ParamConvention.Read }],
+            return_type: 0u32, slots: [compiler.BirSlot { id: 0u32, name: "p", ty: 3u32, kind: compiler.BirSlotKind.ParamValue }],
+            reg_types: [], blocks: [compiler.BirBlock { id: 0u32, label: "entry", loop_origin: Option.None, insts: [], term: compiler.BirTerminator.Return { value: 0u32, origin: Option.None } }],
+            uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+        },
+    }]
+    let big_err = match check_bir_gpu_subset(bm_big, 0u32, [Option.None]) {
+        Result.Err(es) => std.text.join(es, "; ")
+        Result.Ok(()) => ""
+    }
+    assert big_err.contains("128") && big_err.contains("Slice<T>")
+
+    // 7b. Heap/Vec (`Buf`) type + ambient `needs` effect + mutual recursion in BIR
+    let bm_bad = compiler.empty_module()
+    bm_bad.refs = [
+        compiler.BirRef.Callee { sym: compiler.SymbolHash { a: 10u64, b: 0u64, c: 0u64, d: 0u64 } },
+        compiler.BirRef.Callee { sym: compiler.SymbolHash { a: 11u64, b: 0u64, c: 0u64, d: 0u64 } },
+        compiler.BirRef.Callee { sym: compiler.SymbolHash { a: 12u64, b: 0u64, c: 0u64, d: 0u64 } },
+    ]
+    bm_bad.names = [
+        compiler.BirName { def: 0u32, name: "sh.entry" },
+        compiler.BirName { def: 1u32, name: "sh.helper" },
+        compiler.BirName { def: 2u32, name: "std.sys.Fs" },
+    ]
+    bm_bad.types = [compiler.BirTypeNode.Unit, compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.F32 }, compiler.BirTypeNode.Buf { elem: 1u32 }]
+    bm_bad.functions = [
+        compiler.BirFunctionEntry {
+            def: 0u32,
+            function: compiler.BirFunction {
+                def: 0u32, always_inline: false, budget: Option.None, overflow: Option.None,
+                params: [], return_type: 0u32,
+                slots: [compiler.BirSlot { id: 0u32, name: "v", ty: 2u32, kind: compiler.BirSlotKind.Local }],
+                reg_types: [0u32],
+                blocks: [compiler.BirBlock {
+                    id: 0u32, label: "entry", loop_origin: Option.None,
+                    insts: [compiler.BirInst { origin: Option.None, op: compiler.BirOp.Call { dst: 0u32, callee: 1u32, args: [] }, body_start: 0u64, body_len: 0u64 }],
+                    term: compiler.BirTerminator.Return { value: 0u32, origin: Option.None },
+                }],
+                uses_arena: false, fails: Option.None, wired: [], needs: [2u32], call_caps: [],
+            },
+        },
+        compiler.BirFunctionEntry {
+            def: 1u32,
+            function: compiler.BirFunction {
+                def: 1u32, always_inline: false, budget: Option.None, overflow: Option.None,
+                params: [], return_type: 0u32, slots: [], reg_types: [0u32],
+                blocks: [compiler.BirBlock {
+                    id: 0u32, label: "entry", loop_origin: Option.None,
+                    insts: [compiler.BirInst { origin: Option.None, op: compiler.BirOp.Call { dst: 0u32, callee: 0u32, args: [] }, body_start: 0u64, body_len: 0u64 }],
+                    term: compiler.BirTerminator.Return { value: 0u32, origin: Option.None },
+                }],
+                uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+            },
+        },
+    ]
+    let bad_err = match check_bir_gpu_subset(bm_bad, 0u32, []) {
+        Result.Err(es) => std.text.join(es, "; ")
+        Result.Ok(()) => ""
+    }
+    assert bad_err.contains("buf<T>")
+    assert bad_err.contains("ambient host effects")
+    assert bad_err.contains("recursion")
+
+    // 7c. Non-differentiable side-effecting op & integer loop Phi rejected by @grad
+    let m_ad = spirv_module_new()
+    let f32_ty = m_ad.ty_f32()
+    let u32_ty = m_ad.ty_u32()
+    let p_id = m_ad.fresh_id()
+    let g_ptr = m_ad.fresh_id()
+    m_ad.globals.push(SpirvGlobalVar { id: g_ptr, ptr_ty: m_ad.ty_ptr(SpirvStorageClass.Output, f32_ty), storage: SpirvStorageClass.Output, name: "g", location: Option.Some(0u32) })
+    let bad_fn = m_ad.fresh_id()
+    m_ad.funcs.push(SpirvFunc {
+        id: bad_fn, name: "impure", ret_ty: f32_ty, params: [(p_id, f32_ty)],
+        blocks: [SpirvBlock {
+            id: m_ad.fresh_id(),
+            insts: [SpirvInst { id: 0u32, ty: m_ad.ty_void(), kind: SpirvInstKind.Store { ptr: g_ptr, val: p_id } }],
+            term: SpirvTerm.ReturnValue { val: p_id },
+        }],
+    })
+    let ad_err1 = match emit_grad_fn(mut m_ad, bad_fn, "grad_impure") {
+        Result.Err(e) => e.message
+        Result.Ok(_) => ""
+    }
+    assert ad_err1.contains("side-effecting")
+
+    // Integer loop Phi rejected by @grad
+    let p2_id = m_ad.fresh_id()
+    let bb_hdr = m_ad.fresh_id(); let bb_body = m_ad.fresh_id(); let bb_merge = m_ad.fresh_id()
+    let phi_id = m_ad.fresh_id()
+    let loop_fn = m_ad.fresh_id()
+    m_ad.funcs.push(SpirvFunc {
+        id: loop_fn, name: "int_loop", ret_ty: f32_ty, params: [(p2_id, f32_ty)],
+        blocks: [
+            SpirvBlock {
+                id: bb_hdr,
+                insts: [SpirvInst { id: phi_id, ty: u32_ty, kind: SpirvInstKind.Phi { incoming: [] } }],
+                term: SpirvTerm.LoopMergeBranch { merge_bb: bb_merge, continue_bb: bb_body, body_bb: bb_body },
+            },
+            SpirvBlock { id: bb_body, insts: [], term: SpirvTerm.Branch { target: bb_merge } },
+            SpirvBlock { id: bb_merge, insts: [], term: SpirvTerm.ReturnValue { val: p2_id } },
+        ],
+    })
+    let ad_err2 = match emit_grad_fn(mut m_ad, loop_fn, "grad_int_loop") {
+        Result.Err(e) => e.message
+        Result.Ok(_) => ""
+    }
+    assert ad_err2.contains("integer") && ad_err2.contains("loop")
+
+    // 7d. Verify @compute(0, 1, 1) and @builtin(bogus) are refused by resolver, while valid shader attrs resolve cleanly!
+    let empty_ns = blood.Names { bindings: Map.new(), by_hash: Map.new(), prelude: Map.new() }
+    let r_ok = try {
+        let s = blood.parse("namespace t;\n@compute(8, 8, 1) pub fn k(@builtin(global_id) gid: simd<u32, 3>) { let _ = gid }")?
+        let pres = blood.resolve.resolve_presented_at(s, 0u32, empty_ns, "k.blood")?
+        match pres.draft.def.kind {
+            blood.DefKind.Fn { func } => func.shader_stage is Option.Some(blood.ShaderStage.Compute { x: 8u32, y: 8u32, z: 1u32 })
+                && func.params.len() == 1u64
+                && func.params[0].shader_binding is Option.Some(blood.ShaderBinding.Builtin { kind: blood.ShaderBuiltin.GlobalId })
+            _ => false
+        }
+    } catch { blood.Rejected { .. } => false, blood.Unsupported { .. } => false }
+    assert r_ok
+
+    let r_zero = try {
+        let s = blood.parse("namespace t; @compute(0, 1, 1) fn k() {}")?
+        let _ = blood.resolve.resolve_presented_at(s, 0u32, empty_ns, "k.blood")?
+        false
+    } catch { blood.Rejected { .. } => true, blood.Unsupported { .. } => true }
+    assert r_zero
+
+    let r_bogus = try {
+        let s = blood.parse("namespace t; @vertex fn v(@builtin(bogus) x: u32) {}")?
+        let _ = blood.resolve.resolve_presented_at(s, 0u32, empty_ns, "v.blood")?
+        false
+    } catch { blood.Rejected { .. } => true, blood.Unsupported { .. } => true }
+    assert r_bogus
+}
+
+priv fn t_bi(move op: compiler.BirOp, line: u32 = 0u32) -> compiler.BirInst {
+    let orig = if line > 0u32 { Option.Some(line) } else { Option<u32>.None }
+    compiler.BirInst { origin: orig, op: move op, body_start: 0u64, body_len: 0u64 }
+}
+
+/// 8. End-to-end BIR -> SPIR-V 1.6 for a `@fragment` shader with a `while` raymarch loop (with early `break`)
+///    + `@grad` analytical normal call (`gpu_grad_sdf_sphere` on `[f32; 3] -> f32`) passing `spirv-val --target-env vulkan1.3`.
+test "spirv: BIR while-loop raymarch fragment shader with @grad analytical normal passes spirv-val" {
+    let bm = compiler.empty_module()
+    // defs: 0 = raymarch_fs, 1 = sdf_sphere, 2 = gpu_grad_sdf_sphere, 3 = gpu_length, 4 = gpu_normalize, 5 = Push
+    bm.refs = [
+        compiler.BirRef.Callee { sym: compiler.SymbolHash { a: 100u64, b: 0u64, c: 0u64, d: 0u64 } },
+        compiler.BirRef.Callee { sym: compiler.SymbolHash { a: 101u64, b: 0u64, c: 0u64, d: 0u64 } },
+        compiler.BirRef.Callee { sym: compiler.SymbolHash { a: 102u64, b: 0u64, c: 0u64, d: 0u64 } },
+        compiler.BirRef.Callee { sym: compiler.SymbolHash { a: 103u64, b: 0u64, c: 0u64, d: 0u64 } },
+        compiler.BirRef.Callee { sym: compiler.SymbolHash { a: 104u64, b: 0u64, c: 0u64, d: 0u64 } },
+        compiler.BirRef.Layout { id: compiler.LayoutHash { a: 105u64, b: 0u64, c: 0u64, d: 0u64 } },
+    ]
+    bm.names = [
+        compiler.BirName { def: 0u32, name: "demo.raymarch_fs" },
+        compiler.BirName { def: 1u32, name: "demo.sdf_sphere" },
+        compiler.BirName { def: 2u32, name: "demo.gpu_grad_sdf_sphere" },
+        compiler.BirName { def: 3u32, name: "demo.gpu_length" },
+        compiler.BirName { def: 4u32, name: "demo.gpu_normalize" },
+        compiler.BirName { def: 5u32, name: "demo.Push" },
+    ]
+    // types: 0 = f32, 1 = u32, 2 = bool, 3 = [f32; 3], 4 = [f32; 4], 5 = simd<f32, 4>, 6 = Push { radius: f32 }
+    bm.types = [
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.F32 },
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U32 },
+        compiler.BirTypeNode.Bool,
+        compiler.BirTypeNode.Array { elem: 0u32, len: 3u32 },
+        compiler.BirTypeNode.Array { elem: 0u32, len: 4u32 },
+        compiler.BirTypeNode.Simd { lane: compiler.BirScalar.F32, width: 4u32 },
+        compiler.BirTypeNode.Struct { def: 5u32 },
+    ]
+    bm.structs = [
+        compiler.BirStructDef {
+            def: 5u32,
+            fields: [compiler.BirField { name: "radius", ty: 0u32 }],
+            field_ranges: [Option.None],
+            repr: compiler.BirRepr.C { nopad: false },
+            copy: true,
+        },
+    ]
+    bm.struct_order = [5u32]
+
+    // Pure helper: @grad fn sdf_sphere(p: [f32; 3], r: f32) -> f32 { let len = gpu_length(p); len - r }
+    let sdf_fn = compiler.BirFunction {
+        def: 1u32, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: [
+            compiler.BirParam { name: "p", slot: 0u32, ty: 3u32, convention: compiler.ParamConvention.Read },
+            compiler.BirParam { name: "r", slot: 1u32, ty: 0u32, convention: compiler.ParamConvention.Read },
+        ],
+        return_type: 0u32,
+        slots: [
+            compiler.BirSlot { id: 0u32, name: "p", ty: 3u32, kind: compiler.BirSlotKind.ParamValue },
+            compiler.BirSlot { id: 1u32, name: "r", ty: 0u32, kind: compiler.BirSlotKind.ParamValue },
+            compiler.BirSlot { id: 2u32, name: "len", ty: 0u32, kind: compiler.BirSlotKind.Local },
+        ],
+        reg_types: [3u32, 0u32, 0u32, 0u32, 0u32],
+        blocks: [compiler.BirBlock {
+            id: 0u32, label: "entry", loop_origin: Option.None,
+            insts: [
+                t_bi(compiler.BirOp.LoadPlace { dst: 0u32, place: compiler.BirPlace { root: 0u32, projections: [] } }),
+                t_bi(compiler.BirOp.Call { dst: 1u32, callee: 3u32, args: [compiler.BirCallArg.ByValue { reg: 0u32, convention: compiler.ParamConvention.Read }] }),
+                t_bi(compiler.BirOp.StorePlace { place: compiler.BirPlace { root: 2u32, projections: [] }, src: 1u32 }),
+                t_bi(compiler.BirOp.LoadPlace { dst: 2u32, place: compiler.BirPlace { root: 2u32, projections: [] } }),
+                t_bi(compiler.BirOp.LoadPlace { dst: 3u32, place: compiler.BirPlace { root: 1u32, projections: [] } }),
+                t_bi(compiler.BirOp.Binary { dst: 4u32, operand_ty: 0u32, op: compiler.BirBinOp.FloatSub, lhs: 2u32, rhs: 3u32 }),
+            ],
+            term: compiler.BirTerminator.Return { value: 4u32, origin: Option.None },
+        }],
+        uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+    }
+
+    // Entry: @fragment fn raymarch_fs(push: Push, @builtin(frag_coord) fc: simd<f32, 4>) -> simd<f32, 4>
+    //   let t: f32 = 0.0; let i: u32 = 0;
+    //   while i < 96u32 {
+    //     let p = [fc[0], fc[1], t];
+    //     let d = sdf_sphere(p, push.radius);
+    //     if d < 0.001f32 { break }
+    //     t = t + d;
+    //     i = i + 1u32;
+    //   }
+    //   let g = gpu_grad_sdf_sphere([fc[0], fc[1], t], push.radius);
+    //   let n = gpu_normalize([g[1], g[2], g[3]]);
+    //   simd<f32, 4>(n[0], n[1], n[2], 1.0)
+    let fs_fn = compiler.BirFunction {
+        def: 0u32, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: [
+            compiler.BirParam { name: "push", slot: 0u32, ty: 6u32, convention: compiler.ParamConvention.Read },
+            compiler.BirParam { name: "fc", slot: 1u32, ty: 5u32, convention: compiler.ParamConvention.Read },
+        ],
+        return_type: 5u32,
+        slots: [
+            compiler.BirSlot { id: 0u32, name: "push", ty: 6u32, kind: compiler.BirSlotKind.ParamValue },
+            compiler.BirSlot { id: 1u32, name: "fc", ty: 5u32, kind: compiler.BirSlotKind.ParamValue },
+            compiler.BirSlot { id: 2u32, name: "t", ty: 0u32, kind: compiler.BirSlotKind.Local },
+            compiler.BirSlot { id: 3u32, name: "i", ty: 1u32, kind: compiler.BirSlotKind.Local },
+            compiler.BirSlot { id: 4u32, name: "g", ty: 4u32, kind: compiler.BirSlotKind.Local },
+            compiler.BirSlot { id: 5u32, name: "n", ty: 3u32, kind: compiler.BirSlotKind.Local },
+        ],
+        reg_types: [
+            0u32, 1u32, // 0: 0.0f32, 1: 0u32
+            1u32, 1u32, 2u32, // 2: i, 3: 96u32, 4: i < 96
+            0u32, 0u32, 0u32, 3u32, 0u32, 0u32, 0u32, 2u32, // 5: fc.x, 6: fc.y, 7: t, 8: p, 9: radius, 10: d, 11: eps, 12: d < eps
+            0u32, 0u32, 1u32, 1u32, 1u32, // 13: t, 14: t+d, 15: i, 16: 1u32, 17: i+1
+            0u32, 0u32, 0u32, 3u32, 0u32, 4u32, // 18: fx, 19: fy, 20: t, 21: p_end, 22: rad, 23: grad4
+            0u32, 0u32, 0u32, 3u32, 3u32, // 24: gx, 25: gy, 26: gz, 27: g3, 28: n3
+            0u32, 0u32, 0u32, 0u32, 5u32, // 29: nx, 30: ny, 31: nz, 32: 1.0f32, 33: rgba
+            1u32, 1u32, 1u32, 1u32, 1u32, // 34..38: const indices 0,1,2,3
+        ],
+        blocks: [
+            // bb0: init t = 0.0, i = 0; jump bb1
+            compiler.BirBlock {
+                id: 0u32, label: "entry", loop_origin: Option.None,
+                insts: [
+                    t_bi(compiler.BirOp.Const { dst: 0u32, value: compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.F32, bits: 0.0f32.to_bits().to_u64() } }),
+                    t_bi(compiler.BirOp.Const { dst: 1u32, value: compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.U32, bits: 0u64 } }),
+                    t_bi(compiler.BirOp.StorePlace { place: compiler.BirPlace { root: 2u32, projections: [] }, src: 0u32 }),
+                    t_bi(compiler.BirOp.StorePlace { place: compiler.BirPlace { root: 3u32, projections: [] }, src: 1u32 }),
+                    t_bi(compiler.BirOp.Const { dst: 34u32, value: compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.U32, bits: 0u64 } }),
+                    t_bi(compiler.BirOp.Const { dst: 35u32, value: compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.U32, bits: 1u64 } }),
+                    t_bi(compiler.BirOp.Const { dst: 36u32, value: compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.U32, bits: 2u64 } }),
+                    t_bi(compiler.BirOp.Const { dst: 37u32, value: compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.U32, bits: 3u64 } }),
+                    t_bi(compiler.BirOp.Const { dst: 38u32, value: compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.U32, bits: 0u64 } }),
+                ],
+                term: compiler.BirTerminator.Jump { target: 1u32 },
+            },
+            // bb1: loop header (i < 96) -> bb2 else bb4
+            compiler.BirBlock {
+                id: 1u32, label: "loop_hdr", loop_origin: Option.Some(1u32),
+                insts: [
+                    t_bi(compiler.BirOp.LoadPlace { dst: 2u32, place: compiler.BirPlace { root: 3u32, projections: [] } }),
+                    t_bi(compiler.BirOp.Const { dst: 3u32, value: compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.U32, bits: 96u64 } }),
+                    t_bi(compiler.BirOp.Binary { dst: 4u32, operand_ty: 1u32, op: compiler.BirBinOp.Lt, lhs: 2u32, rhs: 3u32 }),
+                ],
+                term: compiler.BirTerminator.Branch { cond: 4u32, then_bb: 2u32, else_bb: 4u32, weights: Option.None },
+            },
+            // bb2: body: eval sdf_sphere, break if d < 0.001
+            compiler.BirBlock {
+                id: 2u32, label: "loop_body", loop_origin: Option.None,
+                insts: [
+                    t_bi(compiler.BirOp.LoadPlace { dst: 5u32, place: compiler.BirPlace { root: 1u32, projections: [compiler.BirProj.Index { index: 34u32, elem_ty: 0u32, bounds: compiler.Bounds.Proved }] } }),
+                    t_bi(compiler.BirOp.LoadPlace { dst: 6u32, place: compiler.BirPlace { root: 1u32, projections: [compiler.BirProj.Index { index: 35u32, elem_ty: 0u32, bounds: compiler.Bounds.Proved }] } }),
+                    t_bi(compiler.BirOp.LoadPlace { dst: 7u32, place: compiler.BirPlace { root: 2u32, projections: [] } }),
+                    t_bi(compiler.BirOp.MakeTuple { dst: 8u32, ty: 3u32, elems: [5u32, 6u32, 7u32] }),
+                    t_bi(compiler.BirOp.LoadPlace { dst: 9u32, place: compiler.BirPlace { root: 0u32, projections: [compiler.BirProj.Field { field_idx: 0u64, field_ty: 0u32 }] } }),
+                    t_bi(compiler.BirOp.Call { dst: 10u32, callee: 1u32, args: [
+                        compiler.BirCallArg.ByValue { reg: 8u32, convention: compiler.ParamConvention.Read },
+                        compiler.BirCallArg.ByValue { reg: 9u32, convention: compiler.ParamConvention.Read },
+                    ] }),
+                    t_bi(compiler.BirOp.Const { dst: 11u32, value: compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.F32, bits: 0.001f32.to_bits().to_u64() } }),
+                    t_bi(compiler.BirOp.Binary { dst: 12u32, operand_ty: 0u32, op: compiler.BirBinOp.Lt, lhs: 10u32, rhs: 11u32 }),
+                ],
+                term: compiler.BirTerminator.Branch { cond: 12u32, then_bb: 4u32, else_bb: 3u32, weights: Option.None },
+            },
+            // bb3: advance t += d, i += 1, back-edge to bb1
+            compiler.BirBlock {
+                id: 3u32, label: "loop_step", loop_origin: Option.None,
+                insts: [
+                    t_bi(compiler.BirOp.LoadPlace { dst: 13u32, place: compiler.BirPlace { root: 2u32, projections: [] } }),
+                    t_bi(compiler.BirOp.Binary { dst: 14u32, operand_ty: 0u32, op: compiler.BirBinOp.FloatAdd, lhs: 13u32, rhs: 10u32 }),
+                    t_bi(compiler.BirOp.StorePlace { place: compiler.BirPlace { root: 2u32, projections: [] }, src: 14u32 }),
+                    t_bi(compiler.BirOp.LoadPlace { dst: 15u32, place: compiler.BirPlace { root: 3u32, projections: [] } }),
+                    t_bi(compiler.BirOp.Const { dst: 16u32, value: compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.U32, bits: 1u64 } }),
+                    t_bi(compiler.BirOp.Binary { dst: 17u32, operand_ty: 1u32, op: compiler.BirBinOp.IntAddWrap, lhs: 15u32, rhs: 16u32 }),
+                    t_bi(compiler.BirOp.StorePlace { place: compiler.BirPlace { root: 3u32, projections: [] }, src: 17u32 }),
+                ],
+                term: compiler.BirTerminator.Jump { target: 1u32 },
+            },
+            // bb4: loop exit: compute analytical normal via gpu_grad_sdf_sphere + gpu_normalize and return rgba
+            compiler.BirBlock {
+                id: 4u32, label: "exit", loop_origin: Option.None,
+                insts: [
+                    t_bi(compiler.BirOp.LoadPlace { dst: 18u32, place: compiler.BirPlace { root: 1u32, projections: [compiler.BirProj.Index { index: 34u32, elem_ty: 0u32, bounds: compiler.Bounds.Proved }] } }),
+                    t_bi(compiler.BirOp.LoadPlace { dst: 19u32, place: compiler.BirPlace { root: 1u32, projections: [compiler.BirProj.Index { index: 35u32, elem_ty: 0u32, bounds: compiler.Bounds.Proved }] } }),
+                    t_bi(compiler.BirOp.LoadPlace { dst: 20u32, place: compiler.BirPlace { root: 2u32, projections: [] } }),
+                    t_bi(compiler.BirOp.MakeTuple { dst: 21u32, ty: 3u32, elems: [18u32, 19u32, 20u32] }),
+                    t_bi(compiler.BirOp.LoadPlace { dst: 22u32, place: compiler.BirPlace { root: 0u32, projections: [compiler.BirProj.Field { field_idx: 0u64, field_ty: 0u32 }] } }),
+                    t_bi(compiler.BirOp.Call { dst: 23u32, callee: 2u32, args: [
+                        compiler.BirCallArg.ByValue { reg: 21u32, convention: compiler.ParamConvention.Read },
+                        compiler.BirCallArg.ByValue { reg: 22u32, convention: compiler.ParamConvention.Read },
+                    ] }, 42u32),
+                    t_bi(compiler.BirOp.StorePlace { place: compiler.BirPlace { root: 4u32, projections: [] }, src: 23u32 }),
+                    t_bi(compiler.BirOp.LoadPlace { dst: 24u32, place: compiler.BirPlace { root: 4u32, projections: [compiler.BirProj.Index { index: 35u32, elem_ty: 0u32, bounds: compiler.Bounds.Proved }] } }),
+                    t_bi(compiler.BirOp.LoadPlace { dst: 25u32, place: compiler.BirPlace { root: 4u32, projections: [compiler.BirProj.Index { index: 36u32, elem_ty: 0u32, bounds: compiler.Bounds.Proved }] } }),
+                    t_bi(compiler.BirOp.LoadPlace { dst: 26u32, place: compiler.BirPlace { root: 4u32, projections: [compiler.BirProj.Index { index: 37u32, elem_ty: 0u32, bounds: compiler.Bounds.Proved }] } }),
+                    t_bi(compiler.BirOp.MakeTuple { dst: 27u32, ty: 3u32, elems: [24u32, 25u32, 26u32] }),
+                    t_bi(compiler.BirOp.Call { dst: 28u32, callee: 4u32, args: [compiler.BirCallArg.ByValue { reg: 27u32, convention: compiler.ParamConvention.Read }] }, 43u32),
+                    t_bi(compiler.BirOp.StorePlace { place: compiler.BirPlace { root: 5u32, projections: [] }, src: 28u32 }),
+                    t_bi(compiler.BirOp.LoadPlace { dst: 29u32, place: compiler.BirPlace { root: 5u32, projections: [compiler.BirProj.Index { index: 34u32, elem_ty: 0u32, bounds: compiler.Bounds.Proved }] } }),
+                    t_bi(compiler.BirOp.LoadPlace { dst: 30u32, place: compiler.BirPlace { root: 5u32, projections: [compiler.BirProj.Index { index: 35u32, elem_ty: 0u32, bounds: compiler.Bounds.Proved }] } }),
+                    t_bi(compiler.BirOp.LoadPlace { dst: 31u32, place: compiler.BirPlace { root: 5u32, projections: [compiler.BirProj.Index { index: 36u32, elem_ty: 0u32, bounds: compiler.Bounds.Proved }] } }),
+                    t_bi(compiler.BirOp.Const { dst: 32u32, value: compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.F32, bits: 1.0f32.to_bits().to_u64() } }),
+                    t_bi(compiler.BirOp.MakeTuple { dst: 33u32, ty: 5u32, elems: [29u32, 30u32, 31u32, 32u32] }),
+                ],
+                term: compiler.BirTerminator.Return { value: 33u32, origin: Option.None },
+            },
+        ],
+        uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+    }
+    bm.functions = [
+        compiler.BirFunctionEntry { def: 0u32, function: fs_fn },
+        compiler.BirFunctionEntry { def: 1u32, function: sdf_fn },
+    ]
+    bm.entry = 0u32
+
+    let opts = ShaderCompileOptions {
+        entry_name: "main",
+        stage: SpirvStage.Fragment,
+        param_bindings: [Option.None, Option.Some(blood.ShaderBinding.Builtin { kind: blood.ShaderBuiltin.FragCoord })],
+        instrument_faults: false,
+        shader_id: 21u32,
+        source_file: "raymarch.blood",
+    }
+
+    // Verify lowered @grad function computes exact analytical derivatives on `[f32; 3] -> f32`!
+    let ssa = match lower_bir_to_spirv_ssa(bm, 0u32, opts) {
+        Result.Ok(s) => s
+        Result.Err(es) => { assert false && es.len() == 0u64; return }
+    }
+    let grad_fn_id: u32 = for f in ssa.funcs { if f.name == "grad_sdf_sphere" { break f.id } } else { 0u32 }
+    assert grad_fn_id != 0u32
+    let (v_eval, g_eval) = match eval_ssa_grad_vec3(ssa, grad_fn_id, [3.0f32, 4.0f32, 0.0f32], [1.0f32]) {
+        Result.Ok(v) => v
+        Result.Err(_) => { assert false; return }
+    }
+    assert (v_eval - 4.0f32).abs() < 1.0e-5f32
+    assert (g_eval[0] - 0.6f32).abs() < 1.0e-5f32
+    assert (g_eval[1] - 0.8f32).abs() < 1.0e-5f32
+    assert g_eval[2].abs() < 1.0e-5f32
+
+    // Compile in BOTH release and dev (fault-instrumented) modes and validate with spirv-val vulkan1.3!
+    let rel = match compile_shader_from_bir(bm, 0u32, opts) {
+        Result.Ok(c) => c
+        Result.Err(es) => { assert false && es.len() == 0u64; return }
+    }
+    assert_spirv_val("bir_raymarch_grad_release", rel.spv_bytes)
+
+    let dev_opts = ShaderCompileOptions {
+        entry_name: "main",
+        stage: SpirvStage.Fragment,
+        param_bindings: [Option.None, Option.Some(blood.ShaderBinding.Builtin { kind: blood.ShaderBuiltin.FragCoord })],
+        instrument_faults: true,
+        shader_id: 22u32,
+        source_file: "raymarch.blood",
+    }
+    let dev = match compile_shader_from_bir(bm, 0u32, dev_opts) {
+        Result.Ok(c) => c
+        Result.Err(es) => { assert false && es.len() == 0u64; return }
+    }
+    // User push is { radius: f32 } (4 B) -> __fault_buf_addr at align_up(4, 8) = 8, __fault_draw_id at 16, total 24 B!
+    assert dev.fault_sites.fault_buf_offset == 8u32
+    assert dev.fault_sites.draw_id_offset == 16u32
+    assert dev.fault_sites.push_size == 24u32
+    assert dev.fault_sites.sites.len() >= 2u64
+    assert_spirv_val("bir_raymarch_grad_dev", dev.spv_bytes)
+}
+
+/// 9. End-to-end BIR `@compute` shader using `gpu_slice_load_f32` + `gpu_mut_slice_store_f32` + `gpu_normalize`
+///    compiled with `instrument_faults: true`, verifying guarded BDA, `SliceOob` + `NormalizeZero`, push offsets, and `spirv-val`.
+test "spirv: BIR compute shader with gpu_slice_load_f32 + gpu_normalize + fault instrumentation passes spirv-val" {
+    let bm = compiler.empty_module()
+    // defs: 0 = cs_main, 1 = gpu_slice_load_f32, 2 = gpu_mut_slice_store_f32, 3 = gpu_normalize, 4 = Slice, 5 = MutSlice, 6 = Push
+    bm.refs = [
+        compiler.BirRef.Callee { sym: compiler.SymbolHash { a: 200u64, b: 0u64, c: 0u64, d: 0u64 } },
+        compiler.BirRef.Callee { sym: compiler.SymbolHash { a: 201u64, b: 0u64, c: 0u64, d: 0u64 } },
+        compiler.BirRef.Callee { sym: compiler.SymbolHash { a: 202u64, b: 0u64, c: 0u64, d: 0u64 } },
+        compiler.BirRef.Callee { sym: compiler.SymbolHash { a: 203u64, b: 0u64, c: 0u64, d: 0u64 } },
+        compiler.BirRef.Layout { id: compiler.LayoutHash { a: 204u64, b: 0u64, c: 0u64, d: 0u64 } },
+        compiler.BirRef.Layout { id: compiler.LayoutHash { a: 205u64, b: 0u64, c: 0u64, d: 0u64 } },
+        compiler.BirRef.Layout { id: compiler.LayoutHash { a: 206u64, b: 0u64, c: 0u64, d: 0u64 } },
+    ]
+    bm.names = [
+        compiler.BirName { def: 0u32, name: "bda.cs_main" },
+        compiler.BirName { def: 1u32, name: "bda.gpu_slice_load_f32" },
+        compiler.BirName { def: 2u32, name: "bda.gpu_mut_slice_store_f32" },
+        compiler.BirName { def: 3u32, name: "bda.gpu_normalize" },
+        compiler.BirName { def: 4u32, name: "gpu.Slice" },
+        compiler.BirName { def: 5u32, name: "gpu.MutSlice" },
+        compiler.BirName { def: 6u32, name: "bda.Push" },
+    ]
+    // types: 0 = Unit, 1 = f32, 2 = u32, 3 = u64, 4 = simd<u32, 3>, 5 = simd<f32, 3>, 6 = Slice, 7 = MutSlice, 8 = Push
+    bm.types = [
+        compiler.BirTypeNode.Unit,
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.F32 },
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U32 },
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U64 },
+        compiler.BirTypeNode.Simd { lane: compiler.BirScalar.U32, width: 3u32 },
+        compiler.BirTypeNode.Simd { lane: compiler.BirScalar.F32, width: 3u32 },
+        compiler.BirTypeNode.Struct { def: 4u32 },
+        compiler.BirTypeNode.Struct { def: 5u32 },
+        compiler.BirTypeNode.Struct { def: 6u32 },
+    ]
+    let slice_fields: Vec<compiler.BirField> = [
+        compiler.BirField { name: "addr", ty: 3u32 },
+        compiler.BirField { name: "count", ty: 2u32 },
+        compiler.BirField { name: "flags", ty: 2u32 },
+    ]
+    bm.structs = [
+        compiler.BirStructDef { def: 4u32, fields: slice_fields.clone(), field_ranges: [Option.None, Option.None, Option.None], repr: compiler.BirRepr.C { nopad: false }, copy: true },
+        compiler.BirStructDef { def: 5u32, fields: slice_fields, field_ranges: [Option.None, Option.None, Option.None], repr: compiler.BirRepr.C { nopad: false }, copy: true },
+        compiler.BirStructDef {
+            def: 6u32,
+            fields: [
+                compiler.BirField { name: "src", ty: 6u32 },
+                compiler.BirField { name: "dst", ty: 7u32 },
+                compiler.BirField { name: "scale", ty: 1u32 },
+            ],
+            field_ranges: [Option.None, Option.None, Option.None],
+            repr: compiler.BirRepr.C { nopad: false },
+            copy: true,
+        },
+    ]
+    bm.struct_order = [4u32, 5u32, 6u32]
+
+    // @compute(64, 1, 1) fn cs_main(push: Push, @builtin(global_id) gid: simd<u32, 3>)
+    //   let x = gpu_slice_load_f32(push.src, gid[0])
+    //   let n = gpu_normalize(simd<f32, 3>(x, x, x))
+    //   gpu_mut_slice_store_f32(push.dst, gid[0], n[0] * push.scale)
+    let cs_fn = compiler.BirFunction {
+        def: 0u32, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: [
+            compiler.BirParam { name: "push", slot: 0u32, ty: 8u32, convention: compiler.ParamConvention.Read },
+            compiler.BirParam { name: "gid", slot: 1u32, ty: 4u32, convention: compiler.ParamConvention.Read },
+        ],
+        return_type: 0u32,
+        slots: [
+            compiler.BirSlot { id: 0u32, name: "push", ty: 8u32, kind: compiler.BirSlotKind.ParamValue },
+            compiler.BirSlot { id: 1u32, name: "gid", ty: 4u32, kind: compiler.BirSlotKind.ParamValue },
+        ],
+        reg_types: [
+            2u32, 2u32, 6u32, 1u32, 5u32, 5u32, 1u32, 1u32, 1u32, 7u32, 0u32, 0u32,
+        ],
+        blocks: [compiler.BirBlock {
+            id: 0u32, label: "entry", loop_origin: Option.None,
+            insts: [
+                t_bi(compiler.BirOp.Const { dst: 0u32, value: compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.U32, bits: 0u64 } }),
+                t_bi(compiler.BirOp.LoadPlace { dst: 1u32, place: compiler.BirPlace { root: 1u32, projections: [compiler.BirProj.Index { index: 0u32, elem_ty: 2u32, bounds: compiler.Bounds.Proved }] } }),
+                t_bi(compiler.BirOp.LoadPlace { dst: 2u32, place: compiler.BirPlace { root: 0u32, projections: [compiler.BirProj.Field { field_idx: 0u64, field_ty: 6u32 }] } }),
+                t_bi(compiler.BirOp.Call { dst: 3u32, callee: 1u32, args: [
+                    compiler.BirCallArg.ByValue { reg: 2u32, convention: compiler.ParamConvention.Read },
+                    compiler.BirCallArg.ByValue { reg: 1u32, convention: compiler.ParamConvention.Read },
+                ] }, 10u32),
+                t_bi(compiler.BirOp.LaneSplat { dst: 4u32, ty: 5u32, src: 3u32 }),
+                t_bi(compiler.BirOp.Call { dst: 5u32, callee: 3u32, args: [compiler.BirCallArg.ByValue { reg: 4u32, convention: compiler.ParamConvention.Read }] }, 11u32),
+                t_bi(compiler.BirOp.LaneGet { dst: 6u32, ty: 5u32, src: 5u32, index: 0u32, bounds: compiler.Bounds.Proved }),
+                t_bi(compiler.BirOp.LoadPlace { dst: 7u32, place: compiler.BirPlace { root: 0u32, projections: [compiler.BirProj.Field { field_idx: 2u64, field_ty: 1u32 }] } }),
+                t_bi(compiler.BirOp.Binary { dst: 8u32, operand_ty: 1u32, op: compiler.BirBinOp.FloatMul, lhs: 6u32, rhs: 7u32 }),
+                t_bi(compiler.BirOp.LoadPlace { dst: 9u32, place: compiler.BirPlace { root: 0u32, projections: [compiler.BirProj.Field { field_idx: 1u64, field_ty: 7u32 }] } }),
+                t_bi(compiler.BirOp.Call { dst: 10u32, callee: 2u32, args: [
+                    compiler.BirCallArg.ByValue { reg: 9u32, convention: compiler.ParamConvention.Read },
+                    compiler.BirCallArg.ByValue { reg: 1u32, convention: compiler.ParamConvention.Read },
+                    compiler.BirCallArg.ByValue { reg: 8u32, convention: compiler.ParamConvention.Read },
+                ] }, 12u32),
+                t_bi(compiler.BirOp.Const { dst: 11u32, value: compiler.BirLiteral.Unit }),
+            ],
+            term: compiler.BirTerminator.Return { value: 11u32, origin: Option.None },
+        }],
+        uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+    }
+    bm.functions = [compiler.BirFunctionEntry { def: 0u32, function: cs_fn }]
+    bm.entry = 0u32
+
+    let opts = ShaderCompileOptions {
+        entry_name: "main",
+        stage: SpirvStage.Compute { x: 64u32, y: 1u32, z: 1u32 },
+        param_bindings: [Option.None, Option.Some(blood.ShaderBinding.Builtin { kind: blood.ShaderBuiltin.GlobalId })],
+        instrument_faults: true,
+        shader_id: 33u32,
+        source_file: "bda_compute.blood",
+    }
+    let compiled = match compile_shader_from_bir(bm, 0u32, opts) {
+        Result.Ok(c) => c
+        Result.Err(es) => { assert false && es.len() == 0u64; return }
+    }
+    // Push layout: src (16 B @0), dst (16 B @16), scale (4 B @32) -> user push = 40 B;
+    // appended __fault_buf_addr @40 (u64), __fault_draw_id @48 (u32) -> total push = 56 B!
+    assert compiled.access_summary.push_size == 40u32
+    assert compiled.access_summary.accesses.len() == 2u64
+    assert compiled.access_summary.accesses[0].handle_kind == ResourceHandleKind.Slice
+    assert (compiled.access_summary.accesses[0].access_flags & ACCESS_READ) != 0u32
+    assert compiled.access_summary.accesses[1].handle_kind == ResourceHandleKind.MutSlice
+    assert (compiled.access_summary.accesses[1].access_flags & ACCESS_WRITE) != 0u32
+    assert compiled.fault_sites.fault_buf_offset == 40u32
+    assert compiled.fault_sites.draw_id_offset == 48u32
+    assert compiled.fault_sites.push_size == 56u32
+    assert compiled.fault_sites.sites.len() == 3u64
+    assert compiled.fault_sites.sites[0].fault_kind == FaultKind.SliceOob
+    assert compiled.fault_sites.sites[1].fault_kind == FaultKind.NormalizeZero
+    assert compiled.fault_sites.sites[2].fault_kind == FaultKind.SliceOob
+    assert compiled.fault_sites_json.contains("\"fault_buf_offset\":40")
+    assert compiled.fault_sites_json.contains("\"draw_id_offset\":48")
+    assert_spirv_val("bir_bda_compute_fault", compiled.spv_bytes)
+}

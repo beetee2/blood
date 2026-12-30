@@ -457,6 +457,21 @@ pub fn read_nominal(kind: DefTag, bs: [u8], mut r: Reader, mut d: blood.Def) -> 
         let fields = nominal_read_fields(bs, mut r, mut d)?
         for k: u64 in 0..head.field_at.len() { if head.field_at[k] >= fields.len() { fail Malformed { at } }; fields[head.field_at[k]].align = head.field_align[k] }
         let attrs = read_nominal_attrs_tail(head.has_attrs, bs, mut r, mut d)?
+        if r.at < bs.len && bs[r.at] == SHADER_TRAILER {
+            let st_at = r.at
+            r.at = r.at + 1
+            let nb = nominal_count(bs, mut r, 5)?
+            if nb == 0 { fail Malformed { at: st_at } }
+            let prev_idx: u64 = 0
+            for k: u64 in 0..nb {
+                let fi = read_le(bs, mut r, 4)?
+                if fi >= fields.len() || (k != 0 && fi <= prev_idx) { fail Malformed { at: r.at - 4 } }
+                let sb = read_shader_binding_opt(bs, mut r)?
+                if sb is Option.None { fail Malformed { at: r.at - 1 } }
+                fields[fi].shader_binding = sb
+                prev_idx = fi
+            }
+        }
         blood.DefKind.Struct { origin, type_params, ownership, fields, repr, align, interior_mut: head.interior_mut, attrs }
     } else {
         if head.interior_mut { fail Malformed { at } }
@@ -519,6 +534,15 @@ pub fn put_nominal(d: blood.Def, mut out: Vec<u8>) fails { Unsupported, Malforme
             nominal_put_header(d, mut out, def_tag_byte(DefTag.Struct), origin, type_params, ownership, struct_repr_code(repr), align, fields, NominalHeadFlags { interior_mut, has_attrs: attrs.len() != 0 })?
             nominal_put_fields(d, def_type_params(d), mut out, fields)?
             if attrs.len() != 0 { put_attrs(d, attrs, mut out)? }
+            let sb_fields: Vec<u64> = [i for i: u64 in 0..fields.len() if fields[i].shader_binding is Option.Some]
+            if sb_fields.len() != 0 {
+                out.push(SHADER_TRAILER)
+                nominal_put_count(mut out, sb_fields.len())?
+                for fi in sb_fields {
+                    put_le(mut out, fi, 4)
+                    put_shader_binding_opt(fields[fi].shader_binding, mut out)
+                }
+            }
         }
         blood.DefKind.Enum { origin, type_params, ownership, variants, repr, align, attrs } => {
             nominal_put_header(d, mut out, def_tag_byte(DefTag.Enum), origin, type_params, ownership, enum_repr_code(repr), align, [], NominalHeadFlags { interior_mut: false, has_attrs: attrs.len() != 0 })?

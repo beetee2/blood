@@ -1,14 +1,23 @@
-/// Linear GPU resource handles, bitmask usages, descriptors, and error types.
+/// Linear GPU resource handles, opaque bindless shader handles, bitmask usages, descriptors,
+/// capability queries, and error types.
 ///
-/// Every handle is `linear`, so forgetting to destroy a resource, double-freeing it, or failing to
-/// end/finish an `Encoder` or pass is a compile-time error. Handle payloads (`issuer` and `raw`)
-/// are private to `namespace gpu` so external callers cannot forge or duplicate a live handle.
+/// Every host-owned handle is `linear`, so forgetting to destroy a resource, double-freeing it,
+/// or failing to end/finish an `Encoder` or pass is a compile-time error. Handle payloads
+/// (`issuer` and `raw`) are private to `namespace gpu` and bridged to external backends
+/// exclusively through `DriverToken` (`driver_token.blood`).
 namespace gpu
 
 priv const HANDLES_U64_MAX: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
 
-/// Bitmask declaring how a `Buffer` may be used. `UNIFORM` and `STORAGE` stay distinct so backends
-/// (such as Apple Silicon AGX) avoid routing divergent table gathers through constant-buffer paths.
+/// Maximum inline push-constant payload per draw or dispatch (fits Vulkan 1.3+, D3D12 32-DWORD
+/// root constants, and Metal `setBytes`).
+pub const MAX_PUSH_BYTES: u64 = 128u64
+
+/// Sentinel slot ID for an invalid or unbound bindless texture/sampler handle.
+pub const INVALID_BINDLESS_SLOT: u32 = 0xFFFF_FFFFu32
+
+/// Bitmask declaring how a `Buffer` may be used. `MAP_WRITE` / `MAP_READ` may be freely combined
+/// with `STORAGE`, `VERTEX`, `INDEX`, `UNIFORM`, and `INDIRECT` for ReBAR and UMA zero-copy paths.
 @derive(Copy, Eq, Show)
 pub struct BufferUsage {
     pub bits: u32
@@ -23,6 +32,7 @@ pub const BUF_VERTEX: u32 = 0x0020u32
 pub const BUF_UNIFORM: u32 = 0x0040u32
 pub const BUF_STORAGE: u32 = 0x0080u32
 pub const BUF_INDIRECT: u32 = 0x0100u32
+pub const BUF_DEVICE_ADDR: u32 = 0x0200u32
 
 @inline @budget(max_heap_allocs: 0) pub fn BufferUsage.empty() -> BufferUsage { BufferUsage { bits: 0u32 } }
 @inline @budget(max_heap_allocs: 0) pub fn BufferUsage.from_bits(bits: u32) -> BufferUsage { BufferUsage { bits } }
@@ -85,8 +95,6 @@ pub fn TextureFormat.is_depth(f: TextureFormat) -> bool {
     f is .Depth32Float
 }
 
-/// Whether core WebGPU supports alpha blending on this format (excludes integer, `Rgba32Float`,
-/// and depth formats).
 @inline @budget(max_heap_allocs: 0)
 pub fn TextureFormat.is_blendable(f: TextureFormat) -> bool {
     match f {
@@ -95,34 +103,151 @@ pub fn TextureFormat.is_blendable(f: TextureFormat) -> bool {
     }
 }
 
-/// Memory residency hint. Backends map this onto `MTLStorageMode`, D3D12 heap types, or staging.
+/// Memory residency class for buffers and textures.
 @derive(Copy, Eq, Show)
-pub enum MemoryHint {
-    DevicePrivate
-    HostVisible
-    Readback
+pub enum MemoryKind {
+    /// Fastest device-local VRAM (or UMA private pool).
+    DeviceLocal
+    /// Persistently mapped write-combined / ReBAR host-to-GPU upload memory.
+    HostUpload
+    /// Cached host-visible memory for timestamps, fault buffers, histograms, and PNG readback.
+    HostReadback
+    /// Transient attachment eligible for tile/memoryless storage or frame-pool aliasing.
+    TransientTile
+}
+
+/// Logical hardware execution queue family.
+@derive(Copy, Eq, Show)
+pub enum QueueKind {
+    Graphics
+    AsyncCompute
+    Transfer
 }
 
 /// Source or binary representation passed to `Gpu.compile_shader`.
 @derive(Copy, Eq, Show)
 pub enum ShaderFormat {
+    Spirv
     Wgsl
     Msl
-    Spirv
     Metallib
     Dxil
 }
 
-@derive(Copy, Eq, Show) pub enum LoadOp { Load, Clear }
-@derive(Copy, Eq, Show) pub enum StoreOp { Store, Discard }
+@derive(Copy, Eq, Show) pub enum LoadOp { Load, Clear, DontCare }
+@derive(Copy, Eq, Show) pub enum StoreOp { Store, DontCare }
 @derive(Copy, Eq, Show) pub enum IndexFormat { U16, U32 }
 @derive(Copy, Eq, Show) pub enum CullMode { None, Front, Back }
 @derive(Copy, Eq, Show) pub enum CompareOp { Never, Less, Equal, LessEqual, Greater, NotEqual, GreaterEqual, Always }
+@derive(Copy, Eq, Show) pub enum FilterMode { Nearest, Linear }
+@derive(Copy, Eq, Show) pub enum AddressMode { ClampToEdge, Repeat, MirroredRepeat }
+
+/// Optional or hardware-gated GPU capabilities queried via `Gpu.supports`.
+@derive(Copy, Eq, Show)
+pub enum Capability {
+    DescriptorBuffer
+    MeshShader
+    Subgroups
+    RayQuery
+    Float16
+    DrawIndirectCount
+    UnboundedDescriptorIndexing
+}
+
+/// Device capability snapshot returned by `Gpu.caps`.
+@derive(Copy, Eq, Show)
+pub struct DeviceCaps {
+    pub shader_int64: bool = true
+    pub float16: bool = false
+    pub scalar_block_layout: bool = true
+    pub buffer_device_address: bool = true
+    pub descriptor_indexing: bool = true
+    pub descriptor_buffer: bool = false
+    pub dynamic_rendering: bool = true
+    pub synchronization2: bool = true
+    pub timeline_semaphore: bool = true
+    pub draw_indirect_count: bool = true
+    pub mesh_shader: bool = false
+    pub subgroups: bool = false
+    pub ray_query: bool = false
+    pub rebar_host_visible_device_local: bool = false
+    pub timestamp_period_ns: f32 = 1.0f32
+    pub max_push_bytes: u32 = 128u32
+}
 
 @inline @budget(max_heap_allocs: 0)
 pub fn IndexFormat.byte_size(f: IndexFormat) -> u64 {
     match f { .U16 => 2u64, .U32 => 4u64 }
 }
+
+/// Opaque shader-visible sampled 2D texture handle (32-bit bindless slot).
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct Tex2d {
+    pub slot: u32
+}
+
+@inline @budget(max_heap_allocs: 0) pub fn Tex2d.invalid() -> Tex2d { Tex2d { slot: INVALID_BINDLESS_SLOT } }
+@inline @budget(max_heap_allocs: 0) pub fn Tex2d.is_valid(t: Tex2d) -> bool { t.slot != INVALID_BINDLESS_SLOT }
+
+/// Opaque shader-visible read/write storage 2D texture handle (32-bit bindless slot).
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct StorageTex2d {
+    pub slot: u32
+}
+
+@inline @budget(max_heap_allocs: 0) pub fn StorageTex2d.invalid() -> StorageTex2d { StorageTex2d { slot: INVALID_BINDLESS_SLOT } }
+@inline @budget(max_heap_allocs: 0) pub fn StorageTex2d.is_valid(t: StorageTex2d) -> bool { t.slot != INVALID_BINDLESS_SLOT }
+
+/// Opaque shader-visible sampler handle (32-bit bindless slot).
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct SamplerId {
+    pub slot: u32
+}
+
+@inline @budget(max_heap_allocs: 0) pub fn SamplerId.invalid() -> SamplerId { SamplerId { slot: INVALID_BINDLESS_SLOT } }
+@inline @budget(max_heap_allocs: 0) pub fn SamplerId.is_valid(s: SamplerId) -> bool { s.slot != INVALID_BINDLESS_SLOT }
+
+/// Immutable typed GPU buffer slice (16-byte `@repr(C)` BDA descriptor: 64-bit GPU VA + count + flags).
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct Slice<T> {
+    pub addr: u64
+    pub count: u32
+    pub flags: u32
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn Slice.empty<T>() -> Slice<T> { Slice<T> { addr: 0u64, count: 0u32, flags: 0u32 } }
+
+@inline @budget(max_heap_allocs: 0)
+pub fn Slice.from_raw<T>(addr: u64, count: u32, flags: u32) -> Slice<T> { Slice<T> { addr, count, flags } }
+
+@inline @budget(max_heap_allocs: 0)
+pub fn Slice.is_empty<T>(s: Slice<T>) -> bool { s.count == 0u32 || s.addr == 0u64 }
+
+/// Mutable typed GPU buffer slice with identical 16-byte binary layout and write-access semantics.
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct MutSlice<T> {
+    pub addr: u64
+    pub count: u32
+    pub flags: u32
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn MutSlice.empty<T>() -> MutSlice<T> { MutSlice<T> { addr: 0u64, count: 0u32, flags: 0u32 } }
+
+@inline @budget(max_heap_allocs: 0)
+pub fn MutSlice.from_raw<T>(addr: u64, count: u32, flags: u32) -> MutSlice<T> { MutSlice<T> { addr, count, flags } }
+
+@inline @budget(max_heap_allocs: 0)
+pub fn MutSlice.is_empty<T>(s: MutSlice<T>) -> bool { s.count == 0u32 || s.addr == 0u64 }
+
+@inline @budget(max_heap_allocs: 0)
+pub fn MutSlice.as_slice<T>(s: MutSlice<T>) -> Slice<T> { Slice<T> { addr: s.addr, count: s.count, flags: s.flags } }
 
 @derive(Copy, Eq, Show)
 pub struct ClearColor {
@@ -133,26 +258,36 @@ pub struct ClearColor {
 }
 
 @derive(Copy, Eq, Show)
+pub struct SamplerDesc {
+    pub min_filter: FilterMode = .Linear
+    pub mag_filter: FilterMode = .Linear
+    pub mip_filter: FilterMode = .Linear
+    pub address_u: AddressMode = .Repeat
+    pub address_v: AddressMode = .Repeat
+    pub max_anisotropy: u8 = 1u8
+}
+
+@budget(max_heap_allocs: 0)
+pub fn SamplerDesc.validate(d: SamplerDesc) fails { Error } {
+    if d.max_anisotropy == 0u8 || d.max_anisotropy > 16u8 { fail .InvalidDesc }
+}
+
+@derive(Copy, Eq, Show)
 pub struct BufferDesc {
     pub size: u64
     pub usage: BufferUsage
-    pub memory: MemoryHint = .DevicePrivate
+    pub memory: MemoryKind = .DeviceLocal
 }
 
-/// Checks WebGPU-compatible buffer creation invariants (`size > 0`, known non-empty usage, and no
-/// illegal combinations of `MAP_READ` / `MAP_WRITE` with other usages).
+/// Validates buffer creation invariants (`size > 0`, non-empty known usage bits).
+/// Explicitly allows combining `BUF_MAP_WRITE`/`BUF_MAP_READ` with `BUF_STORAGE`, `BUF_VERTEX`,
+/// `BUF_INDEX`, `BUF_UNIFORM`, `BUF_INDIRECT`, and `BUF_DEVICE_ADDR` for ReBAR/UMA paths.
 @budget(max_heap_allocs: 0)
 pub fn BufferDesc.validate(d: BufferDesc) fails { Error } {
     if d.size == 0u64 || d.usage.is_empty() { fail .InvalidDesc }
     let known = BUF_MAP_READ | BUF_MAP_WRITE | BUF_COPY_SRC | BUF_COPY_DST
-        | BUF_INDEX | BUF_VERTEX | BUF_UNIFORM | BUF_STORAGE | BUF_INDIRECT
+        | BUF_INDEX | BUF_VERTEX | BUF_UNIFORM | BUF_STORAGE | BUF_INDIRECT | BUF_DEVICE_ADDR
     if (d.usage.bits & (0xFFFF_FFFFu32 - known)) != 0u32 { fail .InvalidDesc }
-    if d.usage.has(BUF_MAP_READ) && (d.usage.bits & (0xFFFF_FFFFu32 - (BUF_MAP_READ | BUF_COPY_DST))) != 0u32 {
-        fail .InvalidUsage
-    }
-    if d.usage.has(BUF_MAP_WRITE) && (d.usage.bits & (0xFFFF_FFFFu32 - (BUF_MAP_WRITE | BUF_COPY_SRC))) != 0u32 {
-        fail .InvalidUsage
-    }
 }
 
 @derive(Copy, Eq, Show)
@@ -161,7 +296,7 @@ pub struct TextureDesc {
     pub height: u32
     pub format: TextureFormat
     pub usage: TextureUsage
-    pub memory: MemoryHint = .DevicePrivate
+    pub memory: MemoryKind = .DeviceLocal
     pub mip_levels: u32 = 1u32
     pub samples: u32 = 1u32
 }
@@ -227,11 +362,13 @@ pub struct RenderPipelineDesc {
     pub color_format: TextureFormat
     pub depth_format: Option<TextureFormat> = .None
     pub vertex_stride: u32 = 0u32
+    pub push_bytes: u32 = 0u32
     pub cull: CullMode = .None
     pub depth_write: bool = false
     pub depth_compare: CompareOp = .Always
     pub alpha_blend: bool = false
     pub samples: u32 = 1u32
+    pub wireframe: bool = false
 }
 
 @budget(max_heap_allocs: 0)
@@ -240,10 +377,43 @@ pub fn RenderPipelineDesc.validate(d: RenderPipelineDesc) fails { Error } {
     if d.alpha_blend && !d.color_format.is_blendable() { fail .InvalidDesc }
     if d.samples != 1u32 && d.samples != 4u32 { fail .InvalidDesc }
     if (d.vertex_stride.to_u64() % WEBGPU_COPY_ALIGN) != 0u64 { fail .Unaligned }
+    if d.push_bytes.to_u64() > MAX_PUSH_BYTES { fail .PushTooLarge }
+    if (d.push_bytes.to_u64() % WEBGPU_COPY_ALIGN) != 0u64 { fail .Unaligned }
     match d.depth_format {
         .Some(df) => if !df.is_depth() { fail .InvalidDesc }
         .None => if d.depth_write || !(d.depth_compare is .Always) { fail .InvalidDesc }
     }
+}
+
+/// Declarative dynamic-rendering pass header.
+@derive(Copy, Eq, Show)
+pub struct RenderPassDesc {
+    pub load: LoadOp = .Clear
+    pub store: StoreOp = .Store
+    pub clear: ClearColor = ClearColor {}
+    pub depth_load: LoadOp = .Clear
+    pub depth_store: StoreOp = .DontCare
+    pub depth_clear: f32 = 0.0f32
+    pub dynamic_descriptor_pool: bool = false
+}
+
+/// Declarative compute pass header.
+@derive(Copy, Eq, Show)
+pub struct ComputePassDesc {
+    pub dynamic_descriptor_pool: bool = false
+}
+
+/// Hardware timestamp and pipeline-statistics snapshot for the most recent measured pass.
+@derive(Copy, Eq, Show)
+pub struct PassStats {
+    pub gpu_ns: u64 = 0u64
+    pub input_vertices: u64 = 0u64
+    pub input_primitives: u64 = 0u64
+    pub vertex_invocations: u64 = 0u64
+    pub clipping_invocations: u64 = 0u64
+    pub clipping_primitives: u64 = 0u64
+    pub fragment_invocations: u64 = 0u64
+    pub compute_invocations: u64 = 0u64
 }
 
 @derive(Copy, Eq, Show)
@@ -260,22 +430,34 @@ pub enum Error {
     InvalidHandle
     EncoderFailed
     SubmitFailed
+    PushTooLarge
+    CapabilityUnsupported
 }
 
-/// Owned GPU buffer handle. Carries its issuing provider ID plus immutable `size`, `usage`, and `memory`.
+/// Owned GPU buffer handle. Carries its issuing provider ID, size, usage, memory class, and 64-bit BDA address.
 pub linear struct Buffer {
     priv issuer: u64
     priv raw: u64
     priv size: u64
     priv usage: BufferUsage
-    priv memory: MemoryHint
+    priv memory: MemoryKind
+    priv device_addr: u64
 }
 
-/// Owned 2D GPU texture handle. Carries its issuing provider ID plus immutable `desc`.
+/// Owned 2D GPU texture handle with pre-registered bindless descriptor slots.
 pub linear struct Texture {
     priv issuer: u64
     priv raw: u64
     priv desc: TextureDesc
+    priv sampled_slot: u32
+    priv storage_slot: u32
+}
+
+/// Owned GPU sampler handle with its pre-registered bindless sampler slot.
+pub linear struct Sampler {
+    priv issuer: u64
+    priv raw: u64
+    priv slot: u32
 }
 
 /// Owned compiled shader module.
@@ -284,25 +466,53 @@ pub linear struct Shader { priv issuer: u64, priv raw: u64 }
 pub linear struct Pipeline { priv issuer: u64, priv raw: u64 }
 /// Owned compute pipeline state.
 pub linear struct ComputePipeline { priv issuer: u64, priv raw: u64 }
-/// Owned resource bind group.
-pub linear struct BindGroup { priv issuer: u64, priv raw: u64 }
-/// In-progress bind group builder (must be consumed by `build_bind_group` or `discard_bind_group`).
-pub linear struct BindGroupBuilder { priv issuer: u64, priv raw: u64 }
 /// Active command encoder (must be consumed by `finish`, `discard_encoder`, or a pass `begin_*`).
-pub linear struct Encoder { priv issuer: u64, priv raw: u64 }
+pub linear struct Encoder { priv issuer: u64, priv raw: u64, priv queue: QueueKind }
 /// Active compute pass (must be returned to its `Encoder` via `end_compute`).
-pub linear struct ComputePass { priv issuer: u64, priv raw: u64 }
+pub linear struct ComputePass { priv issuer: u64, priv raw: u64, priv queue: QueueKind }
 /// Active render pass (must be returned to its `Encoder` via `end_render`).
-pub linear struct RenderPass { priv issuer: u64, priv raw: u64 }
+pub linear struct RenderPass { priv issuer: u64, priv raw: u64, priv queue: QueueKind }
 /// Finished command buffer ready for `submit` (or `discard_commands`).
-pub linear struct CommandBuffer { priv issuer: u64, priv raw: u64 }
+pub linear struct CommandBuffer { priv issuer: u64, priv raw: u64, priv queue: QueueKind }
 
 @inline pub fn Buffer.size(b: Buffer) -> u64 { b.size }
 @inline pub fn Buffer.usage(b: Buffer) -> BufferUsage { b.usage }
-@inline pub fn Buffer.memory(b: Buffer) -> MemoryHint { b.memory }
+@inline pub fn Buffer.memory(b: Buffer) -> MemoryKind { b.memory }
+@inline pub fn Buffer.device_addr(b: Buffer) -> u64 { b.device_addr }
+
+/// Constructs a bounds-checked immutable `Slice<T>` starting at byte `offset` for `count` elements of `elem_size` bytes.
+@inline @budget(max_heap_allocs: 0)
+pub fn Buffer.slice_bytes<T>(b: Buffer, offset: u64, count: u32, elem_size: u64) -> Option<Slice<T>> {
+    if b.device_addr == 0u64 || elem_size == 0u64 { return .None }
+    let n = count.to_u64()
+    if n > HANDLES_U64_MAX / elem_size { return .None }
+    let bytes = n * elem_size
+    if offset > b.size || bytes > b.size - offset { return .None }
+    .Some(Slice<T> { addr: b.device_addr + offset, count, flags: 0u32 })
+}
+
+/// Constructs a bounds-checked mutable `MutSlice<T>` starting at byte `offset` for `count` elements of `elem_size` bytes.
+@inline @budget(max_heap_allocs: 0)
+pub fn Buffer.mut_slice_bytes<T>(b: Buffer, offset: u64, count: u32, elem_size: u64) -> Option<MutSlice<T>> {
+    if b.device_addr == 0u64 || elem_size == 0u64 { return .None }
+    let n = count.to_u64()
+    if n > HANDLES_U64_MAX / elem_size { return .None }
+    let bytes = n * elem_size
+    if offset > b.size || bytes > b.size - offset { return .None }
+    .Some(MutSlice<T> { addr: b.device_addr + offset, count, flags: 0u32 })
+}
 
 @inline pub fn Texture.desc(t: Texture) -> TextureDesc { t.desc }
 @inline pub fn Texture.width(t: Texture) -> u32 { t.desc.width }
 @inline pub fn Texture.height(t: Texture) -> u32 { t.desc.height }
 @inline pub fn Texture.format(t: Texture) -> TextureFormat { t.desc.format }
 @inline pub fn Texture.usage(t: Texture) -> TextureUsage { t.desc.usage }
+@inline pub fn Texture.memory(t: Texture) -> MemoryKind { t.desc.memory }
+@inline pub fn Texture.mip_levels(t: Texture) -> u32 { t.desc.mip_levels }
+@inline pub fn Texture.tex2d(t: Texture) -> Tex2d { Tex2d { slot: t.sampled_slot } }
+@inline pub fn Texture.storage_tex2d(t: Texture) -> StorageTex2d { StorageTex2d { slot: t.storage_slot } }
+
+@inline pub fn Sampler.id(s: Sampler) -> SamplerId { SamplerId { slot: s.slot } }
+
+@inline pub fn Encoder.queue(e: Encoder) -> QueueKind { e.queue }
+@inline pub fn CommandBuffer.queue(c: CommandBuffer) -> QueueKind { c.queue }
