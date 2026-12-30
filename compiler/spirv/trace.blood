@@ -1135,6 +1135,10 @@ priv fn inst_op_name(kind: SpirvInstKind) -> str {
         SpirvInstKind.GroupNonUniformFAdd { .. } => "GroupNonUniformFAdd"
         SpirvInstKind.GroupNonUniformIAdd { .. } => "GroupNonUniformIAdd"
         SpirvInstKind.GroupNonUniformElect => "GroupNonUniformElect"
+        SpirvInstKind.SetMeshOutputsEXT { .. } => "SetMeshOutputsEXT"
+        SpirvInstKind.RayQueryTerminate { .. } => "RayQueryTerminate"
+        SpirvInstKind.RayQueryProceed { .. } => "RayQueryProceed"
+        SpirvInstKind.RayQueryGetIntersectionType { .. } => "RayQueryGetIntersectionType"
     }
 }
 
@@ -1638,7 +1642,7 @@ priv fn eval_helper_single(
             }
             SpirvTerm.LoopMergeBranch { body_bb, .. } => { cur_bb = body_bb }
             SpirvTerm.ReturnValue { val } => return lane_get(lm, val)
-            SpirvTerm.Return | SpirvTerm.Unreachable => return TraceValue.Void
+            SpirvTerm.Return | SpirvTerm.EmitMeshTasksEXT { .. } | SpirvTerm.Unreachable => return TraceValue.Void
         }
     }
     TraceValue.Void
@@ -1942,7 +1946,7 @@ pub fn trace_pixel(
                     cur_bb = false_bb
                 }
             }
-            SpirvTerm.Return | SpirvTerm.ReturnValue { .. } | SpirvTerm.Unreachable => {
+            SpirvTerm.Return | SpirvTerm.ReturnValue { .. } | SpirvTerm.EmitMeshTasksEXT { .. } | SpirvTerm.Unreachable => {
                 if merge_stack.len() > 0u64 {
                     let top_idx = merge_stack.len() - 1u64
                     cur_bb = merge_stack[top_idx].merge_bb
@@ -2088,7 +2092,7 @@ priv fn step_wg_invocation(
             | SpirvTerm.LoopMergeCond { cond, true_bb, false_bb, .. } => {
                 inv.cur_bb = if tv_as_bool(lane_get(inv.lm, cond)) { true_bb } else { false_bb }
             }
-            SpirvTerm.Return | SpirvTerm.ReturnValue { .. } | SpirvTerm.Unreachable => {
+            SpirvTerm.Return | SpirvTerm.ReturnValue { .. } | SpirvTerm.EmitMeshTasksEXT { .. } | SpirvTerm.Unreachable => {
                 inv.stop = InvocStop.Done
                 return
             }

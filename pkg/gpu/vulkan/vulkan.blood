@@ -332,6 +332,7 @@ pub shareable extern service Sys {
 
     priv fn window_create(dev: u64, title: [u8], width: u32, height: u32, mut out_win: u64) -> i32 = "blood_vk_window_create"
     priv fn window_poll(win: u64) -> i32 = "blood_vk_window_poll"
+    priv fn window_wsi_kind(win: u64) -> i32 = "blood_vk_window_wsi_kind"
     priv fn window_present_texture(dev: u64, win: u64, tex: u64) -> i32 = "blood_vk_window_present_texture"
     priv fn window_destroy(dev: u64, win: u64) = "blood_vk_window_destroy"
 }
@@ -572,6 +573,7 @@ pub service Control {
     ) -> MtDrawResult fails { gpu.Error }
     fn create_window(title: str, width: u32, height: u32) -> Window fails { gpu.Error }
     fn poll_window(win: Window) -> bool
+    fn window_wsi_kind(win: Window) -> str
     fn present_texture(win: Window, tex: gpu.Texture) fails { gpu.Error }
     fn destroy_window(move win: Window)
 
@@ -850,6 +852,15 @@ pub layer Gpu.Vulkan(config: Config): gpu.Gpu, Control needs { Sys } fails { gpu
     fn poll_window(win: Window) -> bool {
         if win.dev != sess.dev { return false }
         Sys.window_poll(win.raw) != 0i32
+    }
+
+    fn window_wsi_kind(win: Window) -> str {
+        if win.dev != sess.dev { return "none" }
+        match Sys.window_wsi_kind(win.raw) {
+            2i32 => "wayland"
+            1i32 => "xcb"
+            _ => "none"
+        }
     }
 
     fn present_texture(win: Window, tex: gpu.Texture) fails { gpu.Error } {

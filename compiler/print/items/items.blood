@@ -539,6 +539,8 @@ priv fn item_fn(d: blood.Def, p: blood.Presentation, name: str, f: blood.DefFn, 
             blood.ShaderStage.Vertex => put_flag_attr("vertex", mut o)
             blood.ShaderStage.Fragment => put_flag_attr("fragment", mut o)
             blood.ShaderStage.Compute { x, y, z } => put_word_attr("compute", "$x, $y, $z", mut o)
+            blood.ShaderStage.Task { x, y, z } => put_word_attr("task", "$x, $y, $z", mut o)
+            blood.ShaderStage.Mesh { x, y, z, max_verts, max_prims } => put_word_attr("mesh", "$x, $y, $z, $max_verts, $max_prims", mut o)
         }
     }
     if f.shader_diff is Option.Some(sd) {

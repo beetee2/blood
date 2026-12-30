@@ -1,0 +1,380 @@
+/// Canonical GPU shader intrinsics (`namespace gpu`, pure Blood, `caps: []`).
+///
+/// Every function here compiles directly to native SPIR-V 1.6 instructions via
+/// `compiler/spirv/lower_bir.blood` (GLSL.std.450 math, guarded `PhysicalStorageBuffer64`
+/// `Slice<T>`/`MutSlice<T>` loads/stores/atomics, bindless descriptor-indexed textures,
+/// 2x2 quad derivatives, workgroup barriers/shared memory, subgroups, `SPV_EXT_mesh_shader`,
+/// and `SPV_KHR_ray_query`) while providing honest CPU fallback implementations so pure math
+/// shaders execute identically inside `blood test` without per-file `priv fn gpu_*` stubs.
+namespace gpu
+
+// ---------------------------------------------------------------------------
+// Scalar & vector GLSL.std.450 math intrinsics (CPU + SPIR-V)
+// ---------------------------------------------------------------------------
+
+@inline @budget(max_heap_allocs: 0)
+pub fn sqrt(x: f32) -> f32 {
+    if x <= 0.0f32 { 0.0f32 } else { std.f32.sqrt(x) }
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn inv_sqrt(x: f32) -> f32 {
+    if x <= 0.0f32 { 0.0f32 } else { 1.0f32 / std.f32.sqrt(x) }
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn abs(x: f32) -> f32 {
+    if x < 0.0f32 { -x } else { x }
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn sign(x: f32) -> f32 {
+    if x > 0.0f32 { 1.0f32 } else if x < 0.0f32 { -1.0f32 } else { 0.0f32 }
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn floor(x: f32) -> f32 { std.f32.floor(x) }
+
+@inline @budget(max_heap_allocs: 0)
+pub fn ceil(x: f32) -> f32 { std.f32.ceil(x) }
+
+@inline @budget(max_heap_allocs: 0)
+pub fn fract(x: f32) -> f32 { x - std.f32.floor(x) }
+
+@inline @budget(max_heap_allocs: 0)
+pub fn trunc(x: f32) -> f32 { std.f32.trunc(x) }
+
+@inline @budget(max_heap_allocs: 0)
+pub fn sin(x: f32) -> f32 { std.f32.sin(x) }
+
+@inline @budget(max_heap_allocs: 0)
+pub fn cos(x: f32) -> f32 { std.f32.cos(x) }
+
+@inline @budget(max_heap_allocs: 0)
+pub fn tan(x: f32) -> f32 { std.f32.tan(x) }
+
+@inline @budget(max_heap_allocs: 0)
+pub fn exp(x: f32) -> f32 { std.f32.exp(x) }
+
+@inline @budget(max_heap_allocs: 0)
+pub fn exp2(x: f32) -> f32 { std.f32.pow(2.0f32, x) }
+
+@inline @budget(max_heap_allocs: 0)
+pub fn log(x: f32) -> f32 { std.f32.ln(x) }
+
+@inline @budget(max_heap_allocs: 0)
+pub fn log2(x: f32) -> f32 { std.f32.ln(x) / 0.69314718f32 }
+
+@inline @budget(max_heap_allocs: 0)
+pub fn pow(x: f32, y: f32) -> f32 { std.f32.pow(x, y) }
+
+@inline @budget(max_heap_allocs: 0)
+pub fn min(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+
+@inline @budget(max_heap_allocs: 0)
+pub fn max(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+
+@inline @budget(max_heap_allocs: 0)
+pub fn clamp(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+@inline @budget(max_heap_allocs: 0)
+pub fn step(edge: f32, x: f32) -> f32 { if x < edge { 0.0f32 } else { 1.0f32 } }
+
+@inline @budget(max_heap_allocs: 0)
+pub fn smoothstep(lo: f32, hi: f32, x: f32) -> f32 {
+    let t = clamp((x - lo) / (hi - lo), 0.0f32, 1.0f32)
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn fma(a: f32, b: f32, c: f32) -> f32 { a * b + c }
+
+// ---------------------------------------------------------------------------
+// 3D vector intrinsics & helpers (CPU + SPIR-V)
+// ---------------------------------------------------------------------------
+
+@inline @budget(max_heap_allocs: 0)
+pub fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn length(v: [f32; 3]) -> f32 {
+    sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
+    length([a[0] - b[0], a[1] - b[1], a[2] - b[2]])
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn normalize(v: [f32; 3]) -> [f32; 3] {
+    let l = length(v)
+    if l <= 1.0e-20f32 { [0.0f32, 0.0f32, 0.0f32] } else { [v[0] / l, v[1] / l, v[2] / l] }
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn reflect(incident: [f32; 3], normal: [f32; 3]) -> [f32; 3] {
+    let k = 2.0f32 * dot(incident, normal)
+    [
+        incident[0] - k * normal[0],
+        incident[1] - k * normal[1],
+        incident[2] - k * normal[2],
+    ]
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn add3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn mul3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] * b[0], a[1] * b[1], a[2] * b[2]]
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn scale3(v: [f32; 3], s: f32) -> [f32; 3] {
+    [v[0] * s, v[1] * s, v[2] * s]
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn mix3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [mix(a[0], b[0], t), mix(a[1], b[1], t), mix(a[2], b[2], t)]
+}
+
+// ---------------------------------------------------------------------------
+// Guarded PhysicalStorageBuffer64 `Slice<T>` / `MutSlice<T>` & atomics
+// ---------------------------------------------------------------------------
+
+/// Guarded BDA load of element `idx` from `Slice<f32>` (emits `SliceBoundsCheck` in dev mode).
+@inline @budget(max_heap_allocs: 0)
+pub fn slice_load_f32(s: Slice<f32>, idx: u32) -> f32 {
+    let _ = s
+    let _ = idx
+    0.0f32
+}
+
+/// Guarded BDA load of element `idx` from `Slice<u32>` (emits `SliceBoundsCheck` in dev mode).
+@inline @budget(max_heap_allocs: 0)
+pub fn slice_load_u32(s: Slice<u32>, idx: u32) -> u32 {
+    let _ = s
+    let _ = idx
+    0u32
+}
+
+/// Guarded BDA store of `val` into `MutSlice<f32>` at `idx` (emits `SliceBoundsCheck` in dev mode).
+@inline @budget(max_heap_allocs: 0)
+pub fn mut_slice_store_f32(s: MutSlice<f32>, idx: u32, val: f32) {
+    let _ = s
+    let _ = idx
+    let _ = val
+}
+
+/// Guarded BDA store of `val` into `MutSlice<u32>` at `idx` (emits `SliceBoundsCheck` in dev mode).
+@inline @budget(max_heap_allocs: 0)
+pub fn mut_slice_store_u32(s: MutSlice<u32>, idx: u32, val: u32) {
+    let _ = s
+    let _ = idx
+    let _ = val
+}
+
+/// Guarded BDA device-scope `OpAtomicIAdd` on `MutSlice<u32>` at `idx`, returning the previous value.
+@inline @budget(max_heap_allocs: 0)
+pub fn atomic_add_u32(s: MutSlice<u32>, idx: u32, val: u32) -> u32 {
+    let _ = s
+    let _ = idx
+    let _ = val
+    0u32
+}
+
+/// Guarded BDA device-scope `OpAtomicUMax` on `MutSlice<u32>` at `idx`, returning the previous value.
+@inline @budget(max_heap_allocs: 0)
+pub fn atomic_max_u32(s: MutSlice<u32>, idx: u32, val: u32) -> u32 {
+    let _ = s
+    let _ = idx
+    let _ = val
+    0u32
+}
+
+// ---------------------------------------------------------------------------
+// Typed bindless texture & storage image sampling/read/write
+// ---------------------------------------------------------------------------
+
+/// Implicit-LOD sample from bindless `Tex2d` using `SamplerId` at normalized `uv`.
+@inline @budget(max_heap_allocs: 0)
+pub fn tex_sample(tex: Tex2d, sampler: SamplerId, uv: [f32; 2]) -> [f32; 4] {
+    let _ = tex
+    let _ = sampler
+    let _ = uv
+    [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+}
+
+/// Explicit-LOD sample from bindless `Tex2d` using `SamplerId` at normalized `uv` and mip `lod`.
+@inline @budget(max_heap_allocs: 0)
+pub fn tex_sample_lod(tex: Tex2d, sampler: SamplerId, uv: [f32; 2], lod: f32) -> [f32; 4] {
+    let _ = tex
+    let _ = sampler
+    let _ = uv
+    let _ = lod
+    [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+}
+
+/// Texel read from bindless `StorageTex2d` at integer pixel coordinate `coord`.
+@inline @budget(max_heap_allocs: 0)
+pub fn storage_read(img: StorageTex2d, coord: [u32; 2]) -> [f32; 4] {
+    let _ = img
+    let _ = coord
+    [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+}
+
+/// Texel write to bindless `StorageTex2d` at integer pixel coordinate `coord`.
+@inline @budget(max_heap_allocs: 0)
+pub fn storage_write(img: StorageTex2d, coord: [u32; 2], texel: [f32; 4]) {
+    let _ = img
+    let _ = coord
+    let _ = texel
+}
+
+// ---------------------------------------------------------------------------
+// Screen-space derivatives, workgroup shared memory, barriers & subgroups
+// ---------------------------------------------------------------------------
+
+/// Fragment screen-space X partial derivative (`OpDPdx`).
+@inline @budget(max_heap_allocs: 0)
+pub fn dpdx(x: f32) -> f32 {
+    let _ = x
+    0.0f32
+}
+
+/// Fragment screen-space Y partial derivative (`OpDPdy`).
+@inline @budget(max_heap_allocs: 0)
+pub fn dpdy(x: f32) -> f32 {
+    let _ = x
+    0.0f32
+}
+
+/// Fragment screen-space filter width `|dpdx(x)| + |dpdy(x)|` (`OpFwidth`).
+@inline @budget(max_heap_allocs: 0)
+pub fn fwidth(x: f32) -> f32 {
+    let _ = x
+    0.0f32
+}
+
+/// Workgroup execution and shared-memory barrier (`OpControlBarrier` Workgroup/AcquireRelease).
+@inline @budget(max_heap_allocs: 0)
+pub fn workgroup_barrier() {}
+
+/// Load `f32` from the shader's workgroup shared-memory bank at `idx` (`0..256`).
+@inline @budget(max_heap_allocs: 0)
+pub fn shared_load_f32(idx: u32) -> f32 {
+    let _ = idx
+    0.0f32
+}
+
+/// Load `u32` from the shader's workgroup shared-memory bank at `idx` (`0..256`).
+@inline @budget(max_heap_allocs: 0)
+pub fn shared_load_u32(idx: u32) -> u32 {
+    let _ = idx
+    0u32
+}
+
+/// Store `f32` into the shader's workgroup shared-memory bank at `idx` (`0..256`).
+@inline @budget(max_heap_allocs: 0)
+pub fn shared_store_f32(idx: u32, val: f32) {
+    let _ = idx
+    let _ = val
+}
+
+/// Store `u32` into the shader's workgroup shared-memory bank at `idx` (`0..256`).
+@inline @budget(max_heap_allocs: 0)
+pub fn shared_store_u32(idx: u32, val: u32) {
+    let _ = idx
+    let _ = val
+}
+
+/// Subgroup non-uniform inclusive float sum (`OpGroupNonUniformFAdd`).
+@inline @budget(max_heap_allocs: 0)
+pub fn subgroup_add_f32(val: f32) -> f32 { val }
+
+/// Subgroup non-uniform inclusive integer sum (`OpGroupNonUniformIAdd`).
+@inline @budget(max_heap_allocs: 0)
+pub fn subgroup_add_u32(val: u32) -> u32 { val }
+
+/// Elect a single active invocation in the current subgroup (`OpGroupNonUniformElect`).
+@inline @budget(max_heap_allocs: 0)
+pub fn subgroup_elect() -> bool { true }
+
+// ---------------------------------------------------------------------------
+// Capability-queried Vulkan 1.3+ extensions (`SPV_EXT_mesh_shader`, `SPV_KHR_ray_query`)
+// ---------------------------------------------------------------------------
+
+/// Task shader (`@task(X, Y, Z)`) terminator emitting `(group_x, group_y, group_z)` mesh workgroups (`OpEmitMeshTasksEXT`).
+@inline @budget(max_heap_allocs: 0)
+pub fn emit_mesh_tasks(group_x: u32, group_y: u32, group_z: u32) {
+    let _ = group_x
+    let _ = group_y
+    let _ = group_z
+}
+
+/// Mesh shader (`@mesh(X, Y, Z, V, P)`) output count declaration (`OpSetMeshOutputsEXT`).
+@inline @budget(max_heap_allocs: 0)
+pub fn set_mesh_outputs(vert_count: u32, prim_count: u32) {
+    let _ = vert_count
+    let _ = prim_count
+}
+
+/// Mesh shader per-vertex clip-space position output (`gl_MeshVerticesEXT[vert_idx].gl_Position`).
+@inline @budget(max_heap_allocs: 0)
+pub fn mesh_set_vertex_pos(vert_idx: u32, clip_pos: [f32; 4]) {
+    let _ = vert_idx
+    let _ = clip_pos
+}
+
+/// Mesh shader per-vertex `@location(0)` RGBA color output (`v_color[vert_idx]`).
+@inline @budget(max_heap_allocs: 0)
+pub fn mesh_set_vertex_color(vert_idx: u32, color: [f32; 4]) {
+    let _ = vert_idx
+    let _ = color
+}
+
+/// Mesh shader triangle primitive index output (`gl_PrimitiveTriangleIndicesEXT[prim_idx] = uvec3(i0, i1, i2)`).
+@inline @budget(max_heap_allocs: 0)
+pub fn mesh_set_triangle_indices(prim_idx: u32, i0: u32, i1: u32, i2: u32) {
+    let _ = prim_idx
+    let _ = i0
+    let _ = i1
+    let _ = i2
+}
+
+/// Terminate the shader's private `RayQueryKHR` object (`OpRayQueryTerminateKHR`, requires `VK_KHR_ray_query`).
+@inline @budget(max_heap_allocs: 0)
+pub fn ray_query_terminate() {}
+
+/// Advance the shader's private `RayQueryKHR` traversal (`OpRayQueryProceedKHR`, requires `VK_KHR_ray_query`).
+@inline @budget(max_heap_allocs: 0)
+pub fn ray_query_proceed() -> bool { false }
+
+/// Read the committed intersection kind of the shader's `RayQueryKHR` object (`OpRayQueryGetIntersectionTypeKHR`).
+@inline @budget(max_heap_allocs: 0)
+pub fn ray_query_committed_type() -> u32 { 0u32 }

@@ -78,6 +78,10 @@ priv fn validate_differentiable(m: SpirvModule, func: SpirvFunc) -> Result<(), A
                 | SpirvInstKind.GroupNonUniformElect => {
                     return Result.Err(ad_err("@grad/@jacobian cannot differentiate subgroup collective operation", inst.id, inst.loc))
                 }
+                SpirvInstKind.SetMeshOutputsEXT { .. } | SpirvInstKind.RayQueryTerminate { .. }
+                | SpirvInstKind.RayQueryProceed { .. } | SpirvInstKind.RayQueryGetIntersectionType { .. } => {
+                    return Result.Err(ad_err("@grad/@jacobian cannot differentiate mesh/ray-query extension operation", inst.id, inst.loc))
+                }
                 SpirvInstKind.Phi { .. } => {
                     if in_loop_header && inst.ty.to_u64() < m.types.len() {
                         match m.types[inst.ty.to_u64()] {

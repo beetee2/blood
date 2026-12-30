@@ -122,6 +122,8 @@ priv fn fi_stage_code(s: SpirvStage) -> u32 {
         SpirvStage.Vertex => 0u32
         SpirvStage.Fragment => 1u32
         SpirvStage.Compute { .. } => 2u32
+        SpirvStage.Task { .. } => 3u32
+        SpirvStage.Mesh { .. } => 4u32
     }
 }
 
@@ -374,7 +376,7 @@ priv fn emit_inv_coords(mut m: SpirvModule, stage: SpirvStage, mut prologue: Vec
     let f32_ty = m.ty_f32()
     let c0 = fi_emit(mut m, mut prologue, u32_ty, SpirvInstKind.ConstU32 { value: 0u32 })
     match stage {
-        SpirvStage.Compute { .. } => {
+        SpirvStage.Compute { .. } | SpirvStage.Task { .. } | SpirvStage.Mesh { .. } => {
             let gid_var: Option<u32> = for g in m.globals {
                 if g.builtin is Option.Some(SpirvBuiltin.GlobalInvocationId) { break Option.Some(g.id) }
             } else { Option.None }

@@ -32,9 +32,11 @@ For visual slices, compare Blood+Vulkan output against the matched Three.js (`th
 ## Key Files Today
 
 - `pkg/gpu/package.blood` — pure Blood (`caps: []`, zero FFI; keep all C23/native bindings in child packages such as `gpu.vulkan`, following `pkg/blas/cblas/package.blood`).
-- `pkg/gpu/layout.blood`, `pkg/gpu/lease.blood`, `pkg/gpu/ring.blood`, `pkg/gpu/cache.blood` — zero-alloc alignment, exact-fence generational lease tracking, N-slot frame ring, and 128-bit BLAKE3 cache primitives (**kept**).
-- `pkg/gpu/handles.blood`, `pkg/gpu/service.blood` — WebGPU-era handles and `BindGroup` contract (**scheduled for Slice 1A replacement**).
-- `pkg/gpu/sim/sim.blood` — deterministic fault-injecting `Gpu.Sim` + `SimGpuTape` multi-service layer (**retargeted in Slice 1A**).
+- `pkg/gpu/layout.blood`, `pkg/gpu/lease.blood`, `pkg/gpu/ring.blood`, `pkg/gpu/cache.blood` — zero-alloc alignment, exact-fence generational lease tracking, N-slot frame ring, and 128-bit BLAKE3 cache primitives.
+- `pkg/gpu/handles.blood`, `pkg/gpu/service.blood`, `pkg/gpu/driver_token.blood` — bindless-first handles (`Tex2d`, `StorageTex2d`, `SamplerId`, `Slice<T>`, `MutSlice<T>`), declarative passes, timeline fences, and unforgeable `linear` `DriverToken` bridge.
+- `pkg/gpu/shader.blood`, `pkg/gpu/spaces.blood` — canonical GPU shader intrinsics (CPU + SPIR-V 1.6) and zero-cost `@repr(transparent)` phantom coordinate-space & color-encoding algebra.
+- `pkg/gpu/tlsf.blood`, `pkg/gpu/hazard.blood`, `pkg/gpu/tape.blood`, `pkg/gpu/diagnostic.blood`, `pkg/gpu/capsule.blood` — zero-alloc TLSF sub-allocator, `synchronization2` hazard/barrier planner, dense command tape, fault decoder, and self-contained failure capsules.
+- `pkg/gpu/sim/sim.blood` — deterministic fault-injecting `Gpu.Sim` + `SimGpuTape` multi-service layer.
 - `pkg/gpu/gpu_tests.blood`, `pkg/gpu/sim_tests.blood` — unit, fuzz, and simulation tests.
 
 ## Non-Negotiable Traps & Rules

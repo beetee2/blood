@@ -1098,6 +1098,8 @@ fn qv2_artifacts(
                 Option.Some(blood.ShaderStage.Vertex) => compiler.spirv.SpirvStage.Vertex
                 Option.Some(blood.ShaderStage.Fragment) => compiler.spirv.SpirvStage.Fragment
                 Option.Some(blood.ShaderStage.Compute { x, y, z }) => compiler.spirv.SpirvStage.Compute { x, y, z }
+                Option.Some(blood.ShaderStage.Task { x, y, z }) => compiler.spirv.SpirvStage.Task { x, y, z }
+                Option.Some(blood.ShaderStage.Mesh { x, y, z, max_verts, max_prims }) => compiler.spirv.SpirvStage.Mesh { x, y, z, max_verts, max_prims }
                 Option.None => fail HostRefusal { text: "missing shader stage metadata for `${root.name}`" }
             }
             let opts = compiler.spirv.ShaderCompileOptions {

@@ -183,8 +183,8 @@ pub fn read_fn_at(bs: [u8], mut r: Reader, mut d: blood.Def, mut iface: Vec<u8>,
         r.at = r.at + 1
         let fl_at = r.at
         let fl = read_le(bs, mut r, 1)?.to_u8()
-        if (fl & 31u8) != fl || fl == 0u8 { fail Malformed { at: fl_at } }
-        let stage_bits = fl & 3u8
+        if (fl & 63u8) != fl || fl == 0u8 { fail Malformed { at: fl_at } }
+        let stage_bits = (fl & 3u8) | (if (fl & 32u8) != 0u8 { 4u8 } else { 0u8 })
         let diff_bits = (fl >> 2u8) & 3u8
         let has_pb = (fl & 16u8) != 0u8
         shader_stage = match stage_bits {
@@ -197,6 +197,22 @@ pub fn read_fn_at(bs: [u8], mut r: Reader, mut d: blood.Def, mut iface: Vec<u8>,
                 let z = read_le(bs, mut r, 4)?.to_u32()
                 if x == 0u32 || y == 0u32 || z == 0u32 { fail Malformed { at: fl_at } }
                 Option.Some(blood.ShaderStage.Compute { x, y, z })
+            }
+            5u8 => {
+                let x = read_le(bs, mut r, 4)?.to_u32()
+                let y = read_le(bs, mut r, 4)?.to_u32()
+                let z = read_le(bs, mut r, 4)?.to_u32()
+                if x == 0u32 || y == 0u32 || z == 0u32 { fail Malformed { at: fl_at } }
+                Option.Some(blood.ShaderStage.Task { x, y, z })
+            }
+            6u8 => {
+                let x = read_le(bs, mut r, 4)?.to_u32()
+                let y = read_le(bs, mut r, 4)?.to_u32()
+                let z = read_le(bs, mut r, 4)?.to_u32()
+                let max_verts = read_le(bs, mut r, 4)?.to_u32()
+                let max_prims = read_le(bs, mut r, 4)?.to_u32()
+                if x == 0u32 || y == 0u32 || z == 0u32 || max_verts == 0u32 || max_prims == 0u32 { fail Malformed { at: fl_at } }
+                Option.Some(blood.ShaderStage.Mesh { x, y, z, max_verts, max_prims })
             }
             _ => fail Malformed { at: fl_at }
         }
@@ -300,6 +316,8 @@ pub fn put_fn_at(d: blood.Def, f: blood.DefFn, mut out: Vec<u8>, base: u64) fail
             Option.Some(blood.ShaderStage.Vertex) => 1u8
             Option.Some(blood.ShaderStage.Fragment) => 2u8
             Option.Some(blood.ShaderStage.Compute { .. }) => 3u8
+            Option.Some(blood.ShaderStage.Task { .. }) => 33u8
+            Option.Some(blood.ShaderStage.Mesh { .. }) => 34u8
         }
         let diff_bits: u8 = match f.shader_diff {
             Option.None => 0u8
@@ -307,11 +325,22 @@ pub fn put_fn_at(d: blood.Def, f: blood.DefFn, mut out: Vec<u8>, base: u64) fail
             Option.Some(blood.ShaderDiff.Jacobian) => 2u8
         }
         out.push(stage_bits | (diff_bits << 2u8) | (if has_pb { 16u8 } else { 0u8 }))
-        if f.shader_stage is Option.Some(blood.ShaderStage.Compute { x, y, z }) {
-            if x == 0u32 || y == 0u32 || z == 0u32 { fail Malformed { at: out.len() } }
-            put_le(mut out, x.to_u64(), 4)
-            put_le(mut out, y.to_u64(), 4)
-            put_le(mut out, z.to_u64(), 4)
+        match f.shader_stage {
+            Option.Some(blood.ShaderStage.Compute { x, y, z }) | Option.Some(blood.ShaderStage.Task { x, y, z }) => {
+                if x == 0u32 || y == 0u32 || z == 0u32 { fail Malformed { at: out.len() } }
+                put_le(mut out, x.to_u64(), 4)
+                put_le(mut out, y.to_u64(), 4)
+                put_le(mut out, z.to_u64(), 4)
+            }
+            Option.Some(blood.ShaderStage.Mesh { x, y, z, max_verts, max_prims }) => {
+                if x == 0u32 || y == 0u32 || z == 0u32 || max_verts == 0u32 || max_prims == 0u32 { fail Malformed { at: out.len() } }
+                put_le(mut out, x.to_u64(), 4)
+                put_le(mut out, y.to_u64(), 4)
+                put_le(mut out, z.to_u64(), 4)
+                put_le(mut out, max_verts.to_u64(), 4)
+                put_le(mut out, max_prims.to_u64(), 4)
+            }
+            _ => ()
         }
         if has_pb {
             for pm in f.params { put_shader_binding_opt(pm.shader_binding, mut out) }

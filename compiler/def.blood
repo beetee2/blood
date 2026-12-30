@@ -21,12 +21,14 @@ pub struct DefAttr { owner: std.meta.Def, args: Vec<std.meta.AttrArg> }
 pub struct TypeBound { target: std.meta.Def, args: Vec<std.meta.Ty> }
 /// `linear` is `<linear T>`: the parameter may stand for a linear type, so the body cannot discard a `T`.
 pub struct TypeParam { bounds: Vec<TypeBound>, linear: bool = false, default: Option<std.meta.Ty> = Option<std.meta.Ty>.None }
-/// GPU shader entry-point stage (`@vertex`, `@fragment`, `@compute(X, Y, Z)`).
+/// GPU shader entry-point stage (`@vertex`, `@fragment`, `@compute(X, Y, Z)`, `@task(X, Y, Z)`, `@mesh(X, Y, Z, V, P)`).
 @derive(Eq, Copy)
 pub enum ShaderStage {
     Vertex
     Fragment
     Compute { x: u32, y: u32, z: u32 }
+    Task { x: u32, y: u32, z: u32 }
+    Mesh { x: u32, y: u32, z: u32, max_verts: u32, max_prims: u32 }
 }
 
 /// Analytical forward-mode differentiation mode (`@grad`, `@jacobian`).

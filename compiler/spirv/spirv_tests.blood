@@ -2110,3 +2110,246 @@ test "spirv: warm in-process BIR -> SPIR-V 1.6 emission latency measurement" {
     }
     assert last_len >= 20u64
 }
+
+/// 15. `@task(X, Y, Z)`, `@mesh(X, Y, Z, MAX_VERTS, MAX_PRIMS)`, `SPV_KHR_ray_query`, and
+///     `@repr(transparent)` 1-field wrapper erasure (`Point`/`Color`) all parse, resolve, lower,
+///     and pass `spirv-val --target-env vulkan1.3`.
+test "spirv: @task, @mesh, ray_query, and @repr(transparent) wrapper erasure pass spirv-val vulkan1.3" {
+    // 15a. Parse & resolve `@task` and `@mesh` attributes cleanly, and reject zero counts.
+    let empty_ns = blood.Names { bindings: Map.new(), by_hash: Map.new(), prelude: Map.new() }
+    let r_task = try {
+        let s = blood.parse("namespace t;\n@task(1, 1, 1) pub fn ts(@builtin(global_id) gid: simd<u32, 3>) { let _ = gid }")?
+        let pres = blood.resolve.resolve_presented_at(s, 0u32, empty_ns, "ts.blood")?
+        match pres.draft.def.kind {
+            blood.DefKind.Fn { func } => func.shader_stage is Option.Some(blood.ShaderStage.Task { x: 1u32, y: 1u32, z: 1u32 })
+            _ => false
+        }
+    } catch { blood.Rejected { .. } => false, blood.Unsupported { .. } => false }
+    assert r_task
+
+    let r_mesh = try {
+        let s = blood.parse("namespace t;\n@mesh(1, 1, 1, 3, 1) pub fn ms(@builtin(local_id) lid: simd<u32, 3>) { let _ = lid }")?
+        let pres = blood.resolve.resolve_presented_at(s, 0u32, empty_ns, "ms.blood")?
+        match pres.draft.def.kind {
+            blood.DefKind.Fn { func } => func.shader_stage is Option.Some(blood.ShaderStage.Mesh { x: 1u32, y: 1u32, z: 1u32, max_verts: 3u32, max_prims: 1u32 })
+            _ => false
+        }
+    } catch { blood.Rejected { .. } => false, blood.Unsupported { .. } => false }
+    assert r_mesh
+
+    let r_mesh_bad = try {
+        let s = blood.parse("namespace t;\n@mesh(1, 1, 1, 0, 1) pub fn ms() {}")?
+        let _ = blood.resolve.resolve_presented_at(s, 0u32, empty_ns, "ms_bad.blood")?
+        false
+    } catch { blood.Rejected { .. } => true, blood.Unsupported { .. } => true }
+    assert r_mesh_bad
+
+    // 15b. Task shader BIR -> `SPV_EXT_mesh_shader` (`OpEmitMeshTasksEXT` terminator) -> spirv-val.
+    let bm_ts = compiler.empty_module()
+    bm_ts.refs = [
+        compiler.BirRef.Callee { sym: compiler.SymbolHash { a: 801u64, b: 0u64, c: 0u64, d: 0u64 } },
+        compiler.BirRef.Callee { sym: compiler.SymbolHash { a: 802u64, b: 0u64, c: 0u64, d: 0u64 } },
+    ]
+    bm_ts.names = [
+        compiler.BirName { def: 0u32, name: "sh.ts_tri" },
+        compiler.BirName { def: 1u32, name: "gpu:gpu.emit_mesh_tasks" },
+    ]
+    bm_ts.types = [
+        compiler.BirTypeNode.Unit,
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U32 },
+    ]
+    bm_ts.functions = [compiler.BirFunctionEntry {
+        def: 0u32,
+        function: compiler.BirFunction {
+            def: 0u32, always_inline: false, budget: Option.None, overflow: Option.None,
+            params: [], return_type: 0u32, slots: [], reg_types: [1u32, 0u32, 0u32],
+            blocks: [compiler.BirBlock {
+                id: 0u32, label: "entry", loop_origin: Option.None,
+                insts: [
+                    t_bi(compiler.BirOp.Const { dst: 0u32, value: compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.U32, bits: 1u64 } }),
+                    t_bi(compiler.BirOp.Call { dst: 1u32, callee: 1u32, args: [
+                        compiler.BirCallArg.ByValue { reg: 0u32, convention: compiler.ParamConvention.Read },
+                        compiler.BirCallArg.ByValue { reg: 0u32, convention: compiler.ParamConvention.Read },
+                        compiler.BirCallArg.ByValue { reg: 0u32, convention: compiler.ParamConvention.Read },
+                    ] }),
+                    t_bi(compiler.BirOp.Const { dst: 2u32, value: compiler.BirLiteral.Unit }),
+                ],
+                term: compiler.BirTerminator.Return { value: 2u32, origin: Option.None },
+            }],
+            uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+        },
+    }]
+    bm_ts.entry = 0u32
+    let ts_res = match compile_shader_from_bir(bm_ts, 0u32, ShaderCompileOptions {
+        entry_name: "main",
+        stage: SpirvStage.Task { x: 1u32, y: 1u32, z: 1u32 },
+        source_file: "mesh.blood",
+    }) { Result.Ok(c) => c, Result.Err(es) => { assert false && es.len() == 0u64; return } }
+    assert_spirv_val("task_shader_ext", ts_res.spv_bytes)
+
+    // 15c. Mesh shader BIR -> `SPV_EXT_mesh_shader` (`OpSetMeshOutputsEXT`, `gl_MeshVerticesEXT`, `gl_PrimitiveTriangleIndicesEXT`) -> spirv-val.
+    let bm_ms = compiler.empty_module()
+    bm_ms.refs = [
+        compiler.BirRef.Callee { sym: compiler.SymbolHash { a: 810u64, b: 0u64, c: 0u64, d: 0u64 } },
+        compiler.BirRef.Callee { sym: compiler.SymbolHash { a: 811u64, b: 0u64, c: 0u64, d: 0u64 } },
+        compiler.BirRef.Callee { sym: compiler.SymbolHash { a: 812u64, b: 0u64, c: 0u64, d: 0u64 } },
+        compiler.BirRef.Callee { sym: compiler.SymbolHash { a: 813u64, b: 0u64, c: 0u64, d: 0u64 } },
+        compiler.BirRef.Callee { sym: compiler.SymbolHash { a: 814u64, b: 0u64, c: 0u64, d: 0u64 } },
+    ]
+    bm_ms.names = [
+        compiler.BirName { def: 0u32, name: "sh.ms_tri" },
+        compiler.BirName { def: 1u32, name: "gpu:gpu.set_mesh_outputs" },
+        compiler.BirName { def: 2u32, name: "gpu:gpu.mesh_set_vertex_pos" },
+        compiler.BirName { def: 3u32, name: "gpu:gpu.mesh_set_vertex_color" },
+        compiler.BirName { def: 4u32, name: "gpu:gpu.mesh_set_triangle_indices" },
+    ]
+    bm_ms.types = [
+        compiler.BirTypeNode.Unit,
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U32 },
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.F32 },
+        compiler.BirTypeNode.Array { elem: 2u32, len: 4u32 },
+    ]
+    bm_ms.functions = [compiler.BirFunctionEntry {
+        def: 0u32,
+        function: compiler.BirFunction {
+            def: 0u32, always_inline: false, budget: Option.None, overflow: Option.None,
+            params: [], return_type: 0u32, slots: [],
+            reg_types: [1u32, 1u32, 1u32, 1u32, 2u32, 3u32, 0u32, 0u32, 0u32, 0u32, 0u32],
+            blocks: [compiler.BirBlock {
+                id: 0u32, label: "entry", loop_origin: Option.None,
+                insts: [
+                    t_bi(compiler.BirOp.Const { dst: 0u32, value: compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.U32, bits: 0u64 } }),
+                    t_bi(compiler.BirOp.Const { dst: 1u32, value: compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.U32, bits: 1u64 } }),
+                    t_bi(compiler.BirOp.Const { dst: 2u32, value: compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.U32, bits: 2u64 } }),
+                    t_bi(compiler.BirOp.Const { dst: 3u32, value: compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.U32, bits: 3u64 } }),
+                    t_bi(compiler.BirOp.Const { dst: 4u32, value: compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.F32, bits: 1.0f32.to_bits().to_u64() } }),
+                    t_bi(compiler.BirOp.MakeTuple { dst: 5u32, ty: 3u32, elems: [4u32, 4u32, 4u32, 4u32] }),
+                    t_bi(compiler.BirOp.Call { dst: 6u32, callee: 1u32, args: [
+                        compiler.BirCallArg.ByValue { reg: 3u32, convention: compiler.ParamConvention.Read },
+                        compiler.BirCallArg.ByValue { reg: 1u32, convention: compiler.ParamConvention.Read },
+                    ] }),
+                    t_bi(compiler.BirOp.Call { dst: 7u32, callee: 2u32, args: [
+                        compiler.BirCallArg.ByValue { reg: 0u32, convention: compiler.ParamConvention.Read },
+                        compiler.BirCallArg.ByValue { reg: 5u32, convention: compiler.ParamConvention.Read },
+                    ] }),
+                    t_bi(compiler.BirOp.Call { dst: 8u32, callee: 3u32, args: [
+                        compiler.BirCallArg.ByValue { reg: 0u32, convention: compiler.ParamConvention.Read },
+                        compiler.BirCallArg.ByValue { reg: 5u32, convention: compiler.ParamConvention.Read },
+                    ] }),
+                    t_bi(compiler.BirOp.Call { dst: 9u32, callee: 4u32, args: [
+                        compiler.BirCallArg.ByValue { reg: 0u32, convention: compiler.ParamConvention.Read },
+                        compiler.BirCallArg.ByValue { reg: 0u32, convention: compiler.ParamConvention.Read },
+                        compiler.BirCallArg.ByValue { reg: 1u32, convention: compiler.ParamConvention.Read },
+                        compiler.BirCallArg.ByValue { reg: 2u32, convention: compiler.ParamConvention.Read },
+                    ] }),
+                    t_bi(compiler.BirOp.Const { dst: 10u32, value: compiler.BirLiteral.Unit }),
+                ],
+                term: compiler.BirTerminator.Return { value: 10u32, origin: Option.None },
+            }],
+            uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+        },
+    }]
+    bm_ms.entry = 0u32
+    let ms_res = match compile_shader_from_bir(bm_ms, 0u32, ShaderCompileOptions {
+        entry_name: "main",
+        stage: SpirvStage.Mesh { x: 1u32, y: 1u32, z: 1u32, max_verts: 3u32, max_prims: 1u32 },
+        source_file: "mesh.blood",
+    }) { Result.Ok(c) => c, Result.Err(es) => { assert false && es.len() == 0u64; return } }
+    assert_spirv_val("mesh_shader_ext", ms_res.spv_bytes)
+
+    // 15d. Ray query compute shader (`SPV_KHR_ray_query`) -> spirv-val.
+    let bm_rq = compiler.empty_module()
+    bm_rq.refs = [
+        compiler.BirRef.Callee { sym: compiler.SymbolHash { a: 820u64, b: 0u64, c: 0u64, d: 0u64 } },
+        compiler.BirRef.Callee { sym: compiler.SymbolHash { a: 821u64, b: 0u64, c: 0u64, d: 0u64 } },
+        compiler.BirRef.Callee { sym: compiler.SymbolHash { a: 822u64, b: 0u64, c: 0u64, d: 0u64 } },
+        compiler.BirRef.Callee { sym: compiler.SymbolHash { a: 823u64, b: 0u64, c: 0u64, d: 0u64 } },
+    ]
+    bm_rq.names = [
+        compiler.BirName { def: 0u32, name: "sh.cs_rq" },
+        compiler.BirName { def: 1u32, name: "gpu:gpu.ray_query_terminate" },
+        compiler.BirName { def: 2u32, name: "gpu:gpu.ray_query_proceed" },
+        compiler.BirName { def: 3u32, name: "gpu:gpu.ray_query_committed_type" },
+    ]
+    bm_rq.types = [
+        compiler.BirTypeNode.Unit,
+        compiler.BirTypeNode.Bool,
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U32 },
+    ]
+    bm_rq.functions = [compiler.BirFunctionEntry {
+        def: 0u32,
+        function: compiler.BirFunction {
+            def: 0u32, always_inline: false, budget: Option.None, overflow: Option.None,
+            params: [], return_type: 0u32, slots: [], reg_types: [0u32, 1u32, 2u32, 0u32],
+            blocks: [compiler.BirBlock {
+                id: 0u32, label: "entry", loop_origin: Option.None,
+                insts: [
+                    t_bi(compiler.BirOp.Call { dst: 0u32, callee: 1u32, args: [] }),
+                    t_bi(compiler.BirOp.Call { dst: 1u32, callee: 2u32, args: [] }),
+                    t_bi(compiler.BirOp.Call { dst: 2u32, callee: 3u32, args: [] }),
+                    t_bi(compiler.BirOp.Const { dst: 3u32, value: compiler.BirLiteral.Unit }),
+                ],
+                term: compiler.BirTerminator.Return { value: 3u32, origin: Option.None },
+            }],
+            uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+        },
+    }]
+    bm_rq.entry = 0u32
+    let rq_res = match compile_shader_from_bir(bm_rq, 0u32, ShaderCompileOptions {
+        entry_name: "main",
+        stage: SpirvStage.Compute { x: 16u32, y: 1u32, z: 1u32 },
+        source_file: "rq.blood",
+    }) { Result.Ok(c) => c, Result.Err(es) => { assert false && es.len() == 0u64; return } }
+    assert_spirv_val("ray_query_khr", rq_res.spv_bytes)
+
+    // 15e. `@repr(transparent)` 1-field wrapper erasure (`MakeStruct` + `ExtractField` + entry return).
+    let bm_tr = compiler.empty_module()
+    bm_tr.refs = [
+        compiler.BirRef.Callee { sym: compiler.SymbolHash { a: 830u64, b: 0u64, c: 0u64, d: 0u64 } },
+        compiler.BirRef.Layout { id: compiler.LayoutHash { a: 831u64, b: 0u64, c: 0u64, d: 0u64 } },
+    ]
+    bm_tr.names = [
+        compiler.BirName { def: 0u32, name: "sh.fs_color" },
+        compiler.BirName { def: 1u32, name: "gpu:gpu.Color" },
+    ]
+    bm_tr.types = [
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.F32 },
+        compiler.BirTypeNode.Array { elem: 0u32, len: 4u32 },
+        compiler.BirTypeNode.Struct { def: 1u32 },
+    ]
+    bm_tr.structs = [compiler.BirStructDef {
+        def: 1u32,
+        fields: [compiler.BirField { name: "rgba", ty: 1u32 }],
+        field_ranges: [Option.None],
+        repr: compiler.BirRepr.Transparent,
+        copy: true,
+    }]
+    bm_tr.struct_order = [1u32]
+    bm_tr.functions = [compiler.BirFunctionEntry {
+        def: 0u32,
+        function: compiler.BirFunction {
+            def: 0u32, always_inline: false, budget: Option.None, overflow: Option.None,
+            params: [], return_type: 2u32, slots: [], reg_types: [0u32, 1u32, 2u32, 1u32, 2u32],
+            blocks: [compiler.BirBlock {
+                id: 0u32, label: "entry", loop_origin: Option.None,
+                insts: [
+                    t_bi(compiler.BirOp.Const { dst: 0u32, value: compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.F32, bits: 0.5f32.to_bits().to_u64() } }),
+                    t_bi(compiler.BirOp.MakeTuple { dst: 1u32, ty: 1u32, elems: [0u32, 0u32, 0u32, 0u32] }),
+                    t_bi(compiler.BirOp.MakeStruct { dst: 2u32, struct_hash: 1u32, fields: [1u32] }),
+                    t_bi(compiler.BirOp.ExtractField { dst: 3u32, base_ty: 2u32, base: 2u32, field_idx: 0u64 }),
+                    t_bi(compiler.BirOp.MakeStruct { dst: 4u32, struct_hash: 1u32, fields: [3u32] }),
+                ],
+                term: compiler.BirTerminator.Return { value: 4u32, origin: Option.None },
+            }],
+            uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+        },
+    }]
+    bm_tr.entry = 0u32
+    let tr_res = match compile_shader_from_bir(bm_tr, 0u32, ShaderCompileOptions {
+        entry_name: "main",
+        stage: SpirvStage.Fragment,
+        ret_field_bindings: [Option.None],
+        source_file: "color.blood",
+    }) { Result.Ok(c) => c, Result.Err(es) => { assert false && es.len() == 0u64; return } }
+    assert_spirv_val("transparent_wrapper_color", tr_res.spv_bytes)
+}

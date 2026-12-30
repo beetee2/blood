@@ -455,6 +455,8 @@ int32_t blood_vk_window_create(
 );
 // Returns 1 while open, 0 when closed or Escape pressed.
 int32_t blood_vk_window_poll(uint64_t win);
+// Returns 2 for native Wayland (`VK_KHR_wayland_surface`), 1 for XCB (`VK_KHR_xcb_surface`), 0 if invalid.
+int32_t blood_vk_window_wsi_kind(uint64_t win);
 int32_t blood_vk_window_present_texture(uint64_t dev, uint64_t win, uint64_t tex_handle);
 void    blood_vk_window_destroy(uint64_t dev, uint64_t win);
 

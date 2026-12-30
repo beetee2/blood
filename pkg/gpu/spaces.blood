@@ -209,6 +209,24 @@ pub fn Direction.try_normalize<S>(d: Direction<S>) -> Option<UnitDir<S>> {
     .Some(UnitDir<S> { raw })
 }
 
+/// Shader-safe unit normalization (`caps: []`, zero `Option` / dataful enums).
+/// Returns `fallback` when `d` has length `<= 1e-20`.
+@inline @budget(max_heap_allocs: 0)
+pub fn Direction.normalize_or<S>(d: Direction<S>, fallback: [f32; 3]) -> UnitDir<S> {
+    let l = std.f32.sqrt(d.raw[0] * d.raw[0] + d.raw[1] * d.raw[1] + d.raw[2] * d.raw[2])
+    if l <= 1.0e-20f32 {
+        UnitDir<S> { raw: fallback }
+    } else {
+        UnitDir<S> { raw: [d.raw[0] / l, d.raw[1] / l, d.raw[2] / l] }
+    }
+}
+
+/// Shader-safe unit normalization returning `[0, 0, 0]` on degenerate zero vectors.
+@inline @budget(max_heap_allocs: 0)
+pub fn Direction.normalize_unit<S>(d: Direction<S>) -> UnitDir<S> {
+    d.normalize_or([0.0f32, 0.0f32, 0.0f32])
+}
+
 // --- UnitDir<S> ---
 
 @inline @budget(max_heap_allocs: 0)
@@ -288,6 +306,18 @@ pub fn Normal.try_from_dir<S>(d: Direction<S>) -> Option<Normal<S>> {
 @inline @budget(max_heap_allocs: 0)
 pub fn Normal.from_unit<S>(u: UnitDir<S>) -> Normal<S> {
     Normal<S> { raw: u.raw }
+}
+
+/// Shader-safe normal construction from a direction vector with explicit fallback on zero-length input.
+@inline @budget(max_heap_allocs: 0)
+pub fn Normal.normalize_or<S>(d: Direction<S>, fallback: [f32; 3]) -> Normal<S> {
+    Normal<S> { raw: d.normalize_or(fallback).raw }
+}
+
+/// Shader-safe normal normalization returning `[0, 0, 0]` on degenerate zero vectors.
+@inline @budget(max_heap_allocs: 0)
+pub fn Normal.normalize<S>(d: Direction<S>) -> Normal<S> {
+    Normal<S> { raw: d.normalize_or([0.0f32, 0.0f32, 0.0f32]).raw }
 }
 
 @inline @budget(max_heap_allocs: 0) pub fn Normal.x<S>(n: Normal<S>) -> f32 { n.raw[0] }
@@ -764,6 +794,64 @@ pub fn Color.srgb_rgba(r: f32, g: f32, b: f32, a: f32) -> Color<Srgb> {
 @inline @budget(max_heap_allocs: 0) pub fn Color.b<C>(c: Color<C>) -> f32 { c.rgba[2] }
 @inline @budget(max_heap_allocs: 0) pub fn Color.a<C>(c: Color<C>) -> f32 { c.rgba[3] }
 @inline @budget(max_heap_allocs: 0) pub fn Color.to_array<C>(c: Color<C>) -> [f32; 4] { c.rgba }
+
+@inline @budget(max_heap_allocs: 0)
+pub fn Color.from_array<C>(rgba: [f32; 4]) -> Color<C> {
+    Color<C> { rgba }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn spaces_clamp01(x: f32) -> f32 {
+    if x < 0.0f32 { 0.0f32 } else if x > 1.0f32 { 1.0f32 } else { x }
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn Color.clamp01(c: Color<Linear>) -> Color<Linear> {
+    Color<Linear> {
+        rgba: [
+            spaces_clamp01(c.rgba[0]),
+            spaces_clamp01(c.rgba[1]),
+            spaces_clamp01(c.rgba[2]),
+            spaces_clamp01(c.rgba[3]),
+        ]
+    }
+}
+
+/// Reinhard filmic tone-mapping operator `c / (c + 1)` in linear space (preserves alpha).
+@inline @budget(max_heap_allocs: 0)
+pub fn Color.reinhard(c: Color<Linear>) -> Color<Linear> {
+    Color<Linear> {
+        rgba: [
+            c.rgba[0] / (c.rgba[0] + 1.0f32),
+            c.rgba[1] / (c.rgba[1] + 1.0f32),
+            c.rgba[2] / (c.rgba[2] + 1.0f32),
+            c.rgba[3],
+        ]
+    }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn linear_channel_to_srgb_clamped(c_in: f32) -> f32 {
+    let c = spaces_clamp01(c_in)
+    if c <= 0.0031308f32 {
+        c * 12.92f32
+    } else {
+        std.f32.pow(if c > 0.0031308f32 { c } else { 0.0031308f32 }, 1.0f32 / 2.4f32) * 1.055f32 - 0.055f32
+    }
+}
+
+/// Clamped `[0, 1]` IEC 61966-2-1 linear-to-sRGB encode (shader-safe; matches Vulkan/Three.js transfer).
+@inline @budget(max_heap_allocs: 0)
+pub fn Color.to_srgb_clamped(c: Color<Linear>) -> Color<Srgb> {
+    Color<Srgb> {
+        rgba: [
+            linear_channel_to_srgb_clamped(c.rgba[0]),
+            linear_channel_to_srgb_clamped(c.rgba[1]),
+            linear_channel_to_srgb_clamped(c.rgba[2]),
+            spaces_clamp01(c.rgba[3]),
+        ]
+    }
+}
 
 @inline @budget(max_heap_allocs: 0)
 priv fn srgb_channel_to_linear(v: f32) -> f32 {

@@ -525,7 +525,7 @@ pub fn sn_shader_check(d: blood.Def, deps: blood.Sigs, func: blood.DefFn, intrin
         match sb {
             Option.Some(blood.ShaderBinding.Builtin { kind }) => {
                 let stage_ok = match (stage, kind) {
-                    (blood.ShaderStage.Compute { .. }, blood.ShaderBuiltin.GlobalId | blood.ShaderBuiltin.LocalId | blood.ShaderBuiltin.WorkgroupId) => true
+                    (blood.ShaderStage.Compute { .. } | blood.ShaderStage.Task { .. } | blood.ShaderStage.Mesh { .. }, blood.ShaderBuiltin.GlobalId | blood.ShaderBuiltin.LocalId | blood.ShaderBuiltin.WorkgroupId) => true
                     (blood.ShaderStage.Vertex, blood.ShaderBuiltin.VertexId | blood.ShaderBuiltin.InstanceId) => true
                     (blood.ShaderStage.Fragment, blood.ShaderBuiltin.FragCoord) => true
                     _ => false

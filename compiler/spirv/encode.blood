@@ -25,6 +25,8 @@ priv const CAP_STORAGE_IMAGE_ARRAY_NON_UNIFORM_INDEXING: u32 = 5309u32
 priv const CAP_VULKAN_MEMORY_MODEL: u32 = 5345u32
 priv const CAP_VULKAN_MEMORY_MODEL_DEVICE_SCOPE: u32 = 5346u32
 priv const CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES: u32 = 5347u32
+priv const CAP_RAY_QUERY_KHR: u32 = 4472u32
+priv const CAP_MESH_SHADING_EXT: u32 = 5283u32
 
 // Addressing / Memory models
 priv const ADDR_PHYSICAL_STORAGE_BUFFER_64: u32 = 5348u32
@@ -34,8 +36,13 @@ priv const MEM_VULKAN: u32 = 3u32
 priv const EXEC_VERTEX: u32 = 0u32
 priv const EXEC_FRAGMENT: u32 = 4u32
 priv const EXEC_GL_COMPUTE: u32 = 5u32
+priv const EXEC_TASK_EXT: u32 = 5364u32
+priv const EXEC_MESH_EXT: u32 = 5365u32
 priv const MODE_ORIGIN_UPPER_LEFT: u32 = 7u32
 priv const MODE_LOCAL_SIZE: u32 = 17u32
+priv const MODE_OUTPUT_VERTICES: u32 = 26u32
+priv const MODE_OUTPUT_PRIMITIVES_EXT: u32 = 5270u32
+priv const MODE_OUTPUT_TRIANGLES_EXT: u32 = 5298u32
 
 // Decorations
 priv const DEC_BLOCK: u32 = 2u32
@@ -54,6 +61,7 @@ priv const OP_NAME: u32 = 5u32
 priv const OP_MEMBER_NAME: u32 = 6u32
 priv const OP_STRING: u32 = 7u32
 priv const OP_LINE: u32 = 8u32
+priv const OP_EXTENSION: u32 = 10u32
 priv const OP_EXT_INST_IMPORT: u32 = 11u32
 priv const OP_EXT_INST: u32 = 12u32
 priv const OP_MEMORY_MODEL: u32 = 14u32
@@ -176,6 +184,12 @@ priv const OP_UNREACHABLE: u32 = 255u32
 priv const OP_GROUP_NON_UNIFORM_ELECT: u32 = 333u32
 priv const OP_GROUP_NON_UNIFORM_I_ADD: u32 = 349u32
 priv const OP_GROUP_NON_UNIFORM_F_ADD: u32 = 350u32
+priv const OP_TYPE_RAY_QUERY_KHR: u32 = 4472u32
+priv const OP_RAY_QUERY_TERMINATE_KHR: u32 = 4474u32
+priv const OP_RAY_QUERY_PROCEED_KHR: u32 = 4477u32
+priv const OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR: u32 = 4479u32
+priv const OP_EMIT_MESH_TASKS_EXT: u32 = 5294u32
+priv const OP_SET_MESH_OUTPUTS_EXT: u32 = 5295u32
 
 priv fn storage_class_code(s: SpirvStorageClass) -> u32 {
     match s {
@@ -199,6 +213,7 @@ priv fn builtin_code(b: SpirvBuiltin) -> u32 {
         SpirvBuiltin.GlobalInvocationId => 28u32
         SpirvBuiltin.VertexIndex => 42u32
         SpirvBuiltin.InstanceIndex => 43u32
+        SpirvBuiltin.PrimitiveTriangleIndicesEXT => 5296u32
     }
 }
 
@@ -388,11 +403,20 @@ pub fn encode_spirv_words(m: SpirvModule) -> Result<Vec<u32>, str> {
     let need_storage_non_uniform = false
     let need_storage_read_no_fmt = false
     let need_storage_write_no_fmt = false
+    let need_mesh_ext = false
+    let need_ray_query = false
+
+    for ep in m.entry_points {
+        if ep.stage is SpirvStage.Task { .. } || ep.stage is SpirvStage.Mesh { .. } {
+            need_mesh_ext = true
+        }
+    }
 
     for t in m.types {
         match t {
             SpirvType.I64 | SpirvType.U64 => { need_int64 = true }
             SpirvType.F16 => { need_float16 = true }
+            SpirvType.RayQueryKHR => { need_ray_query = true }
             SpirvType.RuntimeArray { elem, .. } => {
                 need_runtime_arr = true
                 if elem.to_u64() < m.types.len() {
@@ -494,9 +518,19 @@ pub fn encode_spirv_words(m: SpirvModule) -> Result<Vec<u32>, str> {
                         need_group_non_uniform_arith = true
                         let _ = enc_u32_const(mut st, 3u32)
                     }
+                    SpirvInstKind.SetMeshOutputsEXT { .. } => { need_mesh_ext = true }
+                    SpirvInstKind.RayQueryTerminate { .. } | SpirvInstKind.RayQueryProceed { .. } => {
+                        need_ray_query = true
+                    }
+                    SpirvInstKind.RayQueryGetIntersectionType { kind, .. } => {
+                        need_ray_query = true
+                        need_u32_extra = true
+                        let _ = enc_u32_const(mut st, kind)
+                    }
                     _ => ()
                 }
             }
+            if blk.term is SpirvTerm.EmitMeshTasksEXT { .. } { need_mesh_ext = true }
         }
     }
     let synth_u32_ty = false
@@ -529,6 +563,12 @@ pub fn encode_spirv_words(m: SpirvModule) -> Result<Vec<u32>, str> {
     }
     if need_storage_read_no_fmt { emit_op(mut body, OP_CAPABILITY, [CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT]) }
     if need_storage_write_no_fmt { emit_op(mut body, OP_CAPABILITY, [CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT]) }
+    if need_mesh_ext { emit_op(mut body, OP_CAPABILITY, [CAP_MESH_SHADING_EXT]) }
+    if need_ray_query { emit_op(mut body, OP_CAPABILITY, [CAP_RAY_QUERY_KHR]) }
+
+    // 1b. Extensions (SPIR-V §2.4 order: immediately after OpCapability)
+    if need_mesh_ext { emit_op_str(mut body, OP_EXTENSION, [], "SPV_EXT_mesh_shader", []) }
+    if need_ray_query { emit_op_str(mut body, OP_EXTENSION, [], "SPV_KHR_ray_query", []) }
 
     // 2. ExtInstImport "GLSL.std.450"
     emit_op_str(mut body, OP_EXT_INST_IMPORT, [st.glsl_id], "GLSL.std.450", [])
@@ -542,6 +582,8 @@ pub fn encode_spirv_words(m: SpirvModule) -> Result<Vec<u32>, str> {
             SpirvStage.Vertex => EXEC_VERTEX
             SpirvStage.Fragment => EXEC_FRAGMENT
             SpirvStage.Compute { .. } => EXEC_GL_COMPUTE
+            SpirvStage.Task { .. } => EXEC_TASK_EXT
+            SpirvStage.Mesh { .. } => EXEC_MESH_EXT
         }
         let iface = collect_entry_interface(m, ep.func_id, ep.interface_vars)
         emit_op_str(mut body, OP_ENTRY_POINT, [model, ep.func_id], ep.name, iface)
@@ -551,7 +593,15 @@ pub fn encode_spirv_words(m: SpirvModule) -> Result<Vec<u32>, str> {
     for ep in m.entry_points {
         match ep.stage {
             SpirvStage.Fragment => emit_op(mut body, OP_EXECUTION_MODE, [ep.func_id, MODE_ORIGIN_UPPER_LEFT])
-            SpirvStage.Compute { x, y, z } => emit_op(mut body, OP_EXECUTION_MODE, [ep.func_id, MODE_LOCAL_SIZE, x, y, z])
+            SpirvStage.Compute { x, y, z } | SpirvStage.Task { x, y, z } => {
+                emit_op(mut body, OP_EXECUTION_MODE, [ep.func_id, MODE_LOCAL_SIZE, x, y, z])
+            }
+            SpirvStage.Mesh { x, y, z, max_verts, max_prims } => {
+                emit_op(mut body, OP_EXECUTION_MODE, [ep.func_id, MODE_LOCAL_SIZE, x, y, z])
+                emit_op(mut body, OP_EXECUTION_MODE, [ep.func_id, MODE_OUTPUT_VERTICES, max_verts])
+                emit_op(mut body, OP_EXECUTION_MODE, [ep.func_id, MODE_OUTPUT_PRIMITIVES_EXT, max_prims])
+                emit_op(mut body, OP_EXECUTION_MODE, [ep.func_id, MODE_OUTPUT_TRIANGLES_EXT])
+            }
             SpirvStage.Vertex => ()
         }
     }
@@ -614,7 +664,7 @@ pub fn encode_spirv_words(m: SpirvModule) -> Result<Vec<u32>, str> {
                 if is_block { emit_op(mut body, OP_DECORATE, [tid, DEC_BLOCK]) }
                 for fi in 0u64..fields.len() {
                     let fld = fields[fi]
-                    if need_offsets {
+                    if need_offsets && fld.builtin is Option.None {
                         emit_op(mut body, OP_MEMBER_DECORATE, [tid, fi.to_u32(), DEC_OFFSET, fld.offset])
                     }
                     if fld.matrix_stride > 0u32 {
@@ -667,6 +717,7 @@ pub fn encode_spirv_words(m: SpirvModule) -> Result<Vec<u32>, str> {
             SpirvType.F16 => { emit_op(mut body, OP_TYPE_FLOAT, [tid, 16u32]); emitted_types[i] = true }
             SpirvType.F32 => { emit_op(mut body, OP_TYPE_FLOAT, [tid, 32u32]); emitted_types[i] = true }
             SpirvType.Sampler => { emit_op(mut body, OP_TYPE_SAMPLER, [tid]); emitted_types[i] = true }
+            SpirvType.RayQueryKHR => { emit_op(mut body, OP_TYPE_RAY_QUERY_KHR, [tid]); emitted_types[i] = true }
             _ => ()
         }
     }
@@ -989,6 +1040,19 @@ pub fn encode_spirv_words(m: SpirvModule) -> Result<Vec<u32>, str> {
                         let sg = st.u32_consts.lookup(3u32) ?? 0u32
                         emit_op(mut body, OP_GROUP_NON_UNIFORM_F_ADD, [rty, rid, sg, 0u32, val])
                     }
+                    SpirvInstKind.SetMeshOutputsEXT { vert_count, prim_count } => {
+                        emit_op(mut body, OP_SET_MESH_OUTPUTS_EXT, [vert_count, prim_count])
+                    }
+                    SpirvInstKind.RayQueryTerminate { rq_ptr } => {
+                        emit_op(mut body, OP_RAY_QUERY_TERMINATE_KHR, [rq_ptr])
+                    }
+                    SpirvInstKind.RayQueryProceed { rq_ptr } => {
+                        emit_op(mut body, OP_RAY_QUERY_PROCEED_KHR, [rty, rid, rq_ptr])
+                    }
+                    SpirvInstKind.RayQueryGetIntersectionType { rq_ptr, kind } => {
+                        let kc = st.u32_consts.lookup(kind) ?? 0u32
+                        emit_op(mut body, OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR, [rty, rid, rq_ptr, kc])
+                    }
                     _ => ()
                 }
             }
@@ -1009,6 +1073,7 @@ pub fn encode_spirv_words(m: SpirvModule) -> Result<Vec<u32>, str> {
                 }
                 SpirvTerm.Return => emit_op(mut body, OP_RETURN, [])
                 SpirvTerm.ReturnValue { val } => emit_op(mut body, OP_RETURN_VALUE, [val])
+                SpirvTerm.EmitMeshTasksEXT { x, y, z } => emit_op(mut body, OP_EMIT_MESH_TASKS_EXT, [x, y, z])
                 SpirvTerm.Unreachable => emit_op(mut body, OP_UNREACHABLE, [])
             }
         }

@@ -276,27 +276,55 @@ priv fn item_fn_head_owned(mut c: Ctx, it: blood.SurfaceItem, move sig: FnSigPar
             shader_stage = Option.Some(blood.ShaderStage.Fragment)
             shader_stage_span = Option.Some(a.span)
         }
-        "compute" => {
-            if policy is ExportPolicy.Forbidden { fail word_reject(blood.Code.Syntax, a.span, "@compute is only valid on a top-level function") }
-            if it.intrinsic is Option.Some { fail word_reject(blood.Code.InvalidIntrinsicSignature, a.span, "@compute cannot be placed on an @intrinsic function") }
-            if shader_stage_span is Option.Some(prev) { fail dup_reject_at(a.span, prev, "duplicate shader stage attribute; a function has at most one of @vertex, @fragment, or @compute") }
-            if a.args.len() != 3 { fail word_reject(blood.Code.Syntax, a.span, "@compute(X, Y, Z) requires three positive workgroup dimensions >= 1") }
+        "compute" | "task" => {
+            let attr_name = a.path
+            if policy is ExportPolicy.Forbidden { fail word_reject(blood.Code.Syntax, a.span, "@$attr_name is only valid on a top-level function") }
+            if it.intrinsic is Option.Some { fail word_reject(blood.Code.InvalidIntrinsicSignature, a.span, "@$attr_name cannot be placed on an @intrinsic function") }
+            if shader_stage_span is Option.Some(prev) { fail dup_reject_at(a.span, prev, "duplicate shader stage attribute; a function has at most one of @vertex, @fragment, @compute, @task, or @mesh") }
+            if a.args.len() != 3 { fail word_reject(blood.Code.Syntax, a.span, "@$attr_name(X, Y, Z) requires three positive workgroup dimensions >= 1") }
             let dims: [u32; 3] = [0u32, 0u32, 0u32]
             for di: u64 in 0..3 {
                 let arg = a.args[di]
                 if arg.key != "" || arg.value.index() >= c.s.exprs.len() {
-                    fail word_reject(blood.Code.Syntax, a.span, "@compute(X, Y, Z) expects three positional positive integer literals >= 1")
+                    fail word_reject(blood.Code.Syntax, a.span, "@$attr_name(X, Y, Z) expects three positional positive integer literals >= 1")
                 }
                 let blood.SurfaceExprKind.Lit { spelling } = c.s.exprs[arg.value.index()].kind else {
-                    fail word_reject(blood.Code.Syntax, a.span, "@compute(X, Y, Z) workgroup dimension must be a positive integer literal >= 1")
+                    fail word_reject(blood.Code.Syntax, a.span, "@$attr_name(X, Y, Z) workgroup dimension must be a positive integer literal >= 1")
                 }
-                let v = std.num.parse_u64(spelling) ?? fail word_reject(blood.Code.Syntax, a.span, "@compute workgroup dimension `$spelling` must be an unsigned integer >= 1")
+                let v = std.num.parse_u64(spelling) ?? fail word_reject(blood.Code.Syntax, a.span, "@$attr_name workgroup dimension `$spelling` must be an unsigned integer >= 1")
                 if v == 0u64 || v > std.u32.MAX.to_u64() {
-                    fail word_reject(blood.Code.Syntax, a.span, "@compute workgroup dimension `$spelling` must be between 1 and ${std.u32.MAX}")
+                    fail word_reject(blood.Code.Syntax, a.span, "@$attr_name workgroup dimension `$spelling` must be between 1 and ${std.u32.MAX}")
                 }
                 dims[di] = v.to_u32()
             }
-            shader_stage = Option.Some(blood.ShaderStage.Compute { x: dims[0], y: dims[1], z: dims[2] })
+            shader_stage = Option.Some(if attr_name == "task" {
+                blood.ShaderStage.Task { x: dims[0], y: dims[1], z: dims[2] }
+            } else {
+                blood.ShaderStage.Compute { x: dims[0], y: dims[1], z: dims[2] }
+            })
+            shader_stage_span = Option.Some(a.span)
+        }
+        "mesh" => {
+            if policy is ExportPolicy.Forbidden { fail word_reject(blood.Code.Syntax, a.span, "@mesh is only valid on a top-level function") }
+            if it.intrinsic is Option.Some { fail word_reject(blood.Code.InvalidIntrinsicSignature, a.span, "@mesh cannot be placed on an @intrinsic function") }
+            if shader_stage_span is Option.Some(prev) { fail dup_reject_at(a.span, prev, "duplicate shader stage attribute; a function has at most one of @vertex, @fragment, @compute, @task, or @mesh") }
+            if a.args.len() != 5 { fail word_reject(blood.Code.Syntax, a.span, "@mesh(X, Y, Z, MAX_VERTS, MAX_PRIMS) requires five positive integer literals >= 1") }
+            let vals: [u32; 5] = [0u32, 0u32, 0u32, 0u32, 0u32]
+            for di: u64 in 0..5 {
+                let arg = a.args[di]
+                if arg.key != "" || arg.value.index() >= c.s.exprs.len() {
+                    fail word_reject(blood.Code.Syntax, a.span, "@mesh(X, Y, Z, MAX_VERTS, MAX_PRIMS) expects five positional positive integer literals >= 1")
+                }
+                let blood.SurfaceExprKind.Lit { spelling } = c.s.exprs[arg.value.index()].kind else {
+                    fail word_reject(blood.Code.Syntax, a.span, "@mesh argument must be a positive integer literal >= 1")
+                }
+                let v = std.num.parse_u64(spelling) ?? fail word_reject(blood.Code.Syntax, a.span, "@mesh argument `$spelling` must be an unsigned integer >= 1")
+                if v == 0u64 || v > std.u32.MAX.to_u64() {
+                    fail word_reject(blood.Code.Syntax, a.span, "@mesh argument `$spelling` must be between 1 and ${std.u32.MAX}")
+                }
+                vals[di] = v.to_u32()
+            }
+            shader_stage = Option.Some(blood.ShaderStage.Mesh { x: vals[0], y: vals[1], z: vals[2], max_verts: vals[3], max_prims: vals[4] })
             shader_stage_span = Option.Some(a.span)
         }
         "grad" | "jacobian" => {

@@ -21,10 +21,13 @@ and wrap/unwrap sealed `linear` handles through `DriverToken`.
 | `handles.blood` | Sealed `linear` handles (`Buffer`, `Texture`, `Sampler`, `Shader`, `Pipeline`, `ComputePipeline`, `Encoder`, `ComputePass`, `RenderPass`, `CommandBuffer`), bindless shader handles (`Tex2d`, `StorageTex2d`, `SamplerId`, `Slice<T>`, `MutSlice<T>`), `MemoryKind`, `QueueKind`, `DeviceCaps`, `PassStats`, and `Error`. |
 | `driver_token.blood` | Unforgeable `DriverToken` bridge for external GPU backend packages to wrap, borrow, and owner-checked unwrap `linear` handles and epoch-stamped `Fence` tokens. |
 | `service.blood` | Capability-safe, bindless-first `service Gpu` contract with multi-queue encoders, inline push constants, indirect draws/dispatches, and timeline fences. |
+| `shader.blood` | Canonical GPU shader intrinsics (GLSL.std.450 math, guarded BDA `Slice<T>`/`MutSlice<T>` loads/stores/atomics, typed bindless `tex_sample`/`storage_*`, 2×2 quad derivatives, workgroup barriers/shared memory, subgroups, `SPV_EXT_mesh_shader`, and `SPV_KHR_ray_query`) with honest CPU fallbacks. |
 | `spaces.blood` | Zero-cost `@repr(transparent)` phantom-typed coordinate spaces (`Model`, `World`, `View`, `Clip`, `Ndc`, `Uv`), right-handed Reverse-Z transforms, `NormalTransform`, and `Color<Linear>` / `Color<Srgb>` / `PremulColor<Linear>` IEC 61966-2-1 color algebra. |
 | `tlsf.blood` | Preallocated Two-Level Segregated Fit (`TlsfPool`) GPU slab sub-allocator with arbitrary power-of-two alignment, immediate neighbor coalescing, and double-free rejection. |
 | `hazard.blood` | Preallocated `VK_KHR_synchronization2` `HazardTracker` emitting minimal RAW/WAR/WAW barriers, image layout transitions, RAR elision, and cross-queue handoffs. |
+| `tape.blood` | Dense `@repr(C)` pre-allocated `CommandTape` packet encoder for zero-alloc batched FFI draw replay. |
 | `diagnostic.blood` | Deterministic `@repr(C)` `FaultRecord` / `FaultBufferHeader` (`atomicMin` 64-bit `winning_key`), `FaultTable` decoder, and `schema_version: 1` JSON emitters for faults, `PassStats`, and `ReplayDiagnostic`. |
+| `capsule.blood` | Self-contained failure-capsule directory writer (`target/gpu-capsules/<test>-frame-<N>-draw-<M>/`) bundling manifests, diagnostics, barriers, SPIR-V, snapshots, and PNG diffs. |
 | `sim/sim.blood` (with `sim/{ops,state}.blood`) | Sealed multi-service `Gpu.Sim` layer (`provide { Gpu.Sim }` supplies both `Gpu` and `SimGpuTape`) with automatic `SIM_ISSUER_TAG`-tagged issuer IDs, synthetic BDA addresses and bindless slots, fault injection, deferred fences, device loss, and canonical `SimOp` tracing. |
 
 ## Conventions

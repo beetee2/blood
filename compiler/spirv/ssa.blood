@@ -7,6 +7,8 @@ pub enum SpirvStage {
     Vertex
     Fragment
     Compute { x: u32, y: u32, z: u32 }
+    Task { x: u32, y: u32, z: u32 }
+    Mesh { x: u32, y: u32, z: u32, max_verts: u32, max_prims: u32 }
 }
 
 /// SPIR-V storage classes used by Blood GPU shaders.
@@ -32,6 +34,7 @@ pub enum SpirvBuiltin {
     GlobalInvocationId
     LocalInvocationId
     WorkgroupId
+    PrimitiveTriangleIndicesEXT
 }
 
 /// Storage image texel format for `StorageImage2D`.
@@ -84,6 +87,7 @@ pub enum SpirvType {
     StorageImage2D { sampled_ty: u32, format: SpirvImageFormat }
     Sampler
     CombinedImageSampler { image_ty: u32 }
+    RayQueryKHR
 }
 
 /// Source debug location for `OpLine` and deterministic fault-site tables.
@@ -252,6 +256,12 @@ pub enum SpirvInstKind {
     GroupNonUniformFAdd { val: u32 }
     GroupNonUniformIAdd { val: u32 }
     GroupNonUniformElect
+
+    // Mesh shaders (`SPV_EXT_mesh_shader`) & ray queries (`SPV_KHR_ray_query`)
+    SetMeshOutputsEXT { vert_count: u32, prim_count: u32 }
+    RayQueryTerminate { rq_ptr: u32 }
+    RayQueryProceed { rq_ptr: u32 }
+    RayQueryGetIntersectionType { rq_ptr: u32, kind: u32 }
 }
 
 /// One SSA instruction. Void-producing ops (`Store`, `ImageWrite`, `AtomicStore`, `SliceBoundsCheck`, `ControlBarrier`) use `id == 0`.
@@ -272,6 +282,7 @@ pub enum SpirvTerm {
     LoopMergeCond { merge_bb: u32, continue_bb: u32, cond: u32, true_bb: u32, false_bb: u32 }
     Return
     ReturnValue { val: u32 }
+    EmitMeshTasksEXT { x: u32, y: u32, z: u32 }
     Unreachable
 }
 
@@ -367,6 +378,7 @@ priv fn spirv_type_same(a: SpirvType, b: SpirvType) -> bool {
         (SpirvType.StorageImage2D { sampled_ty: t1, format: f1 }, SpirvType.StorageImage2D { sampled_ty: t2, format: f2 }) => t1 == t2 && f1 == f2
         (SpirvType.Sampler, SpirvType.Sampler) => true
         (SpirvType.CombinedImageSampler { image_ty: i1 }, SpirvType.CombinedImageSampler { image_ty: i2 }) => i1 == i2
+        (SpirvType.RayQueryKHR, SpirvType.RayQueryKHR) => true
         _ => false
     }
 }
@@ -467,7 +479,7 @@ pub fn term_successors(term: SpirvTerm) -> Vec<u32> {
         SpirvTerm.SelectionMergeBranch { true_bb, false_bb, .. } => [true_bb, false_bb]
         SpirvTerm.LoopMergeBranch { body_bb, .. } => [body_bb]
         SpirvTerm.LoopMergeCond { true_bb, false_bb, .. } => [true_bb, false_bb]
-        SpirvTerm.Return | SpirvTerm.ReturnValue { .. } | SpirvTerm.Unreachable => []
+        SpirvTerm.Return | SpirvTerm.ReturnValue { .. } | SpirvTerm.EmitMeshTasksEXT { .. } | SpirvTerm.Unreachable => []
     }
 }
 
@@ -533,6 +545,9 @@ pub fn inst_reads(kind: SpirvInstKind) -> Vec<u32> {
         SpirvInstKind.DPdx { src } | SpirvInstKind.DPdy { src } | SpirvInstKind.Fwidth { src } => [src]
         SpirvInstKind.GroupNonUniformFAdd { val } | SpirvInstKind.GroupNonUniformIAdd { val } => [val]
         SpirvInstKind.ControlBarrier { .. } | SpirvInstKind.GroupNonUniformElect => []
+        SpirvInstKind.SetMeshOutputsEXT { vert_count, prim_count } => [vert_count, prim_count]
+        SpirvInstKind.RayQueryTerminate { rq_ptr } | SpirvInstKind.RayQueryProceed { rq_ptr }
+        | SpirvInstKind.RayQueryGetIntersectionType { rq_ptr, .. } => [rq_ptr]
     }
 }
 
@@ -557,8 +572,18 @@ pub fn validate_module(m: SpirvModule) -> Result<(), Vec<str>> {
         if !fn_ids.contains(ep.func_id) {
             errs.push("entry point `${ep.name}` references missing function ID ${ep.func_id}")
         }
-        if ep.stage is SpirvStage.Compute { x, y, z } && (x == 0u32 || y == 0u32 || z == 0u32) {
-            errs.push("compute entry point `${ep.name}` has zero workgroup dimension ($x, $y, $z)")
+        match ep.stage {
+            SpirvStage.Compute { x, y, z } | SpirvStage.Task { x, y, z } => {
+                if x == 0u32 || y == 0u32 || z == 0u32 {
+                    errs.push("shader entry point `${ep.name}` has zero workgroup dimension ($x, $y, $z)")
+                }
+            }
+            SpirvStage.Mesh { x, y, z, max_verts, max_prims } => {
+                if x == 0u32 || y == 0u32 || z == 0u32 || max_verts == 0u32 || max_prims == 0u32 {
+                    errs.push("mesh entry point `${ep.name}` has zero dimension or output limit ($x, $y, $z, $max_verts, $max_prims)")
+                }
+            }
+            _ => ()
         }
     }
     for f in m.funcs {
@@ -648,6 +673,11 @@ pub fn validate_module(m: SpirvModule) -> Result<(), Vec<str>> {
                 }
                 SpirvTerm.ReturnValue { val } => {
                     if !all_defs.contains(val) { errs.push("function `${f.name}` block ${blk.id} return uses undefined val ${val}") }
+                }
+                SpirvTerm.EmitMeshTasksEXT { x, y, z } => {
+                    if !all_defs.contains(x) || !all_defs.contains(y) || !all_defs.contains(z) {
+                        errs.push("function `${f.name}` block ${blk.id} EmitMeshTasksEXT uses undefined dimension")
+                    }
                 }
                 _ => ()
             }

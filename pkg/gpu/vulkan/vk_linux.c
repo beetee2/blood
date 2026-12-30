@@ -18,6 +18,7 @@
 #include "vk_linux.h"
 
 #include <dlfcn.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -27,6 +28,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
@@ -5852,8 +5854,115 @@ int32_t blood_vk_last_pass_stats(uint64_t dev_h, BloodVkPassStats *out_stats) {
 }
 
 // ---------------------------------------------------------------------------
-// Live Linux Window Presentation (lazy dlopen libxcb.so.1 + VK_KHR_swapchain)
+// Live Linux Window Presentation (lazy dlopen libwayland-client.so.0 / libxcb.so.1 + VK_KHR_swapchain)
 // ---------------------------------------------------------------------------
+
+// Minimal self-contained Wayland client ABI definitions (`<wayland-util.h>` / `<wayland-client-core.h>`)
+// so headless Linux builds compile with zero `-lwayland-client` or `-dev` header dependencies.
+struct wl_proxy;
+struct wl_registry;
+struct wl_compositor;
+struct wl_seat;
+struct wl_keyboard;
+struct xdg_wm_base;
+struct xdg_surface;
+struct xdg_toplevel;
+
+struct blood_wl_array {
+    size_t size;
+    size_t alloc;
+    void  *data;
+};
+
+struct blood_wl_interface;
+struct blood_wl_message {
+    const char                       *name;
+    const char                       *signature;
+    const struct blood_wl_interface **types;
+};
+
+struct blood_wl_interface {
+    const char                     *name;
+    int                             version;
+    int                             method_count;
+    const struct blood_wl_message  *methods;
+    int                             event_count;
+    const struct blood_wl_message  *events;
+};
+
+typedef struct wl_display *(*PFN_wl_display_connect)(const char *name);
+typedef void (*PFN_wl_display_disconnect)(struct wl_display *display);
+typedef int (*PFN_wl_display_roundtrip)(struct wl_display *display);
+typedef int (*PFN_wl_display_dispatch_pending)(struct wl_display *display);
+typedef int (*PFN_wl_display_prepare_read)(struct wl_display *display);
+typedef int (*PFN_wl_display_read_events)(struct wl_display *display);
+typedef void (*PFN_wl_display_cancel_read)(struct wl_display *display);
+typedef int (*PFN_wl_display_flush)(struct wl_display *display);
+typedef int (*PFN_wl_display_get_fd)(struct wl_display *display);
+typedef struct wl_proxy *(*PFN_wl_proxy_marshal_flags)(
+    struct wl_proxy *proxy,
+    uint32_t opcode,
+    const struct blood_wl_interface *interface,
+    uint32_t version,
+    uint32_t flags,
+    ...
+);
+typedef int (*PFN_wl_proxy_add_listener)(
+    struct wl_proxy *proxy,
+    void (**implementation)(void),
+    void *data
+);
+typedef void (*PFN_wl_proxy_destroy)(struct wl_proxy *proxy);
+typedef uint32_t (*PFN_wl_proxy_get_version)(struct wl_proxy *proxy);
+
+typedef struct BloodVkWlFns {
+    PFN_wl_display_connect          display_connect;
+    PFN_wl_display_disconnect       display_disconnect;
+    PFN_wl_display_roundtrip        display_roundtrip;
+    PFN_wl_display_dispatch_pending display_dispatch_pending;
+    PFN_wl_display_prepare_read     display_prepare_read;
+    PFN_wl_display_read_events      display_read_events;
+    PFN_wl_display_cancel_read      display_cancel_read;
+    PFN_wl_display_flush            display_flush;
+    PFN_wl_display_get_fd           display_get_fd;
+    PFN_wl_proxy_marshal_flags      proxy_marshal_flags;
+    PFN_wl_proxy_add_listener       proxy_add_listener;
+    PFN_wl_proxy_destroy            proxy_destroy;
+    PFN_wl_proxy_get_version        proxy_get_version;
+    const struct blood_wl_interface *registry_iface;
+    const struct blood_wl_interface *compositor_iface;
+    const struct blood_wl_interface *surface_iface;
+    const struct blood_wl_interface *seat_iface;
+    const struct blood_wl_interface *keyboard_iface;
+} BloodVkWlFns;
+
+enum {
+    BLOOD_WL_DISPLAY_GET_REGISTRY        = 1u,
+    BLOOD_WL_REGISTRY_BIND               = 0u,
+    BLOOD_WL_COMPOSITOR_CREATE_SURFACE   = 0u,
+    BLOOD_WL_SURFACE_DESTROY             = 0u,
+    BLOOD_WL_SURFACE_COMMIT              = 6u,
+    BLOOD_WL_SEAT_GET_KEYBOARD           = 1u,
+    BLOOD_WL_SEAT_CAP_KEYBOARD           = 2u,
+    BLOOD_WL_KEYBOARD_RELEASE            = 0u,
+    BLOOD_WL_MARSHAL_FLAG_DESTROY        = 1u,
+    BLOOD_XDG_WM_BASE_DESTROY            = 0u,
+    BLOOD_XDG_WM_BASE_GET_XDG_SURFACE    = 2u,
+    BLOOD_XDG_WM_BASE_PONG               = 3u,
+    BLOOD_XDG_SURFACE_DESTROY            = 0u,
+    BLOOD_XDG_SURFACE_GET_TOPLEVEL       = 1u,
+    BLOOD_XDG_SURFACE_ACK_CONFIGURE      = 4u,
+    BLOOD_XDG_TOPLEVEL_DESTROY           = 0u,
+    BLOOD_XDG_TOPLEVEL_SET_TITLE         = 2u,
+    BLOOD_XDG_TOPLEVEL_SET_APP_ID        = 3u,
+    BLOOD_EVDEV_KEY_ESC                  = 1u,
+};
+
+typedef enum BloodVkWsiKind {
+    BLOOD_WSI_NONE    = 0,
+    BLOOD_WSI_XCB     = 1,
+    BLOOD_WSI_WAYLAND = 2,
+} BloodVkWsiKind;
 
 typedef xcb_connection_t *(*PFN_xcb_connect)(const char *displayname, int *screenp);
 typedef void (*PFN_xcb_disconnect)(xcb_connection_t *c);
@@ -5900,23 +6009,345 @@ typedef struct BloodVkXcbFns {
 } BloodVkXcbFns;
 
 typedef struct BloodVkWindow {
-    void             *xcb_lib;
-    BloodVkXcbFns     xcb;
-    xcb_connection_t *conn;
-    xcb_window_t      win_id;
-    xcb_atom_t        wm_delete;
-    bool              open;
+    BloodVkWsiKind     wsi;
 
-    VkSurfaceKHR      surface;
-    VkSwapchainKHR    swapchain;
-    VkFormat          swap_format;
-    VkExtent2D        extent;
-    uint32_t          image_count;
-    VkImage          *images;
-    VkSemaphore       img_avail;
-    VkSemaphore      *render_done_sems;
-    VkCommandPool     present_pool;
+    // XCB backend state
+    void              *xcb_lib;
+    BloodVkXcbFns      xcb;
+    xcb_connection_t  *conn;
+    xcb_window_t       win_id;
+    xcb_atom_t         wm_delete;
+
+    // Wayland backend state
+    void              *wl_lib;
+    BloodVkWlFns       wl;
+    struct wl_display    *wl_display;
+    struct wl_registry   *wl_registry;
+    struct wl_compositor *wl_compositor;
+    struct wl_surface    *wl_surface;
+    struct wl_seat       *wl_seat;
+    struct wl_keyboard   *wl_keyboard;
+    struct xdg_wm_base   *xdg_wm_base;
+    struct xdg_surface   *xdg_surface;
+    struct xdg_toplevel  *xdg_toplevel;
+    bool               wl_configured;
+    uint32_t           wl_cfg_width;
+    uint32_t           wl_cfg_height;
+
+    bool               open;
+
+    VkSurfaceKHR       surface;
+    VkSwapchainKHR     swapchain;
+    VkFormat           swap_format;
+    VkExtent2D         extent;
+    uint32_t           image_count;
+    VkImage           *images;
+    VkSemaphore        img_avail;
+    VkSemaphore       *render_done_sems;
+    VkCommandPool      present_pool;
 } BloodVkWindow;
+
+// Self-contained `xdg-shell` stable v1..v5 interface tables (populated once with `wl_surface_interface`).
+static const struct blood_wl_interface g_blood_xdg_surface_iface;
+static const struct blood_wl_interface g_blood_xdg_toplevel_iface;
+static const struct blood_wl_interface *g_blood_xdg_null_types[4] = { nullptr, nullptr, nullptr, nullptr };
+static const struct blood_wl_interface *g_blood_xdg_get_surface_types[2] = { &g_blood_xdg_surface_iface, nullptr };
+static const struct blood_wl_interface *g_blood_xdg_get_toplevel_types[1] = { &g_blood_xdg_toplevel_iface };
+static const struct blood_wl_interface *g_blood_xdg_parent_types[1] = { &g_blood_xdg_toplevel_iface };
+static pthread_mutex_t g_blood_xdg_types_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static const struct blood_wl_message g_blood_xdg_wm_base_requests[4] = {
+    { "destroy", "", g_blood_xdg_null_types },
+    { "create_positioner", "n", g_blood_xdg_null_types },
+    { "get_xdg_surface", "no", g_blood_xdg_get_surface_types },
+    { "pong", "u", g_blood_xdg_null_types },
+};
+static const struct blood_wl_message g_blood_xdg_wm_base_events[1] = {
+    { "ping", "u", g_blood_xdg_null_types },
+};
+static const struct blood_wl_interface g_blood_xdg_wm_base_iface = {
+    "xdg_wm_base", 5,
+    4, g_blood_xdg_wm_base_requests,
+    1, g_blood_xdg_wm_base_events,
+};
+
+static const struct blood_wl_message g_blood_xdg_surface_requests[5] = {
+    { "destroy", "", g_blood_xdg_null_types },
+    { "get_toplevel", "n", g_blood_xdg_get_toplevel_types },
+    { "get_popup", "n?oo", g_blood_xdg_null_types },
+    { "set_window_geometry", "iiii", g_blood_xdg_null_types },
+    { "ack_configure", "u", g_blood_xdg_null_types },
+};
+static const struct blood_wl_message g_blood_xdg_surface_events[1] = {
+    { "configure", "u", g_blood_xdg_null_types },
+};
+static const struct blood_wl_interface g_blood_xdg_surface_iface = {
+    "xdg_surface", 5,
+    5, g_blood_xdg_surface_requests,
+    1, g_blood_xdg_surface_events,
+};
+
+static const struct blood_wl_message g_blood_xdg_toplevel_requests[14] = {
+    { "destroy", "", g_blood_xdg_null_types },
+    { "set_parent", "?o", g_blood_xdg_parent_types },
+    { "set_title", "s", g_blood_xdg_null_types },
+    { "set_app_id", "s", g_blood_xdg_null_types },
+    { "show_window_menu", "ouii", g_blood_xdg_null_types },
+    { "move", "ou", g_blood_xdg_null_types },
+    { "resize", "ouu", g_blood_xdg_null_types },
+    { "set_max_size", "ii", g_blood_xdg_null_types },
+    { "set_min_size", "ii", g_blood_xdg_null_types },
+    { "set_maximized", "", g_blood_xdg_null_types },
+    { "unset_maximized", "", g_blood_xdg_null_types },
+    { "set_fullscreen", "?o", g_blood_xdg_null_types },
+    { "unset_fullscreen", "", g_blood_xdg_null_types },
+    { "set_minimized", "", g_blood_xdg_null_types },
+};
+static const struct blood_wl_message g_blood_xdg_toplevel_events[4] = {
+    { "configure", "iia", g_blood_xdg_null_types },
+    { "close", "", g_blood_xdg_null_types },
+    { "configure_bounds", "4ii", g_blood_xdg_null_types },
+    { "wm_capabilities", "5a", g_blood_xdg_null_types },
+};
+static const struct blood_wl_interface g_blood_xdg_toplevel_iface = {
+    "xdg_toplevel", 5,
+    14, g_blood_xdg_toplevel_requests,
+    4, g_blood_xdg_toplevel_events,
+};
+
+static void blood_wl_kbd_keymap(void *data, struct wl_keyboard *kbd, uint32_t fmt, int32_t fd, uint32_t sz) {
+    (void)data; (void)kbd; (void)fmt; (void)sz;
+    if (fd >= 0) close(fd);
+}
+static void blood_wl_kbd_enter(void *data, struct wl_keyboard *kbd, uint32_t serial, struct wl_surface *surf, struct blood_wl_array *keys) {
+    (void)data; (void)kbd; (void)serial; (void)surf; (void)keys;
+}
+static void blood_wl_kbd_leave(void *data, struct wl_keyboard *kbd, uint32_t serial, struct wl_surface *surf) {
+    (void)data; (void)kbd; (void)serial; (void)surf;
+}
+static void blood_wl_kbd_key(void *data, struct wl_keyboard *kbd, uint32_t serial, uint32_t time_ms, uint32_t key, uint32_t state) {
+    (void)kbd; (void)serial; (void)time_ms;
+    BloodVkWindow *w = (BloodVkWindow *)data;
+    if (w && key == BLOOD_EVDEV_KEY_ESC && state == 1u) {
+        w->open = false;
+    }
+}
+static void blood_wl_kbd_modifiers(void *data, struct wl_keyboard *kbd, uint32_t serial, uint32_t dep, uint32_t lat, uint32_t lck, uint32_t grp) {
+    (void)data; (void)kbd; (void)serial; (void)dep; (void)lat; (void)lck; (void)grp;
+}
+static void blood_wl_kbd_repeat(void *data, struct wl_keyboard *kbd, int32_t rate, int32_t delay) {
+    (void)data; (void)kbd; (void)rate; (void)delay;
+}
+
+typedef struct BloodWlKeyboardListener {
+    void (*keymap)(void *, struct wl_keyboard *, uint32_t, int32_t, uint32_t);
+    void (*enter)(void *, struct wl_keyboard *, uint32_t, struct wl_surface *, struct blood_wl_array *);
+    void (*leave)(void *, struct wl_keyboard *, uint32_t, struct wl_surface *);
+    void (*key)(void *, struct wl_keyboard *, uint32_t, uint32_t, uint32_t, uint32_t);
+    void (*modifiers)(void *, struct wl_keyboard *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+    void (*repeat_info)(void *, struct wl_keyboard *, int32_t, int32_t);
+} BloodWlKeyboardListener;
+
+static const BloodWlKeyboardListener g_blood_wl_kbd_listener = {
+    .keymap      = blood_wl_kbd_keymap,
+    .enter       = blood_wl_kbd_enter,
+    .leave       = blood_wl_kbd_leave,
+    .key         = blood_wl_kbd_key,
+    .modifiers   = blood_wl_kbd_modifiers,
+    .repeat_info = blood_wl_kbd_repeat,
+};
+
+static void blood_wl_seat_caps(void *data, struct wl_seat *seat, uint32_t caps) {
+    BloodVkWindow *w = (BloodVkWindow *)data;
+    if (!w || !seat) return;
+    if ((caps & BLOOD_WL_SEAT_CAP_KEYBOARD) != 0u && !w->wl_keyboard) {
+        uint32_t ver = w->wl.proxy_get_version((struct wl_proxy *)seat);
+        w->wl_keyboard = (struct wl_keyboard *)w->wl.proxy_marshal_flags(
+            (struct wl_proxy *)seat, BLOOD_WL_SEAT_GET_KEYBOARD,
+            w->wl.keyboard_iface, ver, 0u, nullptr
+        );
+        if (w->wl_keyboard) {
+            w->wl.proxy_add_listener(
+                (struct wl_proxy *)w->wl_keyboard,
+                (void (**)(void))(uintptr_t)&g_blood_wl_kbd_listener,
+                w
+            );
+        }
+    }
+}
+static void blood_wl_seat_name(void *data, struct wl_seat *seat, const char *name) {
+    (void)data; (void)seat; (void)name;
+}
+
+typedef struct BloodWlSeatListener {
+    void (*capabilities)(void *, struct wl_seat *, uint32_t);
+    void (*name)(void *, struct wl_seat *, const char *);
+} BloodWlSeatListener;
+
+static const BloodWlSeatListener g_blood_wl_seat_listener = {
+    .capabilities = blood_wl_seat_caps,
+    .name         = blood_wl_seat_name,
+};
+
+static void blood_xdg_wm_base_ping(void *data, struct xdg_wm_base *wm_base, uint32_t serial) {
+    BloodVkWindow *w = (BloodVkWindow *)data;
+    if (!w || !wm_base) return;
+    uint32_t ver = w->wl.proxy_get_version((struct wl_proxy *)wm_base);
+    w->wl.proxy_marshal_flags((struct wl_proxy *)wm_base, BLOOD_XDG_WM_BASE_PONG, nullptr, ver, 0u, serial);
+}
+
+typedef struct BloodXdgWmBaseListener {
+    void (*ping)(void *, struct xdg_wm_base *, uint32_t);
+} BloodXdgWmBaseListener;
+
+static const BloodXdgWmBaseListener g_blood_xdg_wm_base_listener = {
+    .ping = blood_xdg_wm_base_ping,
+};
+
+static void blood_xdg_surface_configure(void *data, struct xdg_surface *xs, uint32_t serial) {
+    BloodVkWindow *w = (BloodVkWindow *)data;
+    if (!w || !xs) return;
+    uint32_t ver = w->wl.proxy_get_version((struct wl_proxy *)xs);
+    w->wl.proxy_marshal_flags((struct wl_proxy *)xs, BLOOD_XDG_SURFACE_ACK_CONFIGURE, nullptr, ver, 0u, serial);
+    w->wl_configured = true;
+}
+
+typedef struct BloodXdgSurfaceListener {
+    void (*configure)(void *, struct xdg_surface *, uint32_t);
+} BloodXdgSurfaceListener;
+
+static const BloodXdgSurfaceListener g_blood_xdg_surface_listener = {
+    .configure = blood_xdg_surface_configure,
+};
+
+static void blood_xdg_toplevel_configure(void *data, struct xdg_toplevel *tl, int32_t width, int32_t height, struct blood_wl_array *states) {
+    (void)tl; (void)states;
+    BloodVkWindow *w = (BloodVkWindow *)data;
+    if (!w) return;
+    if (width > 0) w->wl_cfg_width = (uint32_t)width;
+    if (height > 0) w->wl_cfg_height = (uint32_t)height;
+}
+static void blood_xdg_toplevel_close(void *data, struct xdg_toplevel *tl) {
+    (void)tl;
+    BloodVkWindow *w = (BloodVkWindow *)data;
+    if (w) w->open = false;
+}
+static void blood_xdg_toplevel_configure_bounds(void *data, struct xdg_toplevel *tl, int32_t width, int32_t height) {
+    (void)data; (void)tl; (void)width; (void)height;
+}
+static void blood_xdg_toplevel_wm_capabilities(void *data, struct xdg_toplevel *tl, struct blood_wl_array *caps) {
+    (void)data; (void)tl; (void)caps;
+}
+
+typedef struct BloodXdgToplevelListener {
+    void (*configure)(void *, struct xdg_toplevel *, int32_t, int32_t, struct blood_wl_array *);
+    void (*close)(void *, struct xdg_toplevel *);
+    void (*configure_bounds)(void *, struct xdg_toplevel *, int32_t, int32_t);
+    void (*wm_capabilities)(void *, struct xdg_toplevel *, struct blood_wl_array *);
+} BloodXdgToplevelListener;
+
+static const BloodXdgToplevelListener g_blood_xdg_toplevel_listener = {
+    .configure        = blood_xdg_toplevel_configure,
+    .close            = blood_xdg_toplevel_close,
+    .configure_bounds = blood_xdg_toplevel_configure_bounds,
+    .wm_capabilities  = blood_xdg_toplevel_wm_capabilities,
+};
+
+static void blood_wl_registry_global(
+    void *data,
+    struct wl_registry *reg,
+    uint32_t name,
+    const char *iface_name,
+    uint32_t version
+) {
+    BloodVkWindow *w = (BloodVkWindow *)data;
+    if (!w || !reg || !iface_name) return;
+    if (strcmp(iface_name, "wl_compositor") == 0 && !w->wl_compositor) {
+        uint32_t bind_ver = (version < 4u) ? version : 4u;
+        w->wl_compositor = (struct wl_compositor *)w->wl.proxy_marshal_flags(
+            (struct wl_proxy *)reg, BLOOD_WL_REGISTRY_BIND,
+            w->wl.compositor_iface, bind_ver, 0u,
+            name, w->wl.compositor_iface->name, bind_ver, nullptr
+        );
+    } else if (strcmp(iface_name, "xdg_wm_base") == 0 && !w->xdg_wm_base) {
+        uint32_t bind_ver = (version < 2u) ? version : 2u;
+        w->xdg_wm_base = (struct xdg_wm_base *)w->wl.proxy_marshal_flags(
+            (struct wl_proxy *)reg, BLOOD_WL_REGISTRY_BIND,
+            &g_blood_xdg_wm_base_iface, bind_ver, 0u,
+            name, g_blood_xdg_wm_base_iface.name, bind_ver, nullptr
+        );
+        if (w->xdg_wm_base) {
+            w->wl.proxy_add_listener(
+                (struct wl_proxy *)w->xdg_wm_base,
+                (void (**)(void))(uintptr_t)&g_blood_xdg_wm_base_listener,
+                w
+            );
+        }
+    } else if (strcmp(iface_name, "wl_seat") == 0 && !w->wl_seat) {
+        uint32_t bind_ver = (version < 5u) ? version : 5u;
+        w->wl_seat = (struct wl_seat *)w->wl.proxy_marshal_flags(
+            (struct wl_proxy *)reg, BLOOD_WL_REGISTRY_BIND,
+            w->wl.seat_iface, bind_ver, 0u,
+            name, w->wl.seat_iface->name, bind_ver, nullptr
+        );
+        if (w->wl_seat) {
+            w->wl.proxy_add_listener(
+                (struct wl_proxy *)w->wl_seat,
+                (void (**)(void))(uintptr_t)&g_blood_wl_seat_listener,
+                w
+            );
+        }
+    }
+}
+
+static void blood_wl_registry_global_remove(void *data, struct wl_registry *reg, uint32_t name) {
+    (void)data; (void)reg; (void)name;
+}
+
+typedef struct BloodWlRegistryListener {
+    void (*global)(void *, struct wl_registry *, uint32_t, const char *, uint32_t);
+    void (*global_remove)(void *, struct wl_registry *, uint32_t);
+} BloodWlRegistryListener;
+
+static const BloodWlRegistryListener g_blood_wl_registry_listener = {
+    .global        = blood_wl_registry_global,
+    .global_remove = blood_wl_registry_global_remove,
+};
+
+static bool load_wayland(BloodVkWindow *w) {
+    w->wl_lib = dlopen("libwayland-client.so.0", RTLD_NOW | RTLD_LOCAL);
+    if (!w->wl_lib) return false;
+#define WL_SYM(fn) \
+    w->wl.fn = (PFN_wl_##fn)dlsym(w->wl_lib, "wl_" #fn); \
+    if (!w->wl.fn) return false;
+    WL_SYM(display_connect)
+    WL_SYM(display_disconnect)
+    WL_SYM(display_roundtrip)
+    WL_SYM(display_dispatch_pending)
+    WL_SYM(display_prepare_read)
+    WL_SYM(display_read_events)
+    WL_SYM(display_cancel_read)
+    WL_SYM(display_flush)
+    WL_SYM(display_get_fd)
+    WL_SYM(proxy_marshal_flags)
+    WL_SYM(proxy_add_listener)
+    WL_SYM(proxy_destroy)
+    WL_SYM(proxy_get_version)
+#undef WL_SYM
+    w->wl.registry_iface   = (const struct blood_wl_interface *)dlsym(w->wl_lib, "wl_registry_interface");
+    w->wl.compositor_iface = (const struct blood_wl_interface *)dlsym(w->wl_lib, "wl_compositor_interface");
+    w->wl.surface_iface    = (const struct blood_wl_interface *)dlsym(w->wl_lib, "wl_surface_interface");
+    w->wl.seat_iface       = (const struct blood_wl_interface *)dlsym(w->wl_lib, "wl_seat_interface");
+    w->wl.keyboard_iface   = (const struct blood_wl_interface *)dlsym(w->wl_lib, "wl_keyboard_interface");
+    if (!w->wl.registry_iface || !w->wl.compositor_iface || !w->wl.surface_iface ||
+        !w->wl.seat_iface || !w->wl.keyboard_iface) {
+        return false;
+    }
+    pthread_mutex_lock(&g_blood_xdg_types_mu);
+    g_blood_xdg_get_surface_types[1] = w->wl.surface_iface;
+    pthread_mutex_unlock(&g_blood_xdg_types_mu);
+    return true;
+}
 
 static bool load_xcb(BloodVkWindow *w) {
     w->xcb_lib = dlopen("libxcb.so.1", RTLD_NOW | RTLD_LOCAL);
@@ -5942,45 +6373,180 @@ static bool load_xcb(BloodVkWindow *w) {
     return true;
 }
 
-int32_t blood_vk_window_create(
-    uint64_t dev_h,
+static void cleanup_wayland_window_handles(BloodVkWindow *w) {
+    if (w->xdg_toplevel && w->wl.proxy_marshal_flags) {
+        uint32_t ver = w->wl.proxy_get_version((struct wl_proxy *)w->xdg_toplevel);
+        w->wl.proxy_marshal_flags((struct wl_proxy *)w->xdg_toplevel, BLOOD_XDG_TOPLEVEL_DESTROY, nullptr, ver, BLOOD_WL_MARSHAL_FLAG_DESTROY);
+        w->xdg_toplevel = nullptr;
+    }
+    if (w->xdg_surface && w->wl.proxy_marshal_flags) {
+        uint32_t ver = w->wl.proxy_get_version((struct wl_proxy *)w->xdg_surface);
+        w->wl.proxy_marshal_flags((struct wl_proxy *)w->xdg_surface, BLOOD_XDG_SURFACE_DESTROY, nullptr, ver, BLOOD_WL_MARSHAL_FLAG_DESTROY);
+        w->xdg_surface = nullptr;
+    }
+    if (w->wl_surface && w->wl.proxy_marshal_flags) {
+        uint32_t ver = w->wl.proxy_get_version((struct wl_proxy *)w->wl_surface);
+        w->wl.proxy_marshal_flags((struct wl_proxy *)w->wl_surface, BLOOD_WL_SURFACE_DESTROY, nullptr, ver, BLOOD_WL_MARSHAL_FLAG_DESTROY);
+        w->wl_surface = nullptr;
+    }
+    if (w->wl_keyboard && w->wl.proxy_destroy) {
+        uint32_t ver = w->wl.proxy_get_version((struct wl_proxy *)w->wl_keyboard);
+        if (ver >= 3u && w->wl.proxy_marshal_flags) {
+            w->wl.proxy_marshal_flags((struct wl_proxy *)w->wl_keyboard, BLOOD_WL_KEYBOARD_RELEASE, nullptr, ver, BLOOD_WL_MARSHAL_FLAG_DESTROY);
+        } else {
+            w->wl.proxy_destroy((struct wl_proxy *)w->wl_keyboard);
+        }
+        w->wl_keyboard = nullptr;
+    }
+    if (w->wl_seat && w->wl.proxy_destroy) {
+        w->wl.proxy_destroy((struct wl_proxy *)w->wl_seat);
+        w->wl_seat = nullptr;
+    }
+    if (w->xdg_wm_base && w->wl.proxy_marshal_flags) {
+        uint32_t ver = w->wl.proxy_get_version((struct wl_proxy *)w->xdg_wm_base);
+        w->wl.proxy_marshal_flags((struct wl_proxy *)w->xdg_wm_base, BLOOD_XDG_WM_BASE_DESTROY, nullptr, ver, BLOOD_WL_MARSHAL_FLAG_DESTROY);
+        w->xdg_wm_base = nullptr;
+    }
+    if (w->wl_compositor && w->wl.proxy_destroy) {
+        w->wl.proxy_destroy((struct wl_proxy *)w->wl_compositor);
+        w->wl_compositor = nullptr;
+    }
+    if (w->wl_registry && w->wl.proxy_destroy) {
+        w->wl.proxy_destroy((struct wl_proxy *)w->wl_registry);
+        w->wl_registry = nullptr;
+    }
+    if (w->wl_display && w->wl.display_disconnect) {
+        w->wl.display_disconnect(w->wl_display);
+        w->wl_display = nullptr;
+    }
+    if (w->wl_lib) {
+        dlclose(w->wl_lib);
+        w->wl_lib = nullptr;
+    }
+}
+
+static bool init_wayland_window(
+    BloodVkDevice *dev,
+    BloodVkWindow *w,
     const uint8_t *title,
     size_t title_len,
     uint32_t width,
-    uint32_t height,
-    uint64_t *out_win
+    uint32_t height
 ) {
-    BloodVkDevice *dev = dev_from_u64(dev_h);
-    if (!dev || !out_win || width == 0u || height == 0u) return BLOOD_VK_ERR_INVALID_DESC;
-    *out_win = 0u;
-
-    if (!dev->has_swapchain_ext || !dev->has_xcb_surface_ext ||
-        !dev->vk.CreateXcbSurfaceKHR || !dev->vk.CreateSwapchainKHR) {
-        return BLOOD_VK_ERR_CAPABILITY_UNSUPPORTED;
+    if (!dev->has_wayland_surface_ext || !dev->vk.CreateWaylandSurfaceKHR) return false;
+    if (!load_wayland(w)) {
+        cleanup_wayland_window_handles(w);
+        return false;
+    }
+    w->wl_display = w->wl.display_connect(nullptr);
+    if (!w->wl_display) {
+        cleanup_wayland_window_handles(w);
+        return false;
+    }
+    uint32_t disp_ver = w->wl.proxy_get_version((struct wl_proxy *)w->wl_display);
+    w->wl_registry = (struct wl_registry *)w->wl.proxy_marshal_flags(
+        (struct wl_proxy *)w->wl_display, BLOOD_WL_DISPLAY_GET_REGISTRY,
+        w->wl.registry_iface, disp_ver, 0u, nullptr
+    );
+    if (!w->wl_registry) {
+        cleanup_wayland_window_handles(w);
+        return false;
+    }
+    w->wl.proxy_add_listener(
+        (struct wl_proxy *)w->wl_registry,
+        (void (**)(void))(uintptr_t)&g_blood_wl_registry_listener,
+        w
+    );
+    if (w->wl.display_roundtrip(w->wl_display) < 0 || !w->wl_compositor || !w->xdg_wm_base) {
+        cleanup_wayland_window_handles(w);
+        return false;
+    }
+    // Second roundtrip completes initial `wl_seat` capability advertisement -> `wl_keyboard`.
+    if (w->wl_seat) {
+        w->wl.display_roundtrip(w->wl_display);
     }
 
-    BloodVkWindow *w = (BloodVkWindow *)calloc(1u, sizeof(BloodVkWindow));
-    if (!w) return BLOOD_VK_ERR_OUT_OF_MEMORY;
-
-    if (!load_xcb(w)) {
-        blood_vk_window_destroy(dev_h, (uint64_t)(uintptr_t)w);
-        return BLOOD_VK_ERR_CAPABILITY_UNSUPPORTED;
+    uint32_t comp_ver = w->wl.proxy_get_version((struct wl_proxy *)w->wl_compositor);
+    w->wl_surface = (struct wl_surface *)w->wl.proxy_marshal_flags(
+        (struct wl_proxy *)w->wl_compositor, BLOOD_WL_COMPOSITOR_CREATE_SURFACE,
+        w->wl.surface_iface, comp_ver, 0u, nullptr
+    );
+    if (!w->wl_surface) {
+        cleanup_wayland_window_handles(w);
+        return false;
     }
+
+    uint32_t wm_ver = w->wl.proxy_get_version((struct wl_proxy *)w->xdg_wm_base);
+    w->xdg_surface = (struct xdg_surface *)w->wl.proxy_marshal_flags(
+        (struct wl_proxy *)w->xdg_wm_base, BLOOD_XDG_WM_BASE_GET_XDG_SURFACE,
+        &g_blood_xdg_surface_iface, wm_ver, 0u, nullptr, w->wl_surface
+    );
+    if (!w->xdg_surface) {
+        cleanup_wayland_window_handles(w);
+        return false;
+    }
+    w->wl.proxy_add_listener(
+        (struct wl_proxy *)w->xdg_surface,
+        (void (**)(void))(uintptr_t)&g_blood_xdg_surface_listener,
+        w
+    );
+
+    uint32_t xs_ver = w->wl.proxy_get_version((struct wl_proxy *)w->xdg_surface);
+    w->xdg_toplevel = (struct xdg_toplevel *)w->wl.proxy_marshal_flags(
+        (struct wl_proxy *)w->xdg_surface, BLOOD_XDG_SURFACE_GET_TOPLEVEL,
+        &g_blood_xdg_toplevel_iface, xs_ver, 0u, nullptr
+    );
+    if (!w->xdg_toplevel) {
+        cleanup_wayland_window_handles(w);
+        return false;
+    }
+    w->wl.proxy_add_listener(
+        (struct wl_proxy *)w->xdg_toplevel,
+        (void (**)(void))(uintptr_t)&g_blood_xdg_toplevel_listener,
+        w
+    );
+
+    uint32_t tl_ver = w->wl.proxy_get_version((struct wl_proxy *)w->xdg_toplevel);
+    char title_buf[256];
+    if (title && title_len > 0u) {
+        size_t copy_n = (title_len < sizeof(title_buf) - 1u) ? title_len : (sizeof(title_buf) - 1u);
+        memcpy(title_buf, title, copy_n);
+        title_buf[copy_n] = '\0';
+        w->wl.proxy_marshal_flags((struct wl_proxy *)w->xdg_toplevel, BLOOD_XDG_TOPLEVEL_SET_TITLE, nullptr, tl_ver, 0u, title_buf);
+    }
+    w->wl.proxy_marshal_flags((struct wl_proxy *)w->xdg_toplevel, BLOOD_XDG_TOPLEVEL_SET_APP_ID, nullptr, tl_ver, 0u, "blood-gpu");
+
+    // Initial commit triggers compositor `xdg_surface.configure` before swapchain attachment.
+    uint32_t surf_ver = w->wl.proxy_get_version((struct wl_proxy *)w->wl_surface);
+    w->wl.proxy_marshal_flags((struct wl_proxy *)w->wl_surface, BLOOD_WL_SURFACE_COMMIT, nullptr, surf_ver, 0u);
+    w->wl_cfg_width = width;
+    w->wl_cfg_height = height;
+    w->wl.display_roundtrip(w->wl_display);
+    w->wsi = BLOOD_WSI_WAYLAND;
+    return true;
+}
+
+static bool init_xcb_window(
+    BloodVkDevice *dev,
+    BloodVkWindow *w,
+    const uint8_t *title,
+    size_t title_len,
+    uint32_t width,
+    uint32_t height
+) {
+    if (!dev->has_xcb_surface_ext || !dev->vk.CreateXcbSurfaceKHR) return false;
+    if (!load_xcb(w)) return false;
 
     int screen_num = 0;
     w->conn = w->xcb.connect(nullptr, &screen_num);
     if (!w->conn || w->xcb.connection_has_error(w->conn)) {
-        blood_vk_window_destroy(dev_h, (uint64_t)(uintptr_t)w);
-        return BLOOD_VK_ERR_NO_DEVICE;
+        return false;
     }
 
     const xcb_setup_t *setup = w->xcb.get_setup(w->conn);
     xcb_screen_iterator_t iter = w->xcb.setup_roots_iterator(setup);
     xcb_screen_t *screen = iter.data;
-    if (!screen) {
-        blood_vk_window_destroy(dev_h, (uint64_t)(uintptr_t)w);
-        return BLOOD_VK_ERR_NO_DEVICE;
-    }
+    if (!screen) return false;
 
     w->win_id = w->xcb.generate_id(w->conn);
     uint32_t mask = BLOOD_XCB_CW_BACK_PIXEL | BLOOD_XCB_CW_EVENT_MASK;
@@ -6018,16 +6584,73 @@ int32_t blood_vk_window_create(
 
     w->xcb.map_window(w->conn, w->win_id);
     w->xcb.flush(w->conn);
+    w->wsi = BLOOD_WSI_XCB;
+    return true;
+}
+
+int32_t blood_vk_window_create(
+    uint64_t dev_h,
+    const uint8_t *title,
+    size_t title_len,
+    uint32_t width,
+    uint32_t height,
+    uint64_t *out_win
+) {
+    BloodVkDevice *dev = dev_from_u64(dev_h);
+    if (!dev || !out_win || width == 0u || height == 0u) return BLOOD_VK_ERR_INVALID_DESC;
+    *out_win = 0u;
+
+    if (!dev->has_swapchain_ext || !dev->vk.CreateSwapchainKHR) {
+        return BLOOD_VK_ERR_CAPABILITY_UNSUPPORTED;
+    }
+
+    bool can_wl = dev->has_wayland_surface_ext && dev->vk.CreateWaylandSurfaceKHR != nullptr;
+    bool can_xcb = dev->has_xcb_surface_ext && dev->vk.CreateXcbSurfaceKHR != nullptr;
+    if (!can_wl && !can_xcb) {
+        return BLOOD_VK_ERR_CAPABILITY_UNSUPPORTED;
+    }
+
+    const char *wsi_env = getenv("BLOOD_GPU_WSI");
+    bool force_wl = wsi_env && strcmp(wsi_env, "wayland") == 0;
+    bool force_xcb = wsi_env && strcmp(wsi_env, "xcb") == 0;
+    const char *wl_disp_env = getenv("WAYLAND_DISPLAY");
+    bool prefer_wl = force_wl || (!force_xcb && wl_disp_env && wl_disp_env[0] != '\0');
+
+    BloodVkWindow *w = (BloodVkWindow *)calloc(1u, sizeof(BloodVkWindow));
+    if (!w) return BLOOD_VK_ERR_OUT_OF_MEMORY;
+
+    bool win_ok = false;
+    if (prefer_wl && can_wl) {
+        win_ok = init_wayland_window(dev, w, title, title_len, width, height);
+    }
+    if (!win_ok && !force_wl && can_xcb) {
+        win_ok = init_xcb_window(dev, w, title, title_len, width, height);
+    }
+    if (!win_ok) {
+        blood_vk_window_destroy(dev_h, (uint64_t)(uintptr_t)w);
+        return BLOOD_VK_ERR_NO_DEVICE;
+    }
     w->open = true;
 
     pthread_mutex_lock(&dev->mu);
 
-    BloodVkXcbSurfaceCreateInfoKHR sci = {
-        .sType = VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR,
-        .connection = w->conn,
-        .window = w->win_id,
-    };
-    if (dev->vk.CreateXcbSurfaceKHR(dev->instance, &sci, nullptr, &w->surface) != VK_SUCCESS) {
+    VkResult surf_res = VK_ERROR_EXTENSION_NOT_PRESENT;
+    if (w->wsi == BLOOD_WSI_WAYLAND) {
+        BloodVkWaylandSurfaceCreateInfoKHR sci = {
+            .sType = VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR,
+            .display = w->wl_display,
+            .surface = w->wl_surface,
+        };
+        surf_res = dev->vk.CreateWaylandSurfaceKHR(dev->instance, &sci, nullptr, &w->surface);
+    } else {
+        BloodVkXcbSurfaceCreateInfoKHR sci = {
+            .sType = VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR,
+            .connection = w->conn,
+            .window = w->win_id,
+        };
+        surf_res = dev->vk.CreateXcbSurfaceKHR(dev->instance, &sci, nullptr, &w->surface);
+    }
+    if (surf_res != VK_SUCCESS) {
         pthread_mutex_unlock(&dev->mu);
         blood_vk_window_destroy(dev_h, (uint64_t)(uintptr_t)w);
         return BLOOD_VK_ERR_CAPABILITY_UNSUPPORTED;
@@ -6066,7 +6689,24 @@ int32_t blood_vk_window_create(
     if (scaps.maxImageCount > 0u && img_cnt > scaps.maxImageCount) img_cnt = scaps.maxImageCount;
 
     VkExtent2D ext = { width, height };
-    if (scaps.currentExtent.width != UINT32_MAX) ext = scaps.currentExtent;
+    if (w->wsi == BLOOD_WSI_WAYLAND && w->wl_cfg_width > 0u && w->wl_cfg_height > 0u) {
+        ext.width = w->wl_cfg_width;
+        ext.height = w->wl_cfg_height;
+    }
+    if (scaps.currentExtent.width != UINT32_MAX && scaps.currentExtent.width > 0u && scaps.currentExtent.height > 0u) {
+        ext = scaps.currentExtent;
+    }
+
+    VkCompositeAlphaFlagBitsKHR comp_alpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    if ((scaps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) == 0u) {
+        if ((scaps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR) != 0u) {
+            comp_alpha = VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
+        } else if ((scaps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR) != 0u) {
+            comp_alpha = VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR;
+        } else if ((scaps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR) != 0u) {
+            comp_alpha = VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
+        }
+    }
 
     VkSwapchainCreateInfoKHR sw_ci = {
         .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
@@ -6079,7 +6719,7 @@ int32_t blood_vk_window_create(
         .imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
         .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
         .preTransform = scaps.currentTransform,
-        .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
+        .compositeAlpha = comp_alpha,
         .presentMode = VK_PRESENT_MODE_FIFO_KHR,
         .clipped = VK_TRUE,
     };
@@ -6134,8 +6774,41 @@ int32_t blood_vk_window_create(
 
 int32_t blood_vk_window_poll(uint64_t win_h) {
     BloodVkWindow *w = (BloodVkWindow *)(uintptr_t)win_h;
-    if (!w || !w->open || !w->conn) return 0;
+    if (!w || !w->open) return 0;
 
+    if (w->wsi == BLOOD_WSI_WAYLAND) {
+        if (!w->wl_display) return 0;
+        if (w->wl.display_dispatch_pending(w->wl_display) < 0) {
+            w->open = false;
+            return 0;
+        }
+        w->wl.display_flush(w->wl_display);
+        if (w->wl.display_prepare_read(w->wl_display) == 0) {
+            struct pollfd pfd = {
+                .fd = w->wl.display_get_fd(w->wl_display),
+                .events = POLLIN,
+                .revents = 0,
+            };
+            int pr = poll(&pfd, 1, 0);
+            if (pr > 0 && (pfd.revents & POLLIN) != 0) {
+                if (w->wl.display_read_events(w->wl_display) < 0) {
+                    w->open = false;
+                } else {
+                    if (w->wl.display_dispatch_pending(w->wl_display) < 0) w->open = false;
+                }
+            } else {
+                w->wl.display_cancel_read(w->wl_display);
+                if (pr > 0 && (pfd.revents & (POLLHUP | POLLERR)) != 0) {
+                    w->open = false;
+                }
+            }
+        } else {
+            if (w->wl.display_dispatch_pending(w->wl_display) < 0) w->open = false;
+        }
+        return w->open ? 1 : 0;
+    }
+
+    if (!w->conn) return 0;
     xcb_generic_event_t *ev = nullptr;
     while ((ev = w->xcb.poll_for_event(w->conn)) != nullptr) {
         uint8_t rt = ev->response_type & 0x7Fu;
@@ -6153,6 +6826,12 @@ int32_t blood_vk_window_poll(uint64_t win_h) {
         free(ev);
     }
     return w->open ? 1 : 0;
+}
+
+int32_t blood_vk_window_wsi_kind(uint64_t win_h) {
+    BloodVkWindow *w = (BloodVkWindow *)(uintptr_t)win_h;
+    if (!w) return 0;
+    return (int32_t)w->wsi;
 }
 
 int32_t blood_vk_window_present_texture(uint64_t dev_h, uint64_t win_h, uint64_t tex_h) {
@@ -6347,5 +7026,6 @@ void blood_vk_window_destroy(uint64_t dev_h, uint64_t win_h) {
         if (w->xcb.disconnect) w->xcb.disconnect(w->conn);
     }
     if (w->xcb_lib) dlclose(w->xcb_lib);
+    cleanup_wayland_window_handles(w);
     free(w);
 }

@@ -808,11 +808,13 @@ priv fn make_reduce_push24(addr: u64, len: u32, scale: f32) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move b)
 }
 
-priv fn make_bda_push16(addr: u64, count: u32, extra: u32) -> Vec<u8> {
-    let b = std.bytes.Bytes.with_capacity(16u64)
+priv fn make_ray_query_push24(addr: u64, count: u32, trigger_rq: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(24u64)
     b.push_u64_le(addr)
     b.push_u32_le(count)
-    b.push_u32_le(extra)
+    b.push_u32_le(0u32)
+    b.push_u32_le(count)
+    b.push_u32_le(trigger_rq)
     std.bytes.Bytes.into_vec(move b)
 }
 
@@ -931,10 +933,10 @@ priv fn run_extensions_enabled_pass(
 
         let rq_sh = gpu.Gpu.compile_shader(.Spirv, rq_spv)?
         defer gpu.Gpu.destroy_shader(move rq_sh)
-        let rq_pipe = gpu.vulkan.Control.create_ray_query_compute_pipeline(rq_sh, "main", 16u32)?
+        let rq_pipe = gpu.vulkan.Control.create_ray_query_compute_pipeline(rq_sh, "main", 24u32)?
         defer gpu.Gpu.destroy_compute_pipeline(move rq_pipe)
 
-        let pc = make_bda_push16(rq_buf.device_addr(), 16u32, 0u32)
+        let pc = make_ray_query_push24(rq_buf.device_addr(), 16u32, 0u32)
         dispatch_compute_sync(rq_pipe, pc.view_of())?
 
         let dst: Vec<u8> = Vec.filled<u8>(64u64, 0u8)
@@ -1083,15 +1085,26 @@ pub fn main() -> u8 {
             .Some(.TraceWorkgroup) => run_trace_mode(args, false)
             .Some(.ExtensionsCheck) => {
                 let _ = try { std.sys.Fs.make_dir_all(args.spv_dir)?; true } catch { std.sys.IoError { .. } => false }
-                let cs_spv_path = std.path.join(args.spv_dir, "cs_wg_reduce.spv")
-                let cs_rec = match compile_spirv_in_cwd(SpirvCompileSpec { blood_bin: args.blood_bin.clone(), cwd: "", entry_sym: "twin_04_tools.cs_wg_reduce", out_spv: cs_spv_path.clone(), trace_env: "" }) {
+                let cs_rec = match compile_spirv_in_cwd(SpirvCompileSpec { blood_bin: args.blood_bin.clone(), cwd: "", entry_sym: "twin_04_tools.cs_wg_reduce", out_spv: std.path.join(args.spv_dir, "cs_wg_reduce.spv"), trace_env: "" }) {
                     .Ok(r) => r
                     .Err((_, msg)) => { std.sys.Stdio.eprintln("extensions-check: compile cs_wg_reduce failed: ${msg}"); return 1u8 }
                 }
-                let mesh_spv = ext_spv_le_bytes(EXT_MESH_TRI_SPV)
-                let task_spv = ext_spv_le_bytes(EXT_TASK_TRI_SPV)
-                let frag_spv = ext_spv_le_bytes(EXT_MESH_FRAG_SPV)
-                let rq_spv = ext_spv_le_bytes(EXT_RAY_QUERY_COMP_SPV)
+                let task_rec = match compile_spirv_in_cwd(SpirvCompileSpec { blood_bin: args.blood_bin.clone(), cwd: "", entry_sym: "twin_04_tools.ts_tri", out_spv: std.path.join(args.spv_dir, "ts_tri.spv"), trace_env: "" }) {
+                    .Ok(r) => r
+                    .Err((_, msg)) => { std.sys.Stdio.eprintln("extensions-check: compile ts_tri failed: ${msg}"); return 1u8 }
+                }
+                let mesh_rec = match compile_spirv_in_cwd(SpirvCompileSpec { blood_bin: args.blood_bin.clone(), cwd: "", entry_sym: "twin_04_tools.ms_tri", out_spv: std.path.join(args.spv_dir, "ms_tri.spv"), trace_env: "" }) {
+                    .Ok(r) => r
+                    .Err((_, msg)) => { std.sys.Stdio.eprintln("extensions-check: compile ms_tri failed: ${msg}"); return 1u8 }
+                }
+                let frag_rec = match compile_spirv_in_cwd(SpirvCompileSpec { blood_bin: args.blood_bin.clone(), cwd: "", entry_sym: "twin_04_tools.fs_mesh_color", out_spv: std.path.join(args.spv_dir, "fs_mesh_color.spv"), trace_env: "" }) {
+                    .Ok(r) => r
+                    .Err((_, msg)) => { std.sys.Stdio.eprintln("extensions-check: compile fs_mesh_color failed: ${msg}"); return 1u8 }
+                }
+                let rq_rec = match compile_spirv_in_cwd(SpirvCompileSpec { blood_bin: args.blood_bin.clone(), cwd: "", entry_sym: "twin_04_tools.cs_ray_query", out_spv: std.path.join(args.spv_dir, "cs_ray_query.spv"), trace_env: "" }) {
+                    .Ok(r) => r
+                    .Err((_, msg)) => { std.sys.Stdio.eprintln("extensions-check: compile cs_ray_query failed: ${msg}"); return 1u8 }
+                }
 
                 let rep = ExtCheckReport {}
                 let cfg_on = gpu.vulkan.Config {
@@ -1104,7 +1117,7 @@ pub fn main() -> u8 {
                 }
                 let on_rc: Result<(), gpu.Error> = try {
                     provide { gpu.vulkan.Sys, gpu.vulkan.Gpu.Vulkan(cfg_on) } {
-                        run_extensions_enabled_pass(cs_rec.bytes.view_of(), mesh_spv.view_of(), task_spv.view_of(), frag_spv.view_of(), rq_spv.view_of(), mut rep)?
+                        run_extensions_enabled_pass(cs_rec.bytes.view_of(), mesh_rec.bytes.view_of(), task_rec.bytes.view_of(), frag_rec.bytes.view_of(), rq_rec.bytes.view_of(), mut rep)?
                         .Ok(())
                     }
                 } catch { e => .Err(e) }
@@ -1123,7 +1136,7 @@ pub fn main() -> u8 {
                 }
                 let off_rc: Result<(), gpu.Error> = try {
                     provide { gpu.vulkan.Sys, gpu.vulkan.Gpu.Vulkan(cfg_off) } {
-                        run_extensions_disabled_pass(cs_rec.bytes.view_of(), mesh_spv.view_of(), rq_spv.view_of(), mut rep)?
+                        run_extensions_disabled_pass(cs_rec.bytes.view_of(), mesh_rec.bytes.view_of(), rq_rec.bytes.view_of(), mut rep)?
                         .Ok(())
                     }
                 } catch { e => .Err(e) }
