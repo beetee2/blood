@@ -5914,7 +5914,7 @@ typedef struct BloodVkWindow {
     uint32_t          image_count;
     VkImage          *images;
     VkSemaphore       img_avail;
-    VkSemaphore       render_done;
+    VkSemaphore      *render_done_sems;
     VkCommandPool     present_pool;
 } BloodVkWindow;
 
@@ -6101,8 +6101,24 @@ int32_t blood_vk_window_create(
     dev->vk.GetSwapchainImagesKHR(dev->device, w->swapchain, &w->image_count, w->images);
 
     VkSemaphoreCreateInfo bin_sem_ci = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
-    dev->vk.CreateSemaphore(dev->device, &bin_sem_ci, nullptr, &w->img_avail);
-    dev->vk.CreateSemaphore(dev->device, &bin_sem_ci, nullptr, &w->render_done);
+    if (dev->vk.CreateSemaphore(dev->device, &bin_sem_ci, nullptr, &w->img_avail) != VK_SUCCESS) {
+        pthread_mutex_unlock(&dev->mu);
+        blood_vk_window_destroy(dev_h, (uint64_t)(uintptr_t)w);
+        return BLOOD_VK_ERR_OUT_OF_MEMORY;
+    }
+    w->render_done_sems = (VkSemaphore *)calloc(w->image_count, sizeof(VkSemaphore));
+    if (!w->render_done_sems) {
+        pthread_mutex_unlock(&dev->mu);
+        blood_vk_window_destroy(dev_h, (uint64_t)(uintptr_t)w);
+        return BLOOD_VK_ERR_OUT_OF_MEMORY;
+    }
+    for (uint32_t i = 0u; i < w->image_count; i++) {
+        if (dev->vk.CreateSemaphore(dev->device, &bin_sem_ci, nullptr, &w->render_done_sems[i]) != VK_SUCCESS) {
+            pthread_mutex_unlock(&dev->mu);
+            blood_vk_window_destroy(dev_h, (uint64_t)(uintptr_t)w);
+            return BLOOD_VK_ERR_OUT_OF_MEMORY;
+        }
+    }
 
     VkCommandPoolCreateInfo cp_ci = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
@@ -6248,10 +6264,11 @@ int32_t blood_vk_window_present_texture(uint64_t dev_h, uint64_t win_h, uint64_t
             .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
         },
     };
+    VkSemaphore render_done = w->render_done_sems[img_idx];
     VkSemaphoreSubmitInfo sigs[2] = {
         {
             .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-            .semaphore = w->render_done,
+            .semaphore = render_done,
             .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
         },
         {
@@ -6279,7 +6296,7 @@ int32_t blood_vk_window_present_texture(uint64_t dev_h, uint64_t win_h, uint64_t
         VkPresentInfoKHR pi = {
             .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
             .waitSemaphoreCount = 1u,
-            .pWaitSemaphores = &w->render_done,
+            .pWaitSemaphores = &render_done,
             .swapchainCount = 1u,
             .pSwapchains = &w->swapchain,
             .pImageIndices = &img_idx,
@@ -6308,7 +6325,13 @@ void blood_vk_window_destroy(uint64_t dev_h, uint64_t win_h) {
         dev->vk.DeviceWaitIdle(dev->device);
         if (w->present_pool != VK_NULL_HANDLE) dev->vk.DestroyCommandPool(dev->device, w->present_pool, nullptr);
         if (w->img_avail != VK_NULL_HANDLE) dev->vk.DestroySemaphore(dev->device, w->img_avail, nullptr);
-        if (w->render_done != VK_NULL_HANDLE) dev->vk.DestroySemaphore(dev->device, w->render_done, nullptr);
+        if (w->render_done_sems) {
+            for (uint32_t i = 0u; i < w->image_count; i++) {
+                if (w->render_done_sems[i] != VK_NULL_HANDLE) {
+                    dev->vk.DestroySemaphore(dev->device, w->render_done_sems[i], nullptr);
+                }
+            }
+        }
         if (w->swapchain != VK_NULL_HANDLE && dev->vk.DestroySwapchainKHR) {
             dev->vk.DestroySwapchainKHR(dev->device, w->swapchain, nullptr);
         }
@@ -6317,6 +6340,7 @@ void blood_vk_window_destroy(uint64_t dev_h, uint64_t win_h) {
         }
         pthread_mutex_unlock(&dev->mu);
     }
+    free(w->render_done_sems);
     free(w->images);
     if (w->conn) {
         if (w->win_id && w->xcb.destroy_window) w->xcb.destroy_window(w->conn, w->win_id);
