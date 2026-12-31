@@ -269,9 +269,10 @@ priv fn print_item_with(d: blood.Def, p: blood.Presentation, mut o: Out) fails {
             put(mut o, "${context_text(blood.ContextWord.Trait)} $name"); item_generics(d, p, type_params, 0, mut o)?; item_sigs(d, p, ops, type_params.len(), 255u8, mut o)?
         },
         blood.DefKind.Fn { func } => item_fn(d, p, name, func, 0, 0, 0, mut o)?,
-        blood.DefKind.Const { ty, value, budget, export_name, .. } => {
+        blood.DefKind.Const { ty, value, budget, export_name, spec_const, .. } => {
             put_budget(budget, mut o)
             if export_name is Option.Some(ename) { put_str_attr("export", ename, mut o) }
+            if spec_const is Option.Some(sid) { put_word_attr("spec_const", "$sid", mut o) }
             put(mut o, "${keyword_text(blood.Keyword.Const)} $name${punct_text(blood.Punct.Colon)} "); print_type(d, p, ty, mut o)?; put(mut o, " ${punct_text(blood.Punct.Assign)} "); print_expr(d, p, value, mut o)?; put(mut o, punct_text(blood.Punct.Semi))
         },
         blood.DefKind.Test { params, body, meta, guard, hooks } => {

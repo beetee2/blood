@@ -31,6 +31,22 @@ pub service Gpu {
     fn create_sampler(desc: SamplerDesc) -> Sampler fails { Error }
     fn destroy_sampler(move s: Sampler)
 
+    /// Builds a hardware ray-tracing BLAS from triangle geometry (requires `Capability.RayQuery`;
+    /// fails closed with `Error.CapabilityUnsupported` when absent).
+    fn build_blas(desc: BlasTriangleDesc) -> Blas fails { Error }
+    /// Refits an updatable BLAS (`allow_update: true`) in place with matching triangle count.
+    fn refit_blas(mut b: Blas, desc: BlasTriangleDesc) fails { Error }
+    /// Consumes and destroys a BLAS handle.
+    fn destroy_blas(move b: Blas)
+
+    /// Builds a hardware ray-tracing TLAS over `instances` and registers its bindless `TlasId`
+    /// slot (requires `Capability.RayQuery`; fails closed with `Error.CapabilityUnsupported`).
+    fn build_tlas(instances: [TlasInstance], allow_update: bool) -> Tlas fails { Error }
+    /// Refits an updatable TLAS (`allow_update: true`) in place with updated transforms/instances.
+    fn refit_tlas(mut t: Tlas, instances: [TlasInstance]) fails { Error }
+    /// Consumes and destroys a TLAS handle and frees its bindless slot.
+    fn destroy_tlas(move t: Tlas)
+
     fn compile_shader(format: ShaderFormat, bytes: [u8]) -> Shader fails { Error }
     fn destroy_shader(move s: Shader)
 

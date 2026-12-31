@@ -30,6 +30,8 @@ pub service SimGpuTape {
     fn live_buffers() -> u64
     fn live_textures() -> u64
     fn live_samplers() -> u64
+    fn live_blases() -> u64
+    fn live_tlases() -> u64
     fn live_shaders() -> u64
     fn live_pipelines() -> u64
     fn live_encoders() -> u64
@@ -116,6 +118,8 @@ pub layer Gpu.Sim(): Gpu, SimGpuTape {
     fn live_buffers() -> u64 { std.sync.Shared.with_mutex<SimState, u64>(store, { (mut st: SimState) -> u64 => st.buffers.len() }) }
     fn live_textures() -> u64 { std.sync.Shared.with_mutex<SimState, u64>(store, { (mut st: SimState) -> u64 => st.textures.len() }) }
     fn live_samplers() -> u64 { std.sync.Shared.with_mutex<SimState, u64>(store, { (mut st: SimState) -> u64 => st.samplers.len() }) }
+    fn live_blases() -> u64 { std.sync.Shared.with_mutex<SimState, u64>(store, { (mut st: SimState) -> u64 => st.blases.len() }) }
+    fn live_tlases() -> u64 { std.sync.Shared.with_mutex<SimState, u64>(store, { (mut st: SimState) -> u64 => st.tlases.len() }) }
     fn live_shaders() -> u64 { std.sync.Shared.with_mutex<SimState, u64>(store, { (mut st: SimState) -> u64 => st.shaders.len() }) }
     fn live_pipelines() -> u64 { std.sync.Shared.with_mutex<SimState, u64>(store, { (mut st: SimState) -> u64 => st.compute_pipes.len() + st.render_pipes.len() }) }
     fn live_encoders() -> u64 { std.sync.Shared.with_mutex<SimState, u64>(store, { (mut st: SimState) -> u64 => st.encoders.len() }) }
@@ -173,6 +177,90 @@ pub layer Gpu.Sim(): Gpu, SimGpuTape {
         let ok = std.sync.Shared.with_mutex<SimState, bool>(store, { (mut st: SimState) -> bool =>
             if !sim_owns(issuer, raw, st.issuer) { return false }
             if sim_remove_obj_idx(mut st.samplers, mut st.sampler_index, raw) { st.ops.push(.DestroySampler { id: raw }) }
+            true
+        })
+        sim_require_owner(ok)
+    }
+
+    fn build_blas(desc: BlasTriangleDesc) -> Blas fails { Error } {
+        desc.validate()?
+        let tri_count = if desc.index_count > 0u32 { desc.index_count / 3u32 } else { desc.vertex_count / 3u32 }
+        let (issuer, raw, device_addr) = sim_unwrap<(u64, u64, u64)>(move std.sync.Shared.with_mutex<SimState, Result<(u64, u64, u64), Error>>(store, { (mut st: SimState) -> Result<(u64, u64, u64), Error> =>
+            if st.lost { return .Err(.DeviceLost) }
+            if !st.caps.ray_query { return .Err(.CapabilityUnsupported) }
+            let .Some(id) = sim_alloc_id(mut st) else { return .Err(.OutOfMemory) }
+            let .Some(addr) = sim_alloc_bda(mut st, 256u64) else { return .Err(.OutOfMemory) }
+            sim_store_indexed(mut st.blases, mut st.blas_index, SimBlas {
+                id, device_gen: st.device_gen, device_addr: addr, triangle_count: tri_count, allow_update: desc.allow_update,
+            })
+            st.ops.push(.BuildBlas { id, triangles: tri_count })
+            .Ok((st.issuer, id, addr))
+        }))?
+        Blas { issuer, raw, device_addr, triangle_count: tri_count, allow_update: desc.allow_update }
+    }
+    fn refit_blas(mut b: Blas, desc: BlasTriangleDesc) fails { Error } {
+        desc.validate()?
+        let tri_count = if desc.index_count > 0u32 { desc.index_count / 3u32 } else { desc.vertex_count / 3u32 }
+        sim_unwrap<()>(move std.sync.Shared.with_mutex<SimState, Result<(), Error>>(store, { (mut st: SimState) -> Result<(), Error> =>
+            if st.lost { return .Err(.DeviceLost) }
+            if !st.caps.ray_query { return .Err(.CapabilityUnsupported) }
+            if !sim_owns(b.issuer, b.raw, st.issuer) { return .Err(.InvalidHandle) }
+            let .Some(bi) = sim_find_blas(st, b.raw) else { return .Err(.InvalidHandle) }
+            if !st.blases[bi].allow_update { return .Err(.InvalidUsage) }
+            if st.blases[bi].triangle_count != tri_count { return .Err(.InvalidDesc) }
+            st.ops.push(.RefitBlas { id: b.raw, triangles: tri_count })
+            .Ok(())
+        }))?
+    }
+    fn destroy_blas(move b: Blas) {
+        let Blas { issuer, raw, .. } = move b
+        let ok = std.sync.Shared.with_mutex<SimState, bool>(store, { (mut st: SimState) -> bool =>
+            if !sim_owns(issuer, raw, st.issuer) { return false }
+            if sim_remove_blas(mut st, raw) { st.ops.push(.DestroyBlas { id: raw }) }
+            true
+        })
+        sim_require_owner(ok)
+    }
+
+    fn build_tlas(instances: [TlasInstance], allow_update: bool) -> Tlas fails { Error } {
+        for inst in instances { inst.validate()? }
+        let inst_count = instances.len().to_u32()
+        let (issuer, raw, device_addr, slot) = sim_unwrap<(u64, u64, u64, u32)>(move std.sync.Shared.with_mutex<SimState, Result<(u64, u64, u64, u32), Error>>(store, { (mut st: SimState) -> Result<(u64, u64, u64, u32), Error> =>
+            if st.lost { return .Err(.DeviceLost) }
+            if !st.caps.ray_query { return .Err(.CapabilityUnsupported) }
+            if st.next_tlas_slot >= 64u32 { return .Err(.OutOfMemory) }
+            let .Some(id) = sim_alloc_id(mut st) else { return .Err(.OutOfMemory) }
+            let .Some(addr) = sim_alloc_bda(mut st, 256u64) else { return .Err(.OutOfMemory) }
+            let s = st.next_tlas_slot
+            st.next_tlas_slot = s + 1u32
+            sim_store_indexed(mut st.tlases, mut st.tlas_index, SimTlas {
+                id, device_gen: st.device_gen, device_addr: addr, slot: s, max_instances: inst_count, allow_update,
+            })
+            st.ops.push(.BuildTlas { id, slot: s, instances: inst_count })
+            .Ok((st.issuer, id, addr, s))
+        }))?
+        Tlas { issuer, raw, device_addr, slot, instance_count: inst_count, allow_update }
+    }
+    fn refit_tlas(mut t: Tlas, instances: [TlasInstance]) fails { Error } {
+        for inst in instances { inst.validate()? }
+        let inst_count = instances.len().to_u32()
+        sim_unwrap<()>(move std.sync.Shared.with_mutex<SimState, Result<(), Error>>(store, { (mut st: SimState) -> Result<(), Error> =>
+            if st.lost { return .Err(.DeviceLost) }
+            if !st.caps.ray_query { return .Err(.CapabilityUnsupported) }
+            if !sim_owns(t.issuer, t.raw, st.issuer) { return .Err(.InvalidHandle) }
+            let .Some(ti) = sim_find_tlas(st, t.raw) else { return .Err(.InvalidHandle) }
+            if !st.tlases[ti].allow_update { return .Err(.InvalidUsage) }
+            if inst_count != st.tlases[ti].max_instances { return .Err(.InvalidDesc) }
+            st.ops.push(.RefitTlas { id: t.raw, instances: inst_count })
+            .Ok(())
+        }))?
+        t.instance_count = inst_count
+    }
+    fn destroy_tlas(move t: Tlas) {
+        let Tlas { issuer, raw, .. } = move t
+        let ok = std.sync.Shared.with_mutex<SimState, bool>(store, { (mut st: SimState) -> bool =>
+            if !sim_owns(issuer, raw, st.issuer) { return false }
+            if sim_remove_tlas(mut st, raw) { st.ops.push(.DestroyTlas { id: raw }) }
             true
         })
         sim_require_owner(ok)

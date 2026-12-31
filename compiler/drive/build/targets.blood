@@ -367,6 +367,15 @@ priv fn qv2_decode_session_member(mut cs: blood.query.QuerySession, id: blood_co
     (member, def)
 }
 
+/// Returns the `@spec_const(ID)` SPIR-V specialization ID on a `const` definition, if declared.
+pub fn qv2_const_spec_id(mut cs: blood.query.QuerySession, id: blood_core.DefId) -> Option<u32> needs { std.sys.Fs } {
+    let .Some((_, def)) = (try qv2_decode_session_member(mut cs, id)).ok() else { return .None }
+    match def.kind {
+        blood.DefKind.Const { spec_const, .. } => spec_const
+        _ => .None
+    }
+}
+
 /// One export's C symbol and the source parameter names a `--emit-header` build prints.
 pub fn qv2_export_params(mut cs: blood.query.QuerySession, exports: Vec<blood_core.DefId>) -> Map<str, Vec<str>> needs { std.sys.Fs } {
     let out = Map.new<str, Vec<str>>()

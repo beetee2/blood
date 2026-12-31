@@ -1,0 +1,108 @@
+/// NEON VORTEX — GPU-Side Automated Gameplay Invariant Verifier (`cs_check_invariants`).
+///
+/// Runs across all `W` parallel simulated worlds in < 0.01 ms after a headless rollout and
+/// verifies mathematical & gameplay invariants directly on VRAM state:
+///   bit 0 (0x01): schema version mismatch
+///   bit 1 (0x02): NaN or out-of-bounds player position
+///   bit 2 (0x04): NaN or runaway player velocity
+///   bit 3 (0x08): HP exceeded max (> 5)
+///   bit 4 (0x10): Combo out of legal bounds (0 or > 16)
+///   bit 5 (0x20): Enemy out-of-bounds or NaN position
+///   bit 6 (0x40): Alive enemy count mismatch vs metadata table
+///   bit 7 (0x80): Alive bullet count mismatch vs metadata table
+namespace neon_vortex
+
+priv fn is_bad_f32(x: f32, limit: f32) -> bool {
+    !(x >= -limit && x <= limit)
+}
+
+@compute(1, 1, 1)
+pub fn cs_check_invariants(push: SimPush, @builtin(global_id) gid: [u32; 3]) {
+    let wid = gid[0]
+    if wid < push.world_count {
+        let fb = wid * WORLD_F32_STRIDE
+        let ub = wid * WORLD_U32_STRIDE
+        let sf = push.state_f32.as_slice()
+        let su = push.state_u32.as_slice()
+
+        let fail_mask: u32 = 0u32
+
+        let schema = read_u(su, ub + U_SCHEMA)
+        if schema != SCHEMA_VERSION { fail_mask = fail_mask | 0x01u32 }
+
+        let hw = read_f(sf, fb + F_ARENA_HW)
+        let hh = read_f(sf, fb + F_ARENA_HH)
+        let px = read_f(sf, fb + F_PX)
+        let py = read_f(sf, fb + F_PY)
+        if is_bad_f32(px, hw + 0.01f32) || is_bad_f32(py, hh + 0.01f32) {
+            fail_mask = fail_mask | 0x02u32
+        }
+
+        let vx = read_f(sf, fb + F_VX)
+        let vy = read_f(sf, fb + F_VY)
+        if is_bad_f32(vx, 5.0f32) || is_bad_f32(vy, 5.0f32) {
+            fail_mask = fail_mask | 0x04u32
+        }
+
+        let hp = read_u(su, ub + U_HP)
+        if hp > 5u32 { fail_mask = fail_mask | 0x08u32 }
+
+        let combo = read_u(su, ub + U_COMBO)
+        if combo == 0u32 || combo > 16u32 { fail_mask = fail_mask | 0x10u32 }
+
+        let counted_enemies: u32 = 0u32
+        let ei: u32 = 0u32
+        while ei < MAX_ENEMIES {
+            if read_u(su, ub + U_ENEMY_META + ei) != 0u32 {
+                counted_enemies += 1u32
+                let eb = fb + F_ENEMIES + ei * 4u32
+                let ex = read_f(sf, eb + 0u32)
+                let ey = read_f(sf, eb + 1u32)
+                if is_bad_f32(ex, hw + 0.05f32) || is_bad_f32(ey, hh + 0.05f32) {
+                    fail_mask = fail_mask | 0x20u32
+                }
+            }
+            ei += 1u32
+        }
+        if counted_enemies != read_u(su, ub + U_ALIVE_ENEMIES) {
+            fail_mask = fail_mask | 0x40u32
+        }
+
+        let counted_bullets = count_active_bullets(su, ub)
+        if counted_bullets != read_u(su, ub + U_ALIVE_BULLETS) {
+            fail_mask = fail_mask | 0x80u32
+        }
+
+        store_u(push.state_u32, ub + U_INV_MASK, fail_mask)
+
+        // Aggregate telemetry across all worlds into `stats_u32`
+        if fail_mask != 0u32 {
+            let prev = gpu_atomic_add_u32(push.stats_u32, S_FAIL_WORLDS, 1u32)
+            if prev == 0u32 {
+                store_u(push.stats_u32, S_FIRST_FAIL_WORLD, wid)
+            }
+            let _ = gpu_atomic_max_u32(push.stats_u32, S_FAIL_MASK_OR, fail_mask)
+        }
+
+        let game_over = read_u(su, ub + U_GAME_OVER)
+        if game_over == 0u32 {
+            let _ = gpu_atomic_add_u32(push.stats_u32, S_WORLDS_ALIVE, 1u32)
+        }
+
+        let score = read_u(su, ub + U_SCORE)
+        let kills = read_u(su, ub + U_KILLS)
+        let wave = read_u(su, ub + U_WAVE)
+        let shots = read_u(su, ub + U_SHOTS)
+        let dashes = read_u(su, ub + U_DASHES)
+        let orbs = read_u(su, ub + U_ORBS_TAKEN)
+
+        let _ = gpu_atomic_add_u32(push.stats_u32, S_TOTAL_SCORE, score)
+        let _ = gpu_atomic_add_u32(push.stats_u32, S_TOTAL_KILLS, kills)
+        let _ = gpu_atomic_max_u32(push.stats_u32, S_MAX_SCORE, score)
+        let _ = gpu_atomic_max_u32(push.stats_u32, S_MAX_KILLS, kills)
+        let _ = gpu_atomic_max_u32(push.stats_u32, S_MAX_WAVE, wave)
+        let _ = gpu_atomic_add_u32(push.stats_u32, S_TOTAL_SHOTS, shots)
+        let _ = gpu_atomic_add_u32(push.stats_u32, S_TOTAL_DASHES, dashes)
+        let _ = gpu_atomic_add_u32(push.stats_u32, S_TOTAL_ORBS, orbs)
+    }
+}

@@ -918,6 +918,21 @@ priv fn run_hot_reload_suite(prefer_software: bool) needs { Sys, std.sys.Clock, 
         assert !cev_bad.ok && cev_bad.generation == 2u64 && hot_c.generation() == 2u64
         assert std.text.contains(cev_bad.to_json(), "\"schema_version\":1")
 
+        // Deferred fence-safe PSO retirement on HotRenderPipeline & HotComputePipeline
+        let rf_enc = gpu.Gpu.begin_encoder(.Graphics)?
+        let rf_cmd = gpu.Gpu.finish(move rf_enc)?
+        let rf_fence = gpu.Gpu.submit(move rf_cmd, [])?
+        let ev_def_r = hot.try_reload_deferred(vs_bytes.view_of(), red_bytes.view_of(), 88u64, rf_fence)
+        assert ev_def_r.ok && ev_def_r.generation == 3u64 && hot.retired_count() == 1u64
+        let ev_def_c = hot_c.try_reload_deferred(c1_bytes.view_of(), 77u64, rf_fence)
+        assert ev_def_c.ok && ev_def_c.generation == 3u64 && hot_c.retired_count() == 1u64
+        gpu.Gpu.wait_fence(rf_fence)?
+        assert hot.collect_retired() == 1u64 && hot.retired_count() == 0u64
+        assert hot_c.collect_retired() == 1u64 && hot_c.retired_count() == 0u64
+
+        // Restoring V2 compute + verifying execution still works after deferred retirement
+        let _ = hot_c.try_reload_timed(c2_bytes.view_of(), 50u64)
+
         ext_dispatch_hot_compute(hot_c, cpc.view_of())?
         let out3: Vec<u8> = Vec.filled<u8>(64u64, 0u8)
         let _ = gpu.Gpu.read_buffer(cbuf, 0u64, mut out3.view_of_mut())?

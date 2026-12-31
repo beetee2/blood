@@ -54,6 +54,7 @@ pub enum ResourceHandleKind {
     SamplerId
     Slice
     MutSlice
+    TlasId
 }
 
 /// One field of a `SpirvType.Struct`.
@@ -88,6 +89,7 @@ pub enum SpirvType {
     Sampler
     CombinedImageSampler { image_ty: u32 }
     RayQueryKHR
+    AccelerationStructureKHR
 }
 
 /// Source debug location for `OpLine` and deterministic fault-site tables.
@@ -141,6 +143,15 @@ pub enum SpirvInstKind {
     ConstF16 { bits: u32 }
     ConstF32 { bits: u32 }
     ConstComposite { elems: Vec<u32> }
+
+    // Specialization constants (`OpSpecConstant*` + `OpDecorate SpecId`)
+    SpecConstBool { spec_id: u32, value: bool }
+    SpecConstI32 { spec_id: u32, value: i32 }
+    SpecConstU32 { spec_id: u32, value: u32 }
+    SpecConstI64 { spec_id: u32, value: i64 }
+    SpecConstU64 { spec_id: u32, value: u64 }
+    SpecConstF16 { spec_id: u32, bits: u32 }
+    SpecConstF32 { spec_id: u32, bits: u32 }
 
     // Integer & floating arithmetic
     IAdd { lhs: u32, rhs: u32 }
@@ -234,6 +245,10 @@ pub enum SpirvInstKind {
     AtomicIAdd { ptr: u32, val: u32 }
     AtomicUMin { ptr: u32, val: u32 }
     AtomicUMax { ptr: u32, val: u32 }
+    AtomicExchange { ptr: u32, val: u32 }
+    AtomicCompareExchange { ptr: u32, expected: u32, desired: u32 }
+    AtomicAnd { ptr: u32, val: u32 }
+    AtomicOr { ptr: u32, val: u32 }
     AtomicLoad { ptr: u32 }
     AtomicStore { ptr: u32, val: u32 }
 
@@ -259,9 +274,23 @@ pub enum SpirvInstKind {
 
     // Mesh shaders (`SPV_EXT_mesh_shader`) & ray queries (`SPV_KHR_ray_query`)
     SetMeshOutputsEXT { vert_count: u32, prim_count: u32 }
+    RayQueryInitialize {
+        rq_ptr: u32
+        accel: u32
+        ray_flags: u32
+        cull_mask: u32
+        origin: u32
+        t_min: u32
+        dir: u32
+        t_max: u32
+    }
     RayQueryTerminate { rq_ptr: u32 }
     RayQueryProceed { rq_ptr: u32 }
     RayQueryGetIntersectionType { rq_ptr: u32, kind: u32 }
+    RayQueryGetIntersectionT { rq_ptr: u32, kind: u32 }
+    RayQueryGetIntersectionInstanceId { rq_ptr: u32, kind: u32 }
+    RayQueryGetIntersectionPrimitiveIndex { rq_ptr: u32, kind: u32 }
+    RayQueryGetIntersectionBarycentrics { rq_ptr: u32, kind: u32 }
 }
 
 /// One SSA instruction. Void-producing ops (`Store`, `ImageWrite`, `AtomicStore`, `SliceBoundsCheck`, `ControlBarrier`) use `id == 0`.
@@ -337,6 +366,7 @@ pub struct SpirvModule {
     pub bindless_tex_var: Option<u32> = Option<u32>.None
     pub bindless_storage_var: Option<u32> = Option<u32>.None
     pub bindless_sampler_var: Option<u32> = Option<u32>.None
+    pub bindless_tlas_var: Option<u32> = Option<u32>.None
 }
 
 /// Construct an empty `SpirvModule`.
@@ -379,6 +409,7 @@ priv fn spirv_type_same(a: SpirvType, b: SpirvType) -> bool {
         (SpirvType.Sampler, SpirvType.Sampler) => true
         (SpirvType.CombinedImageSampler { image_ty: i1 }, SpirvType.CombinedImageSampler { image_ty: i2 }) => i1 == i2
         (SpirvType.RayQueryKHR, SpirvType.RayQueryKHR) => true
+        (SpirvType.AccelerationStructureKHR, SpirvType.AccelerationStructureKHR) => true
         _ => false
     }
 }
@@ -452,6 +483,21 @@ pub fn SpirvModule.ensure_bindless_samplers(mut m: SpirvModule) -> u32 {
     var_id
 }
 
+/// Ensure global bindless TLAS acceleration-structure array (`set = 0, binding = 3`, 64 slots) exists and return its variable ID.
+pub fn SpirvModule.ensure_bindless_tlas(mut m: SpirvModule) -> u32 {
+    if m.bindless_tlas_var is Option.Some(id) { return id }
+    let as_ty = m.intern_type(SpirvType.AccelerationStructureKHR)
+    let arr_ty = m.intern_type(SpirvType.Array { elem: as_ty, len: 64u32, stride: 0u32 })
+    let ptr_ty = m.ty_ptr(SpirvStorageClass.UniformConstant, arr_ty)
+    let var_id = m.fresh_id()
+    m.globals.push(SpirvGlobalVar {
+        id: var_id, ptr_ty, storage: SpirvStorageClass.UniformConstant,
+        name: "__blood_tlas", set: Option.Some(0u32), binding: Option.Some(3u32),
+    })
+    m.bindless_tlas_var = Option.Some(var_id)
+    var_id
+}
+
 /// Add a `Workgroup` shared-memory fixed array global variable (`[elem_ty; len]`) and return `(var_id, array_ty, ptr_ty)`.
 pub fn SpirvModule.add_workgroup_array(mut m: SpirvModule, name: str, elem_ty: u32, len: u32) -> (u32, u32, u32) {
     let arr_ty = m.intern_type(SpirvType.Array { elem: elem_ty, len, stride: 0u32 })
@@ -488,7 +534,9 @@ pub fn inst_reads(kind: SpirvInstKind) -> Vec<u32> {
     match kind {
         SpirvInstKind.ConstBool { .. } | SpirvInstKind.ConstI32 { .. } | SpirvInstKind.ConstU32 { .. }
         | SpirvInstKind.ConstI64 { .. } | SpirvInstKind.ConstU64 { .. } | SpirvInstKind.ConstF16 { .. }
-        | SpirvInstKind.ConstF32 { .. } | SpirvInstKind.Variable { .. } => []
+        | SpirvInstKind.ConstF32 { .. } | SpirvInstKind.SpecConstBool { .. } | SpirvInstKind.SpecConstI32 { .. }
+        | SpirvInstKind.SpecConstU32 { .. } | SpirvInstKind.SpecConstI64 { .. } | SpirvInstKind.SpecConstU64 { .. }
+        | SpirvInstKind.SpecConstF16 { .. } | SpirvInstKind.SpecConstF32 { .. } | SpirvInstKind.Variable { .. } => []
         SpirvInstKind.ConstComposite { elems } | SpirvInstKind.CompositeConstruct { elems } => elems.clone()
         SpirvInstKind.IAdd { lhs, rhs } | SpirvInstKind.ISub { lhs, rhs } | SpirvInstKind.IMul { lhs, rhs }
         | SpirvInstKind.SDiv { lhs, rhs } | SpirvInstKind.UDiv { lhs, rhs } | SpirvInstKind.SMod { lhs, rhs }
@@ -518,7 +566,9 @@ pub fn inst_reads(kind: SpirvInstKind) -> Vec<u32> {
         SpirvInstKind.ConvertPtrToU { ptr } | SpirvInstKind.Load { ptr, .. } | SpirvInstKind.AtomicLoad { ptr } => [ptr]
         SpirvInstKind.Store { ptr, val, .. } | SpirvInstKind.AtomicIAdd { ptr, val }
         | SpirvInstKind.AtomicUMin { ptr, val } | SpirvInstKind.AtomicUMax { ptr, val }
-        | SpirvInstKind.AtomicStore { ptr, val } => [ptr, val]
+        | SpirvInstKind.AtomicExchange { ptr, val } | SpirvInstKind.AtomicAnd { ptr, val }
+        | SpirvInstKind.AtomicOr { ptr, val } | SpirvInstKind.AtomicStore { ptr, val } => [ptr, val]
+        SpirvInstKind.AtomicCompareExchange { ptr, expected, desired } => [ptr, expected, desired]
         SpirvInstKind.Select { cond, true_val, false_val } => [cond, true_val, false_val]
         SpirvInstKind.CompositeExtract { composite, .. } => [composite]
         SpirvInstKind.CompositeInsert { elem, composite, .. } => [elem, composite]
@@ -546,8 +596,15 @@ pub fn inst_reads(kind: SpirvInstKind) -> Vec<u32> {
         SpirvInstKind.GroupNonUniformFAdd { val } | SpirvInstKind.GroupNonUniformIAdd { val } => [val]
         SpirvInstKind.ControlBarrier { .. } | SpirvInstKind.GroupNonUniformElect => []
         SpirvInstKind.SetMeshOutputsEXT { vert_count, prim_count } => [vert_count, prim_count]
+        SpirvInstKind.RayQueryInitialize { rq_ptr, accel, ray_flags, cull_mask, origin, t_min, dir, t_max } => {
+            [rq_ptr, accel, ray_flags, cull_mask, origin, t_min, dir, t_max]
+        }
         SpirvInstKind.RayQueryTerminate { rq_ptr } | SpirvInstKind.RayQueryProceed { rq_ptr }
-        | SpirvInstKind.RayQueryGetIntersectionType { rq_ptr, .. } => [rq_ptr]
+        | SpirvInstKind.RayQueryGetIntersectionType { rq_ptr, .. }
+        | SpirvInstKind.RayQueryGetIntersectionT { rq_ptr, .. }
+        | SpirvInstKind.RayQueryGetIntersectionInstanceId { rq_ptr, .. }
+        | SpirvInstKind.RayQueryGetIntersectionPrimitiveIndex { rq_ptr, .. }
+        | SpirvInstKind.RayQueryGetIntersectionBarycentrics { rq_ptr, .. } => [rq_ptr]
     }
 }
 

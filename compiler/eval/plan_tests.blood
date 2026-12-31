@@ -689,7 +689,7 @@ test "generate_items lowers Item.Const with str, integer, and byte-array values 
     assert items[4].kind == blood.OutKind.Impl && items[4].name == "Default_for_TodoPatch"
 
     let proto_def = items[1].done.written.def
-    let blood.DefKind.Const { origin, ty, value, budget, export_name } = proto_def.kind else { fail Gap { what: "expected const" } }
+    let blood.DefKind.Const { origin, ty, value, budget, export_name, .. } = proto_def.kind else { fail Gap { what: "expected const" } }
     assert origin == plan_item_origin(fx.target, fx.patch, 1)
     assert proto_def.types[ty.id] is std.meta.TyNode.Str
     let std.meta.ExprNode.Lit { lit } = proto_def.exprs[value.id] else { fail Gap { what: "expected const literal" } }

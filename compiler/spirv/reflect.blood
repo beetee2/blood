@@ -83,7 +83,8 @@ pub fn scalar_type_size_align(m: SpirvModule, ty_id: u32) -> (u32, u32) {
             _ => (0u32, 1u32)
         }
         SpirvType.RuntimeArray { .. } | SpirvType.SampledImage2D { .. } | SpirvType.StorageImage2D { .. }
-        | SpirvType.Sampler | SpirvType.CombinedImageSampler { .. } | SpirvType.RayQueryKHR => (0u32, 1u32)
+        | SpirvType.Sampler | SpirvType.CombinedImageSampler { .. } | SpirvType.RayQueryKHR
+        | SpirvType.AccelerationStructureKHR => (0u32, 1u32)
     }
 }
 
@@ -171,6 +172,7 @@ pub fn handle_kind_name(k: ResourceHandleKind) -> str {
         ResourceHandleKind.SamplerId => "SamplerId"
         ResourceHandleKind.Slice => "Slice"
         ResourceHandleKind.MutSlice => "MutSlice"
+        ResourceHandleKind.TlasId => "TlasId"
     }
 }
 
@@ -210,8 +212,8 @@ pub fn extract_access_summary(m: SpirvModule, entry_idx: u64) -> ShaderAccessSum
         }
     }
 
-    // Propagate push-field origin through AccessChain / Load / CompositeExtract / IAdd / ConvertUToPtr / CopyObject / local Store.
-    for _pass in 0u64..4u64 {
+    // Propagate push-field origin through AccessChain / Load / CompositeExtract / CompositeConstruct / FunctionCall / IAdd / ConvertUToPtr / CopyObject / local Store.
+    for _pass in 0u64..6u64 {
         for f in m.funcs {
             for blk in f.blocks {
                 for inst in blk.insts {
@@ -239,6 +241,27 @@ pub fn extract_access_summary(m: SpirvModule, entry_idx: u64) -> ShaderAccessSum
                         SpirvInstKind.CompositeExtract { composite, .. } => {
                             if id_field.lookup(composite) is Option.Some(fi) { id_field.insert(inst.id, fi) }
                         }
+                        SpirvInstKind.CompositeConstruct { elems } => {
+                            if elems.len() > 0u64 {
+                                if id_field.lookup(elems[0]) is Option.Some(fi) {
+                                    id_field.insert(inst.id, fi)
+                                }
+                            }
+                        }
+                        SpirvInstKind.FunctionCall { callee, args } => {
+                            for cf in m.funcs {
+                                if cf.id == callee {
+                                    for ai in 0u64..args.len() {
+                                        if ai < cf.params.len() {
+                                            if id_field.lookup(args[ai]) is Option.Some(fi) {
+                                                id_field.insert(cf.params[ai].0, fi)
+                                            }
+                                        }
+                                    }
+                                    break
+                                }
+                            }
+                        }
                         SpirvInstKind.ConvertUToPtr { addr } => {
                             if id_field.lookup(addr) is Option.Some(fi) { id_field.insert(inst.id, fi) }
                         }
@@ -259,7 +282,9 @@ pub fn extract_access_summary(m: SpirvModule, entry_idx: u64) -> ShaderAccessSum
                             }
                         }
                         SpirvInstKind.AtomicIAdd { ptr, .. } | SpirvInstKind.AtomicUMin { ptr, .. }
-                        | SpirvInstKind.AtomicUMax { ptr, .. } | SpirvInstKind.AtomicStore { ptr, .. } => {
+                        | SpirvInstKind.AtomicUMax { ptr, .. } | SpirvInstKind.AtomicExchange { ptr, .. }
+                        | SpirvInstKind.AtomicCompareExchange { ptr, .. } | SpirvInstKind.AtomicAnd { ptr, .. }
+                        | SpirvInstKind.AtomicOr { ptr, .. } | SpirvInstKind.AtomicStore { ptr, .. } => {
                             if id_field.lookup(ptr) is Option.Some(fi) {
                                 let prev = field_flags.lookup(fi) ?? 0u32
                                 field_flags.insert(fi, prev | ACCESS_READ | ACCESS_WRITE | ACCESS_ATOMIC)
@@ -294,6 +319,12 @@ pub fn extract_access_summary(m: SpirvModule, entry_idx: u64) -> ShaderAccessSum
                                 field_flags.insert(fi, prev | ACCESS_WRITE)
                             }
                         }
+                        SpirvInstKind.RayQueryInitialize { accel, .. } => {
+                            if id_field.lookup(accel) is Option.Some(fi) {
+                                let prev = field_flags.lookup(fi) ?? 0u32
+                                field_flags.insert(fi, prev | ACCESS_READ)
+                            }
+                        }
                         _ => ()
                     }
                     // Also track bindless descriptor array indexing from a push-field handle ID.
@@ -301,6 +332,7 @@ pub fn extract_access_summary(m: SpirvModule, entry_idx: u64) -> ShaderAccessSum
                         let is_bindless = (m.bindless_tex_var is Option.Some(tv) && base == tv)
                             || (m.bindless_storage_var is Option.Some(sv) && base == sv)
                             || (m.bindless_sampler_var is Option.Some(smv) && base == smv)
+                            || (m.bindless_tlas_var is Option.Some(tlv) && base == tlv)
                         if is_bindless {
                             if id_field.lookup(indices[0]) is Option.Some(fi) {
                                 id_field.insert(inst.id, fi)
@@ -328,7 +360,7 @@ pub fn extract_access_summary(m: SpirvModule, entry_idx: u64) -> ShaderAccessSum
                 }
                 if eff_hk is Option.Some(hk) {
                     let flags = field_flags.lookup(fi.to_u32()) ?? match hk {
-                        ResourceHandleKind.Tex2d | ResourceHandleKind.SamplerId | ResourceHandleKind.Slice => ACCESS_READ
+                        ResourceHandleKind.Tex2d | ResourceHandleKind.SamplerId | ResourceHandleKind.Slice | ResourceHandleKind.TlasId => ACCESS_READ
                         ResourceHandleKind.StorageTex2d | ResourceHandleKind.MutSlice => ACCESS_READ | ACCESS_WRITE
                     }
                     let (fsz, _) = scalar_type_size_align(m, f.ty)

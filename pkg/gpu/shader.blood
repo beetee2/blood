@@ -167,6 +167,38 @@ pub fn mix3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
 // Guarded PhysicalStorageBuffer64 `Slice<T>` / `MutSlice<T>` & atomics
 // ---------------------------------------------------------------------------
 
+priv fn gpu_shader_only_trap<T>() -> T {
+    assert false
+    gpu_shader_only_trap<T>()
+}
+
+/// Guarded BDA load of element `idx` from typed `Slice<T>` (supports scalars and `@repr(C)` structs;
+/// emits `SliceBoundsCheck` in dev mode and returns zero-initialized `T` when out of bounds).
+@inline @budget(max_heap_allocs: 0)
+pub fn slice_load<T>(s: Slice<T>, idx: u32) -> T {
+    let _ = s
+    let _ = idx
+    gpu_shader_only_trap<T>()
+}
+
+/// Guarded BDA load of element `idx` from typed `MutSlice<T>` (supports scalars and `@repr(C)` structs;
+/// emits `SliceBoundsCheck` in dev mode and returns zero-initialized `T` when out of bounds).
+@inline @budget(max_heap_allocs: 0)
+pub fn mut_slice_load<T>(s: MutSlice<T>, idx: u32) -> T {
+    let _ = s
+    let _ = idx
+    gpu_shader_only_trap<T>()
+}
+
+/// Guarded BDA store of `val` into typed `MutSlice<T>` at `idx` (supports scalars and `@repr(C)` structs;
+/// emits `SliceBoundsCheck` in dev mode).
+@inline @budget(max_heap_allocs: 0)
+pub fn mut_slice_store<T>(s: MutSlice<T>, idx: u32, val: T) {
+    let _ = s
+    let _ = idx
+    let _ = val
+}
+
 /// Guarded BDA load of element `idx` from `Slice<f32>` (emits `SliceBoundsCheck` in dev mode).
 @inline @budget(max_heap_allocs: 0)
 pub fn slice_load_f32(s: Slice<f32>, idx: u32) -> f32 {
@@ -215,6 +247,63 @@ pub fn atomic_max_u32(s: MutSlice<u32>, idx: u32, val: u32) -> u32 {
     let _ = idx
     let _ = val
     0u32
+}
+
+/// Guarded BDA device-scope `OpAtomicUMin` on `MutSlice<u32>` at `idx`, returning the previous value.
+@inline @budget(max_heap_allocs: 0)
+pub fn atomic_min_u32(s: MutSlice<u32>, idx: u32, val: u32) -> u32 {
+    let _ = s
+    let _ = idx
+    let _ = val
+    0u32
+}
+
+/// Guarded BDA device-scope `OpAtomicExchange` on `MutSlice<u32>` at `idx`, returning the previous value.
+@inline @budget(max_heap_allocs: 0)
+pub fn atomic_exchange_u32(s: MutSlice<u32>, idx: u32, val: u32) -> u32 {
+    let _ = s
+    let _ = idx
+    let _ = val
+    0u32
+}
+
+/// Guarded BDA device-scope `OpAtomicOr` on `MutSlice<u32>` at `idx`, returning the previous value.
+@inline @budget(max_heap_allocs: 0)
+pub fn atomic_or_u32(s: MutSlice<u32>, idx: u32, val: u32) -> u32 {
+    let _ = s
+    let _ = idx
+    let _ = val
+    0u32
+}
+
+/// Guarded BDA device-scope `OpAtomicAnd` on `MutSlice<u32>` at `idx`, returning the previous value.
+@inline @budget(max_heap_allocs: 0)
+pub fn atomic_and_u32(s: MutSlice<u32>, idx: u32, val: u32) -> u32 {
+    let _ = s
+    let _ = idx
+    let _ = val
+    0u32
+}
+
+/// Guarded BDA device-scope `OpAtomicCompareExchange` on `MutSlice<u32>` at `idx`, replacing
+/// `expected` with `desired` and returning the original value observed at `idx`.
+@inline @budget(max_heap_allocs: 0)
+pub fn atomic_cas_u32(s: MutSlice<u32>, idx: u32, expected: u32, desired: u32) -> u32 {
+    let _ = s
+    let _ = idx
+    let _ = expected
+    let _ = desired
+    0u32
+}
+
+/// Guarded BDA device-scope 64-bit `OpAtomicUMax` on `MutSlice<u64>` at `idx`, returning the previous
+/// value (requires `VK_KHR_shader_atomic_int64` / `Int64Atomics`).
+@inline @budget(max_heap_allocs: 0)
+pub fn atomic_max_u64(s: MutSlice<u64>, idx: u32, val: u64) -> u64 {
+    let _ = s
+    let _ = idx
+    let _ = val
+    0u64
 }
 
 // ---------------------------------------------------------------------------
@@ -313,6 +402,42 @@ pub fn shared_store_u32(idx: u32, val: u32) {
     let _ = val
 }
 
+/// Load `f32` from sized workgroup shared array `bank` (compile-time `bank` ID and element `len`).
+@inline @budget(max_heap_allocs: 0)
+pub fn shared_load_f32_sized(bank: u32, len: u32, idx: u32) -> f32 {
+    let _ = bank
+    let _ = len
+    let _ = idx
+    0.0f32
+}
+
+/// Store `f32` into sized workgroup shared array `bank` (compile-time `bank` ID and element `len`).
+@inline @budget(max_heap_allocs: 0)
+pub fn shared_store_f32_sized(bank: u32, len: u32, idx: u32, val: f32) {
+    let _ = bank
+    let _ = len
+    let _ = idx
+    let _ = val
+}
+
+/// Load `u32` from sized workgroup shared array `bank` (compile-time `bank` ID and element `len`).
+@inline @budget(max_heap_allocs: 0)
+pub fn shared_load_u32_sized(bank: u32, len: u32, idx: u32) -> u32 {
+    let _ = bank
+    let _ = len
+    let _ = idx
+    0u32
+}
+
+/// Store `u32` into sized workgroup shared array `bank` (compile-time `bank` ID and element `len`).
+@inline @budget(max_heap_allocs: 0)
+pub fn shared_store_u32_sized(bank: u32, len: u32, idx: u32, val: u32) {
+    let _ = bank
+    let _ = len
+    let _ = idx
+    let _ = val
+}
+
 /// Subgroup non-uniform inclusive float sum (`OpGroupNonUniformFAdd`).
 @inline @budget(max_heap_allocs: 0)
 pub fn subgroup_add_f32(val: f32) -> f32 { val }
@@ -367,6 +492,31 @@ pub fn mesh_set_triangle_indices(prim_idx: u32, i0: u32, i1: u32, i2: u32) {
     let _ = i2
 }
 
+/// Ray-query flags matching SPIR-V / Vulkan `RayFlagsKHR`.
+pub const RAY_FLAG_NONE: u32 = 0u32
+pub const RAY_FLAG_OPAQUE: u32 = 1u32
+pub const RAY_FLAG_NO_OPAQUE: u32 = 2u32
+pub const RAY_FLAG_TERMINATE_ON_FIRST_HIT: u32 = 4u32
+pub const RAY_FLAG_CULL_BACK_FACING: u32 = 16u32
+pub const RAY_FLAG_CULL_FRONT_FACING: u32 = 32u32
+
+/// Committed intersection kind returned by `ray_query_committed_type`.
+pub const RAY_INTERSECTION_NONE: u32 = 0u32
+pub const RAY_INTERSECTION_TRIANGLE: u32 = 1u32
+
+/// Initialize the shader's private `RayQueryKHR` object against bindless `tlas` (`OpRayQueryInitializeKHR`,
+/// requires `VK_KHR_ray_query`).
+@inline @budget(max_heap_allocs: 0)
+pub fn ray_query_init(tlas: TlasId, ray_flags: u32, cull_mask: u32, origin: [f32; 3], t_min: f32, dir: [f32; 3], t_max: f32) {
+    let _ = tlas
+    let _ = ray_flags
+    let _ = cull_mask
+    let _ = origin
+    let _ = t_min
+    let _ = dir
+    let _ = t_max
+}
+
 /// Terminate the shader's private `RayQueryKHR` object (`OpRayQueryTerminateKHR`, requires `VK_KHR_ray_query`).
 @inline @budget(max_heap_allocs: 0)
 pub fn ray_query_terminate() {}
@@ -378,3 +528,19 @@ pub fn ray_query_proceed() -> bool { false }
 /// Read the committed intersection kind of the shader's `RayQueryKHR` object (`OpRayQueryGetIntersectionTypeKHR`).
 @inline @budget(max_heap_allocs: 0)
 pub fn ray_query_committed_type() -> u32 { 0u32 }
+
+/// Read the committed intersection parametric hit distance `t` (`OpRayQueryGetIntersectionTKHR`).
+@inline @budget(max_heap_allocs: 0)
+pub fn ray_query_committed_t() -> f32 { 0.0f32 }
+
+/// Read the committed intersection 0-based TLAS instance index (`OpRayQueryGetIntersectionInstanceIdKHR`).
+@inline @budget(max_heap_allocs: 0)
+pub fn ray_query_committed_instance_id() -> u32 { 0u32 }
+
+/// Read the committed intersection triangle primitive index (`OpRayQueryGetIntersectionPrimitiveIndexKHR`).
+@inline @budget(max_heap_allocs: 0)
+pub fn ray_query_committed_primitive_id() -> u32 { 0u32 }
+
+/// Read the committed intersection triangle barycentric coordinates `[u, v]` (`OpRayQueryGetIntersectionBarycentricsKHR`).
+@inline @budget(max_heap_allocs: 0)
+pub fn ray_query_committed_barycentrics() -> [f32; 2] { [0.0f32, 0.0f32] }

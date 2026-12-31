@@ -65,7 +65,9 @@ priv fn validate_differentiable(m: SpirvModule, func: SpirvFunc) -> Result<(), A
                     return Result.Err(ad_err("@grad/@jacobian cannot differentiate side-effecting ImageWrite", inst.id, inst.loc))
                 }
                 SpirvInstKind.AtomicIAdd { .. } | SpirvInstKind.AtomicUMin { .. }
-                | SpirvInstKind.AtomicUMax { .. } | SpirvInstKind.AtomicStore { .. } => {
+                | SpirvInstKind.AtomicUMax { .. } | SpirvInstKind.AtomicExchange { .. }
+                | SpirvInstKind.AtomicCompareExchange { .. } | SpirvInstKind.AtomicAnd { .. }
+                | SpirvInstKind.AtomicOr { .. } | SpirvInstKind.AtomicStore { .. } => {
                     return Result.Err(ad_err("@grad/@jacobian cannot differentiate side-effecting atomic operation", inst.id, inst.loc))
                 }
                 SpirvInstKind.ControlBarrier { .. } => {
@@ -78,8 +80,11 @@ priv fn validate_differentiable(m: SpirvModule, func: SpirvFunc) -> Result<(), A
                 | SpirvInstKind.GroupNonUniformElect => {
                     return Result.Err(ad_err("@grad/@jacobian cannot differentiate subgroup collective operation", inst.id, inst.loc))
                 }
-                SpirvInstKind.SetMeshOutputsEXT { .. } | SpirvInstKind.RayQueryTerminate { .. }
-                | SpirvInstKind.RayQueryProceed { .. } | SpirvInstKind.RayQueryGetIntersectionType { .. } => {
+                SpirvInstKind.SetMeshOutputsEXT { .. } | SpirvInstKind.RayQueryInitialize { .. }
+                | SpirvInstKind.RayQueryTerminate { .. } | SpirvInstKind.RayQueryProceed { .. }
+                | SpirvInstKind.RayQueryGetIntersectionType { .. } | SpirvInstKind.RayQueryGetIntersectionT { .. }
+                | SpirvInstKind.RayQueryGetIntersectionInstanceId { .. } | SpirvInstKind.RayQueryGetIntersectionPrimitiveIndex { .. }
+                | SpirvInstKind.RayQueryGetIntersectionBarycentrics { .. } => {
                     return Result.Err(ad_err("@grad/@jacobian cannot differentiate mesh/ray-query extension operation", inst.id, inst.loc))
                 }
                 SpirvInstKind.Phi { .. } => {

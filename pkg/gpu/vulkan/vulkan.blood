@@ -69,6 +69,8 @@ pub const WIN_KEY_UP: u32    = 1u32 << 6u32
 pub const WIN_KEY_DOWN: u32  = 1u32 << 7u32
 pub const WIN_KEY_LEFT: u32  = 1u32 << 8u32
 pub const WIN_KEY_RIGHT: u32 = 1u32 << 9u32
+pub const WIN_KEY_SPACE: u32 = 1u32 << 10u32
+pub const WIN_KEY_SHIFT: u32 = 1u32 << 11u32
 
 pub const WIN_PRESS_SPACE: u32 = 1u32 << 0u32
 pub const WIN_PRESS_R: u32     = 1u32 << 1u32
@@ -220,6 +222,28 @@ priv struct RawSamplerDesc {
     max_anisotropy: u32
 }
 
+@repr(C) @derive(Copy)
+priv struct RawBlasDesc {
+    vertex_addr: u64
+    vertex_count: u32
+    vertex_stride: u32
+    index_addr: u64
+    index_count: u32
+    opaque: u32
+    allow_update: u32
+    _pad: u32
+}
+
+@repr(C)
+priv struct RawTlasInstance {
+    blas_addr: u64
+    transform: [f32; 12]
+    custom_index: u32
+    mask: u32
+    flags: u32
+    _pad: u32
+}
+
 @repr(C)
 priv struct RawMtDrawDesc {
     color_tex: u64
@@ -278,6 +302,20 @@ pub shareable extern service Sys {
 
     priv fn create_sampler(dev: u64, mut desc: RawSamplerDesc, mut out_handle: u64, mut out_slot: u32) -> i32 = "blood_vk_create_sampler"
     priv fn destroy_sampler(dev: u64, samp: u64) = "blood_vk_destroy_sampler"
+
+    priv fn pipeline_cache_load(dev: u64, data: [u8]) -> i32 = "blood_vk_pipeline_cache_load"
+    priv fn pipeline_cache_save(dev: u64, mut out_buf: [u8], mut out_written: u64) -> i32 = "blood_vk_pipeline_cache_save"
+
+    priv fn build_blas(dev: u64, mut desc: RawBlasDesc, mut out_handle: u64, mut out_addr: u64) -> i32 = "blood_vk_build_blas"
+    priv fn refit_blas(dev: u64, blas: u64, mut desc: RawBlasDesc) -> i32 = "blood_vk_refit_blas"
+    priv fn destroy_blas(dev: u64, blas: u64) = "blood_vk_destroy_blas"
+
+    priv fn build_tlas(
+        dev: u64, instances: [RawTlasInstance], allow_update: u32,
+        mut out_handle: u64, mut out_addr: u64, mut out_slot: u32,
+    ) -> i32 = "blood_vk_build_tlas"
+    priv fn refit_tlas(dev: u64, tlas: u64, instances: [RawTlasInstance]) -> i32 = "blood_vk_refit_tlas"
+    priv fn destroy_tlas(dev: u64, tlas: u64) = "blood_vk_destroy_tlas"
 
     priv fn compile_shader(dev: u64, bytes: [u8], mut out_handle: u64) -> i32 = "blood_vk_compile_shader"
     priv fn destroy_shader(dev: u64, sh: u64) = "blood_vk_destroy_shader"
@@ -550,6 +588,30 @@ priv fn encode_render_pipeline_desc(desc: gpu.RenderPipelineDesc) -> RawRenderPi
     }
 }
 
+priv fn encode_blas_desc(desc: gpu.BlasTriangleDesc) -> RawBlasDesc {
+    RawBlasDesc {
+        vertex_addr: desc.vertex_addr
+        vertex_count: desc.vertex_count
+        vertex_stride: desc.vertex_stride
+        index_addr: desc.index_addr
+        index_count: desc.index_count
+        opaque: if desc.opaque { 1u32 } else { 0u32 }
+        allow_update: if desc.allow_update { 1u32 } else { 0u32 }
+        _pad: 0u32
+    }
+}
+
+priv fn encode_tlas_instance(inst: gpu.TlasInstance) -> RawTlasInstance {
+    RawTlasInstance {
+        blas_addr: inst.blas_addr
+        transform: inst.transform
+        custom_index: inst.custom_index
+        mask: inst.mask.to_u32()
+        flags: inst.flags
+        _pad: 0u32
+    }
+}
+
 priv fn vk_session_open(config: Config) -> VkSession needs { Sys } fails { gpu.Error } {
     let raw_cfg = RawConfig {
         enable_validation: if config.enable_validation { 1u32 } else { 0u32 }
@@ -625,6 +687,8 @@ pub service Control {
     // Capability-queried hardware extensions (fail closed with `gpu.Error.CapabilityUnsupported`)
     fn subgroup_size() -> u32
     fn subgroup_ops_mask() -> u32
+    fn load_pipeline_cache(bytes: [u8]) fails { gpu.Error }
+    fn save_pipeline_cache() -> Vec<u8> fails { gpu.Error }
     fn create_subgroup_compute_pipeline(shader: gpu.Shader, entry: str, push_bytes: u32) -> gpu.ComputePipeline fails { gpu.Error }
     fn create_ray_query_compute_pipeline(shader: gpu.Shader, entry: str, push_bytes: u32) -> gpu.ComputePipeline fails { gpu.Error }
     fn create_mesh_pipeline(
@@ -937,6 +1001,25 @@ pub layer Gpu.Vulkan(config: Config): gpu.Gpu, Control needs { Sys } fails { gpu
     fn subgroup_size() -> u32 { Sys.subgroup_size(sess.dev) }
     fn subgroup_ops_mask() -> u32 { Sys.subgroup_ops_mask(sess.dev) }
 
+    fn load_pipeline_cache(bytes: [u8]) fails { gpu.Error } {
+        if bytes.len() == 0u64 { return () }
+        vk_check(Sys.pipeline_cache_load(sess.dev, bytes))?
+    }
+
+    fn save_pipeline_cache() -> Vec<u8> fails { gpu.Error } {
+        let empty: [u8; 0] = []
+        let needed: u64 = 0u64
+        vk_check(Sys.pipeline_cache_save(sess.dev, mut empty, mut needed))?
+        if needed == 0u64 { return Vec.new<u8>() }
+        let buf: Vec<u8> = Vec.filled<u8>(needed, 0u8)
+        let written: u64 = 0u64
+        vk_check(Sys.pipeline_cache_save(sess.dev, mut buf.view_of_mut(), mut written))?
+        while buf.len() > written {
+            let _ = buf.pop() ?? 0u8
+        }
+        buf
+    }
+
     fn create_subgroup_compute_pipeline(shader: gpu.Shader, entry: str, push_bytes: u32) -> gpu.ComputePipeline fails { gpu.Error } {
         let .Some(sraw) = sess.tok.borrow_shader(shader) else { fail .InvalidHandle }
         let entry_bytes = std.bytes.of_str(entry)
@@ -1098,6 +1181,59 @@ pub layer Gpu.Vulkan(config: Config): gpu.Gpu, Control needs { Sys } fails { gpu
     fn destroy_sampler(move s: gpu.Sampler) {
         let raw = sess.tok.unwrap_sampler(move s)
         Sys.destroy_sampler(sess.dev, raw)
+    }
+
+    fn build_blas(desc: gpu.BlasTriangleDesc) -> gpu.Blas fails { gpu.Error } {
+        desc.validate()?
+        let raw_desc = encode_blas_desc(desc)
+        let raw: u64 = 0u64
+        let addr: u64 = 0u64
+        vk_check(Sys.build_blas(sess.dev, mut raw_desc, mut raw, mut addr))?
+        let tri_count = if desc.index_count > 0u32 { desc.index_count / 3u32 } else { desc.vertex_count / 3u32 }
+        sess.tok.wrap_blas(raw, addr, tri_count, desc.allow_update)
+    }
+
+    fn refit_blas(mut blas: gpu.Blas, desc: gpu.BlasTriangleDesc) fails { gpu.Error } {
+        desc.validate()?
+        let .Some(raw) = sess.tok.borrow_blas(blas) else { fail .InvalidHandle }
+        let raw_desc = encode_blas_desc(desc)
+        vk_check(Sys.refit_blas(sess.dev, raw, mut raw_desc))?
+    }
+
+    fn destroy_blas(move blas: gpu.Blas) {
+        let raw = sess.tok.unwrap_blas(move blas)
+        Sys.destroy_blas(sess.dev, raw)
+    }
+
+    fn build_tlas(instances: [gpu.TlasInstance], allow_update: bool) -> gpu.Tlas fails { gpu.Error } {
+        let raw_insts: Vec<RawTlasInstance> = Vec.with_capacity<RawTlasInstance>(instances.len())
+        for i in 0u64..instances.len() {
+            instances[i].validate()?
+            raw_insts.push(encode_tlas_instance(instances[i]))
+        }
+        let raw: u64 = 0u64
+        let addr: u64 = 0u64
+        let slot: u32 = gpu.INVALID_BINDLESS_SLOT
+        vk_check(Sys.build_tlas(
+            sess.dev, raw_insts.view_of(), if allow_update { 1u32 } else { 0u32 },
+            mut raw, mut addr, mut slot,
+        ))?
+        sess.tok.wrap_tlas(raw, addr, slot, instances.len().to_u32(), allow_update)
+    }
+
+    fn refit_tlas(mut tlas: gpu.Tlas, instances: [gpu.TlasInstance]) fails { gpu.Error } {
+        let .Some(raw) = sess.tok.borrow_tlas(tlas) else { fail .InvalidHandle }
+        let raw_insts: Vec<RawTlasInstance> = Vec.with_capacity<RawTlasInstance>(instances.len())
+        for i in 0u64..instances.len() {
+            instances[i].validate()?
+            raw_insts.push(encode_tlas_instance(instances[i]))
+        }
+        vk_check(Sys.refit_tlas(sess.dev, raw, raw_insts.view_of()))?
+    }
+
+    fn destroy_tlas(move tlas: gpu.Tlas) {
+        let raw = sess.tok.unwrap_tlas(move tlas)
+        Sys.destroy_tlas(sess.dev, raw)
     }
 
     fn compile_shader(format: gpu.ShaderFormat, bytes: [u8]) -> gpu.Shader fails { gpu.Error } {
@@ -1557,4 +1693,23 @@ pub fn encode_texture_png(tex: gpu.Texture) -> Vec<u8> needs { gpu.Gpu } fails {
 pub fn save_texture_png(tex: gpu.Texture, path: str) needs { gpu.Gpu, std.sys.Fs } fails { gpu.Error, image.Error, std.sys.IoError } {
     let png = encode_texture_png(tex)?
     std.sys.Fs.write(path, png)?
+}
+
+/// Loads a previously saved `VkPipelineCache` binary blob from `path` into the active device.
+/// Returns `false` if the file does not exist or is empty.
+pub fn load_pipeline_cache_file(path: str) -> bool needs { Control, std.sys.Fs } fails { gpu.Error } {
+    let .Some(bytes) = (try std.sys.Fs.read(path)).ok() else { return false }
+    if bytes.len() == 0u64 { return false }
+    Control.load_pipeline_cache(bytes.view_of())?
+    true
+}
+
+/// Saves the active device's `VkPipelineCache` binary blob to `path` and returns the byte count written.
+pub fn save_pipeline_cache_file(path: str) -> u64 needs { Control, std.sys.Fs } fails { gpu.Error, std.sys.IoError } {
+    let bytes = Control.save_pipeline_cache()?
+    let n = bytes.len()
+    if n > 0u64 {
+        std.sys.Fs.write(path, bytes)?
+    }
+    n
 }

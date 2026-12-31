@@ -6,31 +6,29 @@ Docs: [`AGENTS.md`](AGENTS.md) · [`gpu-platform.md`](../../docs/design/gpu-plat
 
 ## Active Goal
 
-Slices 1–4 + cleanup complete (`twin-01`–`twin-04`): `pkg/gpu/shader.blood` & `spaces.blood` in shaders (zero per-file stubs), Blood-compiled `@task`/`@mesh`/`VK_KHR_ray_query`, native Linux Wayland + XCB WSI, `pkg/watch` hot-reload (`80 µs`, `0` drops), and SSA tracers (`69/69` scrubbed/validated tests, `0` val errors).
+Slices 1–5 (Rung 1) complete: Blood SPIR-V v2 (`pub const`/`@spec_const`, `&&`/`||`, non-`Block` helpers, typed struct BDA, `f16`/`simd<f32,4>`, sized shared, 32/64-bit atomics, full `VK_KHR_ray_query`), linear `Blas`/`Tlas` + `VkPipelineCache`, and resident `blood spirv-server` (`79/79` scrubbed tests, `0` val/lint findings).
 
 ## Open Defects
 
-- None (`make_fence` lint fixed; release warm `BIR -> SPIR-V` verified at `2–3 µs` in-process and `70–81 µs` incremental CLI, well under the `< 1 ms` budget).
+- None (`79/79` scrubbed `pkg/gpu/` + `compiler/spirv/` + `spirv_server` tests pass, `16/16` `check-examples`, `kaizen-check` pass, `0` lint findings).
 
 ## Unverified
 
-- None. RTX 3080 1920×1080 `--dev --emit spirv` fault overhead (A/B/A/B, 120f/round, 0 val errors):
-  - Fragment SDF (5 sites): `0.451 -> 0.455 ms` (`+0.8%`); PBR (49 sites): `0.057 -> 0.077 ms` (`+35.1%`).
-  - 250k compute cull (25 sites): `0.014 -> 0.019 ms` (`+35.7%`); instanced render (27 sites): `0.241 -> 0.247 ms` (`+2.7%`); Twin 3 total: `0.256 -> 0.267 ms` (`+4.3%`).
+- None. Verified receipts on RTX 3080 + Mesa `llvmpipe` (`VK_LAYER_KHRONOS_validation`, `0` errors, `0` warnings):
+  - `v2_hw_tests.blood` (`4/4` pass): Blood BLAS/TLAS `VK_KHR_ray_query` (`t=2.0`, TLAS refit `t=5.0`, BLAS refit `t=4.0`, VRAM clean, fail-closed `CapabilityUnsupported`); SPIR-V v2 (`pub const`, `&&`/`||`, `Slice<Particle>` helper, `f16` BDA, `simd<f32,4>`, 512-slot shared, all 32/64-bit atomics); `VkPipelineCache` round-trip.
+  - `shader-game` `--daemon` (`pcache_loaded: true`, `303,640 B`): warm `reload render` **`0.65–0.74 ms`** (`1.82–2.10 ms` `--validation`), warm `reload sim` **`0.67–0.69 ms`** (`2.43–2.52 ms` `--validation`), `neon-vortex` `256×600` rollout **`1,006,309–1,015,074` eff sim FPS** (`0` faults/val errors).
+  - RTX 3080 1920×1080 `--dev --emit spirv` fault overhead (A/B/A/B, 120f/round): Fragment SDF `0.451 -> 0.455 ms` (`+0.8%`), PBR `0.057 -> 0.077 ms` (`+35.1%`), Twin 3 total `0.256 -> 0.267 ms` (`+4.3%`).
 
 ## Budgets
 
 - `0` steady-state heap allocations in command recording, TLSF, fence retirement, and hazard solving (`@budget(max_heap_allocs: 0)`).
-- `<= 128 B` inline push-constant payload per draw/dispatch; `1` universal bindless + BDA `VkPipelineLayout` on Vulkan 1.3+.
+- `<= 128 B` inline push-constant payload per draw/dispatch; `1` universal bindless + BDA + TLAS (`binding 3`) `VkPipelineLayout` on Vulkan 1.3+.
 - `0` `spirv-val --target-env vulkan1.3` errors and `0` `VK_LAYER_KHRONOS_validation` errors/warnings on RTX 3080 and Mesa `llvmpipe`.
-- `< 1 ms` warm `BIR -> SPIR-V 1.6` release latency (`3 µs` in-process, `70–81 µs` incremental CLI); OKLab parity (`percept-check --ref`) against matched Three.js WebGPU twins.
+- `< 50 ms` warm end-to-end shader hot-reload via resident `blood spirv-server` + persistent `VkPipelineCache` (`0.65–0.74 ms` warm hit, `36–49 ms` incremental miss); `< 1 ms` warm `BIR -> SPIR-V 1.6` for small kernels (`210–687 µs`).
 
 ## Ship Cutline
 
-- [x] Slice 1A: Reshape `pkg/gpu` (`DriverToken`, bindless handles, phantom space/color types, `shader.blood` intrinsics, TLSF, hazard planner, `Gpu.Sim` parity).
-- [x] Slice 1B: `compiler/` `@vertex`/`@fragment`/`@compute`/`@task`/`@mesh` check, `@grad`, `@repr(transparent)` erasure, `BIR -> SPIR-V 1.6` (incl. `SPV_EXT_mesh_shader` & `SPV_KHR_ray_query`), deterministic `OpAtomicUMin` fault pass (`spirv-val` clean).
-- [x] Slice 1C: `gpu.vulkan` Linux C23 Vulkan 1.3 backend (lazy loader, BDA, bindless table, `dynamicRendering`, `synchronization2`, timeline semaphores, offscreen PNG + native Wayland/`xdg-shell` & XCB WSI, timestamps).
-- [x] Slice 1D: Twin Rung 1 (raymarched SDF + `@grad` + `spaces.blood` vs. Three.js TSL: OKLab ΔE `0.0000`, `0.017 ms` CPU vs `0.48 ms` JS) + deterministic `NormalizeZero`/`SliceOob` fault corpus (5/5 byte-identical on RTX 3080 & `llvmpipe`).
-- [x] Slice 2: Lit 3D PBR + typed bindless `gpu.tex_sample` + Reverse-Z + Active Diagnostic Hypothesis Replay + failure capsules (Twin Rung 2 vs. Three.js PBR: OKLab ΔE `0.0003`, `0.057 ms` GPU vs `0.360 ms`, `0.019 ms` CPU vs `1.30 ms` JS, `17.8 MB` vs `32.5 MB` VRAM, `0` validation errors on RTX 3080 & `llvmpipe`).
-- [x] Slice 3: 250k GPU-driven indirect instances + `AsyncCompute` sync + exact `math.Aabb` cull parity (`250k/250k`) + 4-way shootout (`100` -> `CommandTape` `0.025 ms`, `10k`/`250k` -> `IndirectCount` `0.030`/`0.051 ms` CPU; Twin 3 vs Three.js: OKLab ΔE `0.0000`, `0.256` vs `1.30 ms` GPU, `0.033` vs `1.08 ms` CPU, `20.7` vs `27.0 MB` VRAM, `0` val errors).
-- [x] Slice 4: `< 1 ms` live `pkg/watch` shader hot-reload (`80 µs` `BIR -> SPIR-V`, `0` dropped frames) + 2×2 quad / workgroup CPU SSA tracer CLI (`schema_version: 1`, byte-identical) + Blood-compiled `VK_EXT_mesh_shader`/Subgroups/`VK_KHR_ray_query` on RTX 3080 & `llvmpipe` (`0` val errors, fail-closed `CapabilityUnsupported`).
+- [x] Slice 1A–1D: Pure `pkg/gpu` (`DriverToken`, bindless handles, `shader.blood`, TLSF, hazard planner, `Gpu.Sim`), `@vertex`/`@fragment`/`@compute`/`@task`/`@mesh`/`@grad`, `gpu.vulkan` Linux C23 backend, Twin 1 SDF (OKLab ΔE `0.0000`) & deterministic fault corpus (`5/5` parity).
+- [x] Slice 2–3: Lit 3D PBR (`0.057 ms`, OKLab ΔE `0.0003`) + Active Diagnostic Hypothesis Replay + 250k GPU-driven indirect cull (`0.256 ms`, `250k/250k` `math.Aabb` parity, `0` val errors).
+- [x] Slice 4: Live `pkg/watch` hot-reload (`0` drops), 2×2 quad & workgroup SSA tracers, `VK_EXT_mesh_shader`/Subgroups/`VK_KHR_ray_query` on RTX 3080 & `llvmpipe`.
+- [x] Slice 5 (Rung 1): Blood SPIR-V v2 (`pub const`/`@spec_const`, `&&`/`||`, non-`Block` helpers, struct BDA, `f16`/`simd<f32,4>`, sized shared, 32/64-bit atomics, `VK_KHR_ray_query`), linear `Blas`/`Tlas` + `VkPipelineCache`, resident `blood spirv-server` (`0.65–0.74 ms` warm reload, `79/79` tests).

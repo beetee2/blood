@@ -43,6 +43,7 @@ enum {
     BLOOD_VK_BUF_STORAGE     = 0x0080u,
     BLOOD_VK_BUF_INDIRECT    = 0x0100u,
     BLOOD_VK_BUF_DEVICE_ADDR = 0x0200u,
+    BLOOD_VK_BUF_ACCEL_INPUT = 0x0400u,
 };
 
 // `gpu.TextureUsage` bitmask constants.
@@ -231,6 +232,26 @@ typedef struct BloodVkSamplerDesc {
     uint32_t max_anisotropy;
 } BloodVkSamplerDesc;
 
+typedef struct BloodVkBlasDesc {
+    uint64_t vertex_addr;
+    uint32_t vertex_count;
+    uint32_t vertex_stride;
+    uint64_t index_addr;
+    uint32_t index_count;
+    uint32_t opaque;
+    uint32_t allow_update;
+    uint32_t _pad;
+} BloodVkBlasDesc;
+
+typedef struct BloodVkTlasInstance {
+    uint64_t blas_addr;
+    float    transform[12];
+    uint32_t custom_index;
+    uint32_t mask;
+    uint32_t flags;
+    uint32_t _pad;
+} BloodVkTlasInstance;
+
 // Matches `RawMtDrawDesc` (112 B) in `pkg/gpu/vulkan/vulkan.blood` byte-for-byte.
 typedef struct BloodVkMtDrawDesc {
     uint64_t              color_tex;
@@ -305,6 +326,36 @@ int32_t blood_vk_create_sampler(
 void    blood_vk_destroy_sampler(uint64_t dev, uint64_t sampler_handle);
 
 // --- Shaders & Pipelines ---
+int32_t blood_vk_pipeline_cache_load(uint64_t dev, const uint8_t *data, size_t len);
+int32_t blood_vk_pipeline_cache_save(uint64_t dev, uint8_t *out_buf, size_t out_cap, uint64_t *out_written);
+
+// --- Hardware Ray Tracing (BLAS / TLAS, VK_KHR_acceleration_structure) ---
+int32_t blood_vk_build_blas(
+    uint64_t dev,
+    const BloodVkBlasDesc *desc,
+    uint64_t *out_handle,
+    uint64_t *out_device_addr
+);
+int32_t blood_vk_refit_blas(uint64_t dev, uint64_t blas_handle, const BloodVkBlasDesc *desc);
+void    blood_vk_destroy_blas(uint64_t dev, uint64_t blas_handle);
+
+int32_t blood_vk_build_tlas(
+    uint64_t dev,
+    const BloodVkTlasInstance *instances,
+    size_t instance_count,
+    uint32_t allow_update,
+    uint64_t *out_handle,
+    uint64_t *out_device_addr,
+    uint32_t *out_slot
+);
+int32_t blood_vk_refit_tlas(
+    uint64_t dev,
+    uint64_t tlas_handle,
+    const BloodVkTlasInstance *instances,
+    size_t instance_count
+);
+void    blood_vk_destroy_tlas(uint64_t dev, uint64_t tlas_handle);
+
 int32_t blood_vk_compile_shader(uint64_t dev, const uint8_t *spirv_bytes, size_t spirv_len, uint64_t *out_handle);
 void    blood_vk_destroy_shader(uint64_t dev, uint64_t shader_handle);
 

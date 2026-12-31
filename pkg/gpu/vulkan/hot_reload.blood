@@ -107,7 +107,13 @@ priv fn build_compute_pso(
     gpu.Gpu.create_compute_pipeline(sh, entry, push_bytes)?
 }
 
-/// Linear hot-reloadable graphics pipeline preserving its last known-good PSO across failed reloads.
+priv linear struct RetiredRenderPipe {
+    pub retire_after: gpu.Fence
+    pub pipe: gpu.Pipeline
+}
+
+/// Linear hot-reloadable graphics pipeline preserving its last known-good PSO across failed reloads
+/// and supporting fence-safe deferred retirement for pipelined multi-frame loops.
 pub linear struct HotRenderPipeline {
     priv active: gpu.Pipeline
     priv desc: gpu.RenderPipelineDesc
@@ -117,6 +123,7 @@ pub linear struct HotRenderPipeline {
     priv last_good_vs_spv: Vec<u8>
     priv last_good_fs_spv: Vec<u8>
     priv last_event: ReloadEvent
+    priv retired: Vec<RetiredRenderPipe>
 }
 
 /// Compiles initial vertex/fragment SPIR-V modules and constructs a `HotRenderPipeline` at generation 1.
@@ -143,6 +150,7 @@ pub fn HotRenderPipeline.new(
             pso_swap_us: 0u64
             error_message: ""
         }
+        retired: []
     }
 }
 
@@ -182,12 +190,16 @@ priv fn hot_render_commit_or_fail(
     new_fs_spv: [u8],
     compile_us: u64,
     pso_swap_us: u64,
+    retire_after: Option<gpu.Fence>,
     move built: Result<gpu.Pipeline, gpu.Error>,
 ) -> ReloadEvent needs { gpu.Gpu } {
     match move built {
         .Ok(new_pipe) => {
             let old_pipe = std.mem.replace<gpu.Pipeline>(mut h.active, move new_pipe)
-            gpu.Gpu.destroy_render_pipeline(move old_pipe)
+            match retire_after {
+                .Some(fence) => h.retired.push(RetiredRenderPipe { retire_after: fence, pipe: move old_pipe })
+                .None => gpu.Gpu.destroy_render_pipeline(move old_pipe)
+            }
             h.generation += 1u64
             h.last_good_vs_spv = hot_clone_bytes(new_vs_spv)
             h.last_good_fs_spv = hot_clone_bytes(new_fs_spv)
@@ -239,7 +251,7 @@ pub fn HotRenderPipeline.try_reload(
     let built: Result<gpu.Pipeline, gpu.Error> = try {
         .Ok(build_render_pso(new_vs_spv, h.vs_entry, new_fs_spv, h.fs_entry, h.desc)?)
     } catch { e => .Err(e) }
-    hot_render_commit_or_fail(mut h, new_vs_spv, new_fs_spv, compile_us, 0u64, move built)
+    hot_render_commit_or_fail(mut h, new_vs_spv, new_fs_spv, compile_us, 0u64, .None, move built)
 }
 
 /// Like `HotRenderPipeline.try_reload`, additionally measuring wall-monotonic `pso_swap_us` via `std.sys.Clock`.
@@ -255,8 +267,52 @@ pub fn HotRenderPipeline.try_reload_timed(
     } catch { e => .Err(e) }
     let t1 = std.sys.Clock.now()
     let swap_us = if t1 >= t0 { (t1 - t0) / 1000u64 } else { 0u64 }
-    hot_render_commit_or_fail(mut h, new_vs_spv, new_fs_spv, compile_us, swap_us, move built)
+    hot_render_commit_or_fail(mut h, new_vs_spv, new_fs_spv, compile_us, swap_us, .None, move built)
 }
+
+/// Like `HotRenderPipeline.try_reload_timed`, but defers destruction of the replaced PSO until
+/// `retire_after` has completed on the GPU (safe for pipelined multi-frame-in-flight loops).
+pub fn HotRenderPipeline.try_reload_deferred(
+    mut h: HotRenderPipeline,
+    new_vs_spv: [u8],
+    new_fs_spv: [u8],
+    compile_us: u64,
+    retire_after: gpu.Fence,
+) -> ReloadEvent needs { gpu.Gpu, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let built: Result<gpu.Pipeline, gpu.Error> = try {
+        .Ok(build_render_pso(new_vs_spv, h.vs_entry, new_fs_spv, h.fs_entry, h.desc)?)
+    } catch { e => .Err(e) }
+    let t1 = std.sys.Clock.now()
+    let swap_us = if t1 >= t0 { (t1 - t0) / 1000u64 } else { 0u64 }
+    hot_render_commit_or_fail(mut h, new_vs_spv, new_fs_spv, compile_us, swap_us, .Some(retire_after), move built)
+}
+
+/// Destroys any deferred retired graphics PSOs whose `retire_after` fence has completed.
+pub fn HotRenderPipeline.collect_retired(mut h: HotRenderPipeline) -> u64 needs { gpu.Gpu } {
+    let old = std.mem.replace<Vec<RetiredRenderPipe>>(mut h.retired, [])
+    let kept: Vec<RetiredRenderPipe> = []
+    let freed: u64 = 0u64
+    for item in move old {
+        let RetiredRenderPipe { retire_after, pipe } = move item
+        if gpu.Gpu.poll_fence(retire_after) {
+            gpu.Gpu.destroy_render_pipeline(move pipe)
+            freed += 1u64
+        } else {
+            kept.push(RetiredRenderPipe { retire_after, pipe: move pipe })
+        }
+    }
+    let leftover = std.mem.replace<Vec<RetiredRenderPipe>>(mut h.retired, move kept)
+    for item in move leftover {
+        let RetiredRenderPipe { pipe, .. } = move item
+        gpu.Gpu.destroy_render_pipeline(move pipe)
+    }
+    freed
+}
+
+/// Number of replaced graphics PSOs awaiting fence completion before destruction.
+@inline
+pub fn HotRenderPipeline.retired_count(h: HotRenderPipeline) -> u64 { h.retired.len() }
 
 /// Records an upstream shader compilation failure without touching the active PSO or `generation`.
 pub fn HotRenderPipeline.record_compile_error(
@@ -281,13 +337,24 @@ pub fn HotRenderPipeline.record_compile_error(
     ev
 }
 
-/// Consumes `h` and destroys its currently active `gpu.Pipeline`.
+/// Consumes `h`, waits for any deferred retired PSOs, and destroys all owned `gpu.Pipeline`s.
 pub fn HotRenderPipeline.destroy(move h: HotRenderPipeline) needs { gpu.Gpu } {
-    let HotRenderPipeline { active, .. } = move h
+    let HotRenderPipeline { active, retired, .. } = move h
+    for item in move retired {
+        let RetiredRenderPipe { retire_after, pipe } = move item
+        match try gpu.Gpu.wait_fence(retire_after) { .Ok(()) => (), .Err(_) => () }
+        gpu.Gpu.destroy_render_pipeline(move pipe)
+    }
     gpu.Gpu.destroy_render_pipeline(move active)
 }
 
-/// Linear hot-reloadable compute pipeline preserving its last known-good PSO across failed reloads.
+priv linear struct RetiredComputePipe {
+    pub retire_after: gpu.Fence
+    pub pipe: gpu.ComputePipeline
+}
+
+/// Linear hot-reloadable compute pipeline preserving its last known-good PSO across failed reloads
+/// and supporting fence-safe deferred retirement for pipelined multi-frame loops.
 pub linear struct HotComputePipeline {
     priv active: gpu.ComputePipeline
     priv entry: str
@@ -295,6 +362,7 @@ pub linear struct HotComputePipeline {
     priv generation: u64
     priv last_good_spv: Vec<u8>
     priv last_event: ReloadEvent
+    priv retired: Vec<RetiredComputePipe>
 }
 
 /// Compiles initial compute SPIR-V and constructs a `HotComputePipeline` at generation 1.
@@ -317,6 +385,7 @@ pub fn HotComputePipeline.new(
             pso_swap_us: 0u64
             error_message: ""
         }
+        retired: []
     }
 }
 
@@ -348,12 +417,16 @@ priv fn hot_compute_commit_or_fail(
     new_spv: [u8],
     compile_us: u64,
     pso_swap_us: u64,
+    retire_after: Option<gpu.Fence>,
     move built: Result<gpu.ComputePipeline, gpu.Error>,
 ) -> ReloadEvent needs { gpu.Gpu } {
     match move built {
         .Ok(new_pipe) => {
             let old_pipe = std.mem.replace<gpu.ComputePipeline>(mut h.active, move new_pipe)
-            gpu.Gpu.destroy_compute_pipeline(move old_pipe)
+            match retire_after {
+                .Some(fence) => h.retired.push(RetiredComputePipe { retire_after: fence, pipe: move old_pipe })
+                .None => gpu.Gpu.destroy_compute_pipeline(move old_pipe)
+            }
             h.generation += 1u64
             h.last_good_spv = hot_clone_bytes(new_spv)
             let ev = ReloadEvent {
@@ -403,7 +476,7 @@ pub fn HotComputePipeline.try_reload(
     let built: Result<gpu.ComputePipeline, gpu.Error> = try {
         .Ok(build_compute_pso(new_spv, h.entry, h.push_bytes)?)
     } catch { e => .Err(e) }
-    hot_compute_commit_or_fail(mut h, new_spv, compile_us, 0u64, move built)
+    hot_compute_commit_or_fail(mut h, new_spv, compile_us, 0u64, .None, move built)
 }
 
 /// Like `HotComputePipeline.try_reload`, additionally measuring wall-monotonic `pso_swap_us` via `std.sys.Clock`.
@@ -418,8 +491,51 @@ pub fn HotComputePipeline.try_reload_timed(
     } catch { e => .Err(e) }
     let t1 = std.sys.Clock.now()
     let swap_us = if t1 >= t0 { (t1 - t0) / 1000u64 } else { 0u64 }
-    hot_compute_commit_or_fail(mut h, new_spv, compile_us, swap_us, move built)
+    hot_compute_commit_or_fail(mut h, new_spv, compile_us, swap_us, .None, move built)
 }
+
+/// Like `HotComputePipeline.try_reload_timed`, but defers destruction of the replaced compute PSO
+/// until `retire_after` has completed on the GPU.
+pub fn HotComputePipeline.try_reload_deferred(
+    mut h: HotComputePipeline,
+    new_spv: [u8],
+    compile_us: u64,
+    retire_after: gpu.Fence,
+) -> ReloadEvent needs { gpu.Gpu, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let built: Result<gpu.ComputePipeline, gpu.Error> = try {
+        .Ok(build_compute_pso(new_spv, h.entry, h.push_bytes)?)
+    } catch { e => .Err(e) }
+    let t1 = std.sys.Clock.now()
+    let swap_us = if t1 >= t0 { (t1 - t0) / 1000u64 } else { 0u64 }
+    hot_compute_commit_or_fail(mut h, new_spv, compile_us, swap_us, .Some(retire_after), move built)
+}
+
+/// Destroys any deferred retired compute PSOs whose `retire_after` fence has completed.
+pub fn HotComputePipeline.collect_retired(mut h: HotComputePipeline) -> u64 needs { gpu.Gpu } {
+    let old = std.mem.replace<Vec<RetiredComputePipe>>(mut h.retired, [])
+    let kept: Vec<RetiredComputePipe> = []
+    let freed: u64 = 0u64
+    for item in move old {
+        let RetiredComputePipe { retire_after, pipe } = move item
+        if gpu.Gpu.poll_fence(retire_after) {
+            gpu.Gpu.destroy_compute_pipeline(move pipe)
+            freed += 1u64
+        } else {
+            kept.push(RetiredComputePipe { retire_after, pipe: move pipe })
+        }
+    }
+    let leftover = std.mem.replace<Vec<RetiredComputePipe>>(mut h.retired, move kept)
+    for item in move leftover {
+        let RetiredComputePipe { pipe, .. } = move item
+        gpu.Gpu.destroy_compute_pipeline(move pipe)
+    }
+    freed
+}
+
+/// Number of replaced compute PSOs awaiting fence completion before destruction.
+@inline
+pub fn HotComputePipeline.retired_count(h: HotComputePipeline) -> u64 { h.retired.len() }
 
 /// Records an upstream compute shader compilation failure without touching the active PSO or `generation`.
 pub fn HotComputePipeline.record_compile_error(
@@ -444,8 +560,13 @@ pub fn HotComputePipeline.record_compile_error(
     ev
 }
 
-/// Consumes `h` and destroys its currently active `gpu.ComputePipeline`.
+/// Consumes `h`, waits for any deferred retired compute PSOs, and destroys all owned `gpu.ComputePipeline`s.
 pub fn HotComputePipeline.destroy(move h: HotComputePipeline) needs { gpu.Gpu } {
-    let HotComputePipeline { active, .. } = move h
+    let HotComputePipeline { active, retired, .. } = move h
+    for item in move retired {
+        let RetiredComputePipe { retire_after, pipe } = move item
+        match try gpu.Gpu.wait_fence(retire_after) { .Ok(()) => (), .Err(_) => () }
+        gpu.Gpu.destroy_compute_pipeline(move pipe)
+    }
     gpu.Gpu.destroy_compute_pipeline(move active)
 }

@@ -1,0 +1,866 @@
+/// NEON VORTEX — 100% GPU Compute Game Simulation (`cs_init` + `cs_tick`).
+///
+/// Edit this file while playing (or via `--daemon` reload) to hot-swap weapon mechanics,
+/// enemy flocking AI, dash shockwaves, wave pacing, or scoring rules in milliseconds
+/// without restarting the host or wiping live VRAM game state!
+namespace neon_vortex
+
+// ---------------------------------------------------------------------------
+// Fast deterministic per-world xorshift32 RNG (zero cross-world contention)
+// ---------------------------------------------------------------------------
+
+priv fn rng_next(s: u32) -> u32 {
+    let x = if s == 0u32 { 0x6D2B_79F5u32 } else { s }
+    let a = x ^ (x << 13u32)
+    let b = a ^ (a >> 17u32)
+    b ^ (b << 5u32)
+}
+
+priv fn rng_f01(s: u32) -> f32 {
+    (s & 0x00FF_FFFFu32).to_f32() * (1.0f32 / 16777216.0f32)
+}
+
+priv fn safe_len(x: f32, y: f32) -> f32 {
+    gpu_sqrt(gpu_max(x * x + y * y, 1.0e-10f32))
+}
+
+// ---------------------------------------------------------------------------
+// Entry Point 1: `@compute(1, 1, 1) cs_init` — Reset `world_count` worlds in parallel
+// ---------------------------------------------------------------------------
+
+@compute(1, 1, 1)
+pub fn cs_init(push: SimPush, @builtin(global_id) gid: [u32; 3]) {
+    let wid = gid[0]
+    if wid < push.world_count {
+        let fb = wid * WORLD_F32_STRIDE
+        let ub = wid * WORLD_U32_STRIDE
+
+        let fi: u32 = 0u32
+        while fi < WORLD_F32_STRIDE {
+            store_f(push.state_f32, fb + fi, 0.0f32)
+            fi += 1u32
+        }
+        let ui: u32 = 0u32
+        while ui < WORLD_U32_STRIDE {
+            store_u(push.state_u32, ub + ui, 0u32)
+            ui += 1u32
+        }
+
+        let hw = 1.56f32
+        let hh = 0.86f32
+        store_f(push.state_f32, fb + F_AIM_X, 1.0f32)
+        store_f(push.state_f32, fb + F_AIM_Y, 0.0f32)
+        store_f(push.state_f32, fb + F_ARENA_HW, hw)
+        store_f(push.state_f32, fb + F_ARENA_HH, hh)
+        store_f(push.state_f32, fb + F_SPAWN_CD, 0.45f32)
+
+        let seed = rng_next((wid + 1u32) * 0x9E37_79B9u32 ^ (push.seed_base * 0x85EB_CA6Bu32 + 1337u32))
+        store_u(push.state_u32, ub + U_HP, 5u32)
+        store_u(push.state_u32, ub + U_WAVE, 1u32)
+        store_u(push.state_u32, ub + U_COMBO, 1u32)
+        store_u(push.state_u32, ub + U_SCHEMA, SCHEMA_VERSION)
+
+        // Opening ring of 8 enemies so action starts on frame 1!
+        let rng = seed
+        let k: u32 = 0u32
+        while k < 12u32 {
+            let ang = k.to_f32() * 0.52359877f32 + rng_f01(rng) * 0.22f32
+            rng = rng_next(rng)
+            let rad = 0.62f32 + rng_f01(rng) * 0.20f32
+            let ex = gpu_clamp(gpu_cos(ang) * rad * 1.55f32, -hw * 0.92f32, hw * 0.92f32)
+            let ey = gpu_clamp(gpu_sin(ang) * rad * 0.95f32, -hh * 0.90f32, hh * 0.90f32)
+            let kind = if k == 2u32 { 3u32 } else if k == 8u32 { 3u32 } else if (k & 1u32) == 1u32 { 2u32 } else { 1u32 }
+            let hp = if kind == 3u32 { 3u32 } else if kind == 2u32 { 2u32 } else { 1u32 }
+            let eb = fb + F_ENEMIES + k * 4u32
+            let _ = eb
+            write_enemy(push.state_f32, push.state_u32, fb, ub, k, ex, ey, 0.0f32, 0.0f32, (kind << 8u32) | hp)
+            k += 1u32
+        }
+        store_u(push.state_u32, ub + U_ALIVE_ENEMIES, 12u32)
+        store_u(push.state_u32, ub + U_RNG, rng)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Entry Point 2: `@compute(1, 1, 1) cs_tick` — Step all `world_count` games 1 tick
+// ---------------------------------------------------------------------------
+
+@compute(1, 1, 1)
+pub fn cs_tick(push: SimPush, @builtin(global_id) gid: [u32; 3]) {
+    let wid = gid[0]
+    if wid < push.world_count {
+        let fb = wid * WORLD_F32_STRIDE
+        let ub = wid * WORLD_U32_STRIDE
+
+        let dt = gpu_clamp(push.dt, 0.001f32, 0.05f32)
+        let tick = load_u(push.state_u32, ub + U_TICK) + 1u32
+        store_u(push.state_u32, ub + U_TICK, tick)
+
+        let game_over = load_u(push.state_u32, ub + U_GAME_OVER)
+        let hw = load_f(push.state_f32, fb + F_ARENA_HW)
+        let hh = load_f(push.state_f32, fb + F_ARENA_HH)
+
+        // Decay visual effects even on game over so explosions finish gracefully
+        let shake = gpu_max(load_f(push.state_f32, fb + F_SHAKE) - dt * 2.8f32, 0.0f32)
+        let hit_flash = gpu_max(load_f(push.state_f32, fb + F_HIT_FLASH) - dt * 3.0f32, 0.0f32)
+        let shock_life = gpu_max(load_f(push.state_f32, fb + F_SHOCK_LIFE) - dt * 2.3f32, 0.0f32)
+        let shock_r = if shock_life > 0.0f32 {
+            load_f(push.state_f32, fb + F_SHOCK_R) + dt * 2.15f32
+        } else { 0.0f32 }
+        let shock_x = load_f(push.state_f32, fb + F_SHOCK_X)
+        let shock_y = load_f(push.state_f32, fb + F_SHOCK_Y)
+        let sim_time = load_f(push.state_f32, fb + F_TIME) + dt
+        let pulse = load_f(push.state_f32, fb + F_PULSE) + dt * 2.4f32
+
+        // Update sparks every tick
+        let sp: u32 = 0u32
+        while sp < MAX_SPARKS {
+            let meta = load_u(push.state_u32, ub + U_SPARK_META + sp)
+            let slife = meta & 0xFFFFu32
+            if slife > 0u32 {
+                let sb = fb + F_SPARKS + sp * 4u32
+                let sx = load_f(push.state_f32, sb + 0u32)
+                let sy = load_f(push.state_f32, sb + 1u32)
+                let svx = load_f(push.state_f32, sb + 2u32) * 0.94f32
+                let svy = load_f(push.state_f32, sb + 3u32) * 0.94f32
+                store_f(push.state_f32, sb + 0u32, sx + svx * dt)
+                store_f(push.state_f32, sb + 1u32, sy + svy * dt)
+                store_f(push.state_f32, sb + 2u32, svx)
+                store_f(push.state_f32, sb + 3u32, svy)
+                let nlife = slife - 1u32
+                let nmeta = if nlife == 0u32 { 0u32 } else { (meta & 0xFFFF_0000u32) | nlife }
+                store_u(push.state_u32, ub + U_SPARK_META + sp, nmeta)
+            }
+            sp += 1u32
+        }
+
+        store_f(push.state_f32, fb + F_TIME, sim_time)
+        store_f(push.state_f32, fb + F_PULSE, pulse)
+        store_f(push.state_f32, fb + F_SHAKE, shake)
+        store_f(push.state_f32, fb + F_HIT_FLASH, hit_flash)
+        store_f(push.state_f32, fb + F_SHOCK_R, shock_r)
+        store_f(push.state_f32, fb + F_SHOCK_LIFE, shock_life)
+
+        if game_over == 0u32 {
+            let px = load_f(push.state_f32, fb + F_PX)
+            let py = load_f(push.state_f32, fb + F_PY)
+            let vx = load_f(push.state_f32, fb + F_VX)
+            let vy = load_f(push.state_f32, fb + F_VY)
+            let aim_x = load_f(push.state_f32, fb + F_AIM_X)
+            let aim_y = load_f(push.state_f32, fb + F_AIM_Y)
+            let fire_cd = gpu_max(load_f(push.state_f32, fb + F_FIRE_CD) - dt, 0.0f32)
+            let dash_cd = gpu_max(load_f(push.state_f32, fb + F_DASH_CD) - dt, 0.0f32)
+            let dash_timer = gpu_max(load_f(push.state_f32, fb + F_DASH_TIMER) - dt, 0.0f32)
+            let iframe = gpu_max(load_f(push.state_f32, fb + F_IFRAME) - dt, 0.0f32)
+            let combo_timer = gpu_max(load_f(push.state_f32, fb + F_COMBO_TIMER) - dt, 0.0f32)
+            let spawn_cd = load_f(push.state_f32, fb + F_SPAWN_CD) - dt
+
+            let hp = load_u(push.state_u32, ub + U_HP)
+            let score = load_u(push.state_u32, ub + U_SCORE)
+            let kills = load_u(push.state_u32, ub + U_KILLS)
+            let wave = 1u32 + kills / 12u32
+            let combo = if combo_timer > 0.0f32 { load_u(push.state_u32, ub + U_COMBO) } else { 1u32 }
+            let rng = load_u(push.state_u32, ub + U_RNG)
+            let shots_fired = load_u(push.state_u32, ub + U_SHOTS)
+            let dashes_used = load_u(push.state_u32, ub + U_DASHES)
+            let orbs_taken = load_u(push.state_u32, ub + U_ORBS_TAKEN)
+            let spark_cur = load_u(push.state_u32, ub + U_SPARK_CUR)
+            let bh_x = load_f(push.state_f32, fb + F_BH_X)
+            let bh_y = load_f(push.state_f32, fb + F_BH_Y)
+            let bh_life = load_f(push.state_f32, fb + F_BH_LIFE)
+            let bh_cd = load_u(push.state_u32, ub + U_BH_CD)
+            let bh_burst = load_u(push.state_u32, ub + U_BH_BURST)
+            if bh_burst > 0u32 { bh_burst -= 1u32 }
+            let arc_x0 = load_f(push.state_f32, fb + F_ARC_X0)
+            let arc_y0 = load_f(push.state_f32, fb + F_ARC_Y0)
+            let arc_life = gpu_max(load_f(push.state_f32, fb + F_ARC_LIFE) - dt, 0.0f32)
+            let arc_t1 = load_u(push.state_u32, ub + U_ARC_T1)
+            let arc_t2 = load_u(push.state_u32, ub + U_ARC_T2)
+            let boss_x = load_f(push.state_f32, fb + F_BOSS_X)
+            let boss_y = load_f(push.state_f32, fb + F_BOSS_Y)
+            let boss_ang = load_f(push.state_f32, fb + F_BOSS_ANG)
+            let boss_ring_r = load_f(push.state_f32, fb + F_BOSS_RING_R)
+            let boss_hp = load_u(push.state_u32, ub + U_BOSS_HP)
+            let boss_shields = load_u(push.state_u32, ub + U_BOSS_SHIELDS)
+            let boss_ring_cd = load_u(push.state_u32, ub + U_BOSS_RING_CD)
+            let boss_respawn = load_u(push.state_u32, ub + U_BOSS_RESPAWN)
+
+            // 1. Controls: Live human input OR built-in GPU Autopilot (for multi-world QA!)
+            let move_x = 0.0f32
+            let move_y = 0.0f32
+            let want_fire = false
+            let want_dash = false
+
+            let autopilot = (push.input_bits & IN_AUTOPILOT) != 0u32
+            if autopilot {
+                let near_d2 = 99.0f32
+                let near_dx = 1.0f32
+                let near_dy = 0.0f32
+                let danger_x = 0.0f32
+                let danger_y = 0.0f32
+                let ai: u32 = 0u32
+                while ai < MAX_ENEMIES {
+                    if load_u(push.state_u32, ub + U_ENEMY_META + ai) != 0u32 {
+                        let eb = fb + F_ENEMIES + ai * 4u32
+                        let dx = load_f(push.state_f32, eb + 0u32) - px
+                        let dy = load_f(push.state_f32, eb + 1u32) - py
+                        let d2 = dx * dx + dy * dy + 0.002f32
+                        if d2 < near_d2 {
+                            near_d2 = d2
+                            near_dx = dx
+                            near_dy = dy
+                        }
+                        if d2 < 0.32f32 {
+                            let inv = 0.08f32 / d2
+                            danger_x = danger_x - dx * inv
+                            danger_y = danger_y - dy * inv
+                        }
+                    }
+                    ai += 1u32
+                }
+                let orbit_x = -py * 0.45f32 - px * 0.55f32
+                let orbit_y = px * 0.45f32 - py * 0.65f32
+                move_x = danger_x + orbit_x
+                move_y = danger_y + orbit_y
+                let al = safe_len(near_dx, near_dy)
+                aim_x = near_dx / al
+                aim_y = near_dy / al
+                want_fire = true
+                if near_d2 < 0.22f32 {
+                    want_dash = true
+                }
+            } else {
+                if (push.input_bits & IN_LEFT) != 0u32 { move_x = move_x - 1.0f32 }
+                if (push.input_bits & IN_RIGHT) != 0u32 { move_x = move_x + 1.0f32 }
+                if (push.input_bits & IN_UP) != 0u32 { move_y = move_y + 1.0f32 }
+                if (push.input_bits & IN_DOWN) != 0u32 { move_y = move_y - 1.0f32 }
+                let adx = push.aim_x - px
+                let ady = push.aim_y - py
+                let al = safe_len(adx, ady)
+                if al > 0.005f32 {
+                    aim_x = adx / al
+                    aim_y = ady / al
+                }
+                want_fire = (push.input_bits & IN_FIRE) != 0u32
+                want_dash = (push.input_bits & IN_DASH) != 0u32
+            }
+
+            let mlen = safe_len(move_x, move_y)
+            if mlen > 0.01f32 {
+                move_x = move_x / mlen
+                move_y = move_y / mlen
+            } else {
+                move_x = 0.0f32
+                move_y = 0.0f32
+            }
+
+            // Phase Dash (invulnerable burst + expanding shockwave ring!)
+            if want_dash && dash_cd <= 0.0f32 {
+                let ddx = if mlen > 0.01f32 { move_x } else { aim_x }
+                let ddy = if mlen > 0.01f32 { move_y } else { aim_y }
+                vx = ddx * 3.15f32
+                vy = ddy * 3.15f32
+                dash_timer = 0.19f32
+                dash_cd = 1.15f32
+                iframe = gpu_max(iframe, 0.28f32)
+                shock_x = px
+                shock_y = py
+                shock_r = 0.07f32
+                shock_life = 1.0f32
+                shake = gpu_max(shake, 0.32f32)
+                dashes_used += 1u32
+                let k: u32 = 0u32
+                while k < 10u32 {
+                    rng = rng_next(rng)
+                    let a = k.to_f32() * 0.6283185f32 + rng_f01(rng) * 0.3f32
+                    let sidx = spark_cur % MAX_SPARKS
+                    spark_cur += 1u32
+                    emit_spark(
+                        push.state_f32, push.state_u32, fb, ub, sidx,
+                        px, py, gpu_cos(a) * 1.4f32 - ddx * 0.8f32, gpu_sin(a) * 1.4f32 - ddy * 0.8f32,
+                        (1u32 << 16u32) | 26u32,
+                    )
+                    k += 1u32
+                }
+            }
+
+            // Smooth arcade acceleration & drag
+            let accel = if dash_timer > 0.0f32 { 3.5f32 } else { 9.2f32 }
+            let drag = if dash_timer > 0.0f32 { 0.94f32 } else { 0.87f32 }
+            vx = (vx + move_x * accel * dt) * drag
+            vy = (vy + move_y * accel * dt) * drag
+            let max_spd = if dash_timer > 0.0f32 { 3.3f32 } else { 1.25f32 }
+            let spd = safe_len(vx, vy)
+            if spd > max_spd {
+                vx = vx * (max_spd / spd)
+                vy = vy * (max_spd / spd)
+            }
+
+            px = px + vx * dt
+            py = py + vy * dt
+
+            let pad = 0.055f32
+            if px < -hw + pad { px = -hw + pad; vx = gpu_abs(vx) * 0.4f32 }
+            if px > hw - pad { px = hw - pad; vx = -gpu_abs(vx) * 0.4f32 }
+            if py < -hh + pad { py = -hh + pad; vy = gpu_abs(vy) * 0.4f32 }
+            if py > hh - pad { py = hh - pad; vy = -gpu_abs(vy) * 0.4f32 }
+
+            // Twin-plasma cannon fire (upgrades to triple-spread at combo >= 6!)
+            if want_fire && fire_cd <= 0.0f32 {
+                fire_cd = 0.088f32
+                let bspd = 2.85f32
+                let perp_x = -aim_y
+                let perp_y = aim_x
+                let muzzle = 0.055f32
+                let want_n = if combo >= 6u32 { 3u32 } else { 2u32 }
+                let fired_here: u32 = 0u32
+                let bslot: u32 = 0u32
+                while bslot < MAX_BULLETS {
+                    if fired_here >= want_n { break }
+                    if load_u(push.state_u32, ub + U_BULLET_LIFE + bslot) == 0u32 {
+                        let lat = if fired_here == 0u32 { 0.018f32 } else if fired_here == 1u32 { -0.018f32 } else { 0.0f32 }
+                        let spread = if fired_here == 0u32 { 0.08f32 } else if fired_here == 1u32 { -0.08f32 } else { 0.0f32 }
+                        let spd_mul = if fired_here == 2u32 { 1.12f32 } else { 1.0f32 }
+                        let bb = fb + F_BULLETS + bslot * 4u32
+                        store_f(push.state_f32, bb + 0u32, px + aim_x * muzzle + perp_x * lat)
+                        store_f(push.state_f32, bb + 1u32, py + aim_y * muzzle + perp_y * lat)
+                        store_f(push.state_f32, bb + 2u32, aim_x * (bspd * spd_mul) + perp_x * spread)
+                        store_f(push.state_f32, bb + 3u32, aim_y * (bspd * spd_mul) + perp_y * spread)
+                        store_u(push.state_u32, ub + U_BULLET_LIFE + bslot, 80u32)
+                        fired_here += 1u32
+                        shots_fired += 1u32
+                    }
+                    bslot += 1u32
+                }
+            }
+
+            // 2. Step bullets & check arena wall expiry
+            let alive_bullets: u32 = 0u32
+            let bi: u32 = 0u32
+            while bi < MAX_BULLETS {
+                let blife = load_u(push.state_u32, ub + U_BULLET_LIFE + bi)
+                if blife > 0u32 {
+                    let bb = fb + F_BULLETS + bi * 4u32
+                    let bx = load_f(push.state_f32, bb + 0u32) + load_f(push.state_f32, bb + 2u32) * dt
+                    let by = load_f(push.state_f32, bb + 1u32) + load_f(push.state_f32, bb + 3u32) * dt
+                    if gpu_abs(bx) > hw || gpu_abs(by) > hh || blife == 1u32 {
+                        store_u(push.state_u32, ub + U_BULLET_LIFE + bi, 0u32)
+                    } else {
+                        store_f(push.state_f32, bb + 0u32, bx)
+                        store_f(push.state_f32, bb + 1u32, by)
+                        store_u(push.state_u32, ub + U_BULLET_LIFE + bi, blife - 1u32)
+                        alive_bullets += 1u32
+                    }
+                }
+                bi += 1u32
+            }
+
+            // 3. Wave Spawner
+            if spawn_cd <= 0.0f32 {
+                spawn_cd = gpu_max(0.14f32, 0.44f32 - wave.to_f32() * 0.045f32)
+                let spawn_n = if wave >= 2u32 { 2u32 } else { 1u32 }
+                let sn: u32 = 0u32
+                while sn < spawn_n {
+                    let slot: u32 = MAX_ENEMIES
+                    let fs: u32 = 0u32
+                    while fs < MAX_ENEMIES {
+                        if load_u(push.state_u32, ub + U_ENEMY_META + fs) == 0u32 {
+                            slot = fs
+                            break
+                        }
+                        fs += 1u32
+                    }
+                    if slot < MAX_ENEMIES {
+                        rng = rng_next(rng)
+                        let side = rng & 3u32
+                        rng = rng_next(rng)
+                        let u = rng_f01(rng) * 2.0f32 - 1.0f32
+                        let ex = if side == 0u32 { -hw * 0.94f32 }
+                            else if side == 1u32 { hw * 0.94f32 }
+                            else { u * hw * 0.90f32 }
+                        let ey = if side == 2u32 { -hh * 0.92f32 }
+                            else if side == 3u32 { hh * 0.92f32 }
+                            else { u * hh * 0.88f32 }
+                        rng = rng_next(rng)
+                        let roll = rng % 100u32
+                        let kind = if roll < 58u32 { 1u32 }
+                            else if roll < 86u32 { 2u32 }
+                            else if wave >= 2u32 { 3u32 } else { 2u32 }
+                        let ehp0 = if kind == 3u32 { 3u32 } else if kind == 2u32 { 2u32 } else { 1u32 }
+                        write_enemy(push.state_f32, push.state_u32, fb, ub, slot, ex, ey, 0.0f32, 0.0f32, (kind << 8u32) | ehp0)
+                    }
+                    sn += 1u32
+                }
+            }
+
+            // 3b. Black Hole Gravity Vortex (3s active + 2s cooldown = 5s cycle)
+            if bh_life > 0.0f32 {
+                bh_life = bh_life - dt
+                if bh_life <= 0.0f32 {
+                    bh_life = 0.0f32
+                    bh_burst = 45u32
+                    bh_cd = 120u32
+                    shock_x = bh_x
+                    shock_y = bh_y
+                    shock_r = 0.08f32
+                    shock_life = 1.0f32
+                    shake = gpu_max(shake, 0.55f32)
+                    let bk: u32 = 0u32
+                    while bk < 8u32 {
+                        let a = bk.to_f32() * 0.785398f32
+                        let sidx = spark_cur % MAX_SPARKS
+                        spark_cur += 1u32
+                        emit_spark(
+                            push.state_f32, push.state_u32, fb, ub, sidx,
+                            bh_x, bh_y, gpu_cos(a) * 1.9f32, gpu_sin(a) * 1.9f32,
+                            (3u32 << 16u32) | 30u32,
+                        )
+                        bk += 1u32
+                    }
+                }
+            } else if bh_cd > 0u32 {
+                bh_cd -= 1u32
+            } else {
+                rng = rng_next(rng)
+                bh_x = (rng_f01(rng) * 2.0f32 - 1.0f32) * hw * 0.60f32
+                rng = rng_next(rng)
+                bh_y = (rng_f01(rng) * 2.0f32 - 1.0f32) * hh * 0.56f32
+                bh_life = 3.0f32
+                bh_cd = 120u32
+            }
+
+            // 3c. Neon Mothership Boss (rotating dreadnought + 6 orbiting shields + radial plasma rings)
+            if boss_hp == 0u32 {
+                if boss_respawn > 0u32 {
+                    boss_respawn -= 1u32
+                } else {
+                    boss_x = hw * 0.55f32
+                    boss_y = 0.0f32
+                    boss_ang = 0.0f32
+                    boss_ring_r = 0.0f32
+                    boss_hp = 24u32
+                    boss_shields = 0x3Fu32
+                    boss_ring_cd = 90u32
+                }
+            }
+            if boss_hp > 0u32 {
+                let btx = gpu_cos(sim_time * 0.48f32) * hw * 0.56f32
+                let bty = gpu_sin(sim_time * 0.96f32) * hh * 0.46f32
+                let bstep = gpu_min(dt * 1.8f32, 1.0f32)
+                boss_x = boss_x + (btx - boss_x) * bstep
+                boss_y = boss_y + (bty - boss_y) * bstep
+                boss_ang = boss_ang + dt * 0.95f32
+                if boss_ring_r > 0.0f32 {
+                    boss_ring_r = boss_ring_r + dt * 0.92f32
+                    let prd = safe_len(px - boss_x, py - boss_y)
+                    if gpu_abs(prd - boss_ring_r) < 0.036f32 && iframe <= 0.0f32 && dash_timer <= 0.0f32 {
+                        if hp > 0u32 { hp -= 1u32 }
+                        iframe = 1.05f32
+                        hit_flash = 1.0f32
+                        shake = 0.65f32
+                        combo = 1u32
+                        combo_timer = 0.0f32
+                        if hp == 0u32 { game_over = 1u32 }
+                    }
+                    if boss_ring_r > 1.35f32 { boss_ring_r = 0.0f32 }
+                } else if boss_ring_cd > 0u32 {
+                    boss_ring_cd -= 1u32
+                } else {
+                    boss_ring_r = 0.14f32
+                    boss_ring_cd = 150u32
+                }
+                let bbi: u32 = 0u32
+                while bbi < MAX_BULLETS {
+                    if boss_hp > 0u32 && load_u(push.state_u32, ub + U_BULLET_LIFE + bbi) > 0u32 {
+                        let bb = fb + F_BULLETS + bbi * 4u32
+                        let bdx = load_f(push.state_f32, bb + 0u32) - boss_x
+                        let bdy = load_f(push.state_f32, bb + 1u32) - boss_y
+                        let bd2 = bdx * bdx + bdy * bdy
+                        if bd2 < 0.044f32 && bd2 > 0.017f32 && boss_shields != 0u32 {
+                            let bd = safe_len(bdx, bdy)
+                            let bnx = bdx / bd
+                            let bny = bdy / bd
+                            let si: u32 = 0u32
+                            while si < 6u32 {
+                                let sbit = 1u32 << si
+                                if (boss_shields & sbit) != 0u32 {
+                                    let sa = -boss_ang * 1.3f32 + si.to_f32() * 1.0471975f32
+                                    if bnx * gpu_cos(sa) + bny * gpu_sin(sa) > 0.86f32 {
+                                        boss_shields = boss_shields ^ sbit
+                                        store_u(push.state_u32, ub + U_BULLET_LIFE + bbi, 0u32)
+                                        if alive_bullets > 0u32 { alive_bullets -= 1u32 }
+                                        shake = gpu_max(shake, 0.18f32)
+                                        break
+                                    }
+                                }
+                                si += 1u32
+                            }
+                        } else if bd2 < 0.019f32 {
+                            store_u(push.state_u32, ub + U_BULLET_LIFE + bbi, 0u32)
+                            if alive_bullets > 0u32 { alive_bullets -= 1u32 }
+                            boss_hp -= 1u32
+                            if boss_hp == 0u32 {
+                                score += 2500u32 * combo
+                                kills += 1u32
+                                boss_respawn = 480u32
+                                boss_ring_r = 0.0f32
+                                shock_x = boss_x
+                                shock_y = boss_y
+                                shock_r = 0.08f32
+                                shock_life = 1.0f32
+                                shake = 0.75f32
+                            }
+                        }
+                    }
+                    bbi += 1u32
+                }
+            }
+
+            // 4. Step Enemies: Flocking Steering, Bullet/Shockwave Kills, Player Damage
+            let alive_enemies: u32 = 0u32
+            let ei: u32 = 0u32
+            while ei < MAX_ENEMIES {
+                let meta = load_u(push.state_u32, ub + U_ENEMY_META + ei)
+                if meta != 0u32 {
+                    let kind = (meta >> 8u32) & 0xFFu32
+                    let ehp = meta & 0xFFu32
+                    let eb = fb + F_ENEMIES + ei * 4u32
+                    let ex = load_f(push.state_f32, eb + 0u32)
+                    let ey = load_f(push.state_f32, eb + 1u32)
+                    let evx = load_f(push.state_f32, eb + 2u32)
+                    let evy = load_f(push.state_f32, eb + 3u32)
+
+                    let to_px = px - ex
+                    let to_py = py - ey
+                    let pdist = safe_len(to_px, to_py)
+                    let dir_x = to_px / pdist
+                    let dir_y = to_py / pdist
+                    let tgt_spd = if kind == 1u32 { 0.56f32 + wave.to_f32() * 0.025f32 }
+                        else if kind == 2u32 { 0.50f32 + wave.to_f32() * 0.02f32 }
+                        else { 0.34f32 + wave.to_f32() * 0.015f32 }
+                    let flank = if kind == 2u32 { 0.55f32 } else { 0.0f32 }
+                    let steer_x = dir_x - dir_y * flank
+                    let steer_y = dir_y + dir_x * flank
+
+                    let sep_x = 0.0f32
+                    let sep_y = 0.0f32
+                    let nk: u32 = 1u32
+                    while nk <= 8u32 {
+                        let oi = (ei + nk * 7u32) % MAX_ENEMIES
+                        if load_u(push.state_u32, ub + U_ENEMY_META + oi) != 0u32 {
+                            let ob = fb + F_ENEMIES + oi * 4u32
+                            let dx = ex - load_f(push.state_f32, ob + 0u32)
+                            let dy = ey - load_f(push.state_f32, ob + 1u32)
+                            let d2 = dx * dx + dy * dy
+                            if d2 > 1.0e-6f32 && d2 < 0.018f32 {
+                                let inv = 0.008f32 / d2
+                                sep_x = sep_x + dx * inv
+                                sep_y = sep_y + dy * inv
+                            }
+                        }
+                        nk += 1u32
+                    }
+
+                    evx = evx * 0.91f32 + (steer_x * tgt_spd + sep_x) * (dt * 4.8f32)
+                    evy = evy * 0.91f32 + (steer_y * tgt_spd + sep_y) * (dt * 4.8f32)
+
+                    if bh_life > 0.0f32 {
+                        let vdx = bh_x - ex
+                        let vdy = bh_y - ey
+                        let vd = safe_len(vdx, vdy)
+                        if vd < 0.72f32 {
+                            let vnx = vdx / vd
+                            let vny = vdy / vd
+                            let vpull = (0.72f32 - vd) * 6.5f32
+                            evx = evx + (vnx * 1.15f32 - vny * 0.95f32) * vpull * dt
+                            evy = evy + (vny * 1.15f32 + vnx * 0.95f32) * vpull * dt
+                        }
+                    }
+
+                    if shock_life > 0.05f32 {
+                        let sdx = ex - shock_x
+                        let sdy = ey - shock_y
+                        let sd = safe_len(sdx, sdy)
+                        if gpu_abs(sd - shock_r) < 0.085f32 {
+                            evx = evx + (sdx / sd) * 2.2f32
+                            evy = evy + (sdy / sd) * 2.2f32
+                            if ehp > 1u32 { ehp = ehp - 1u32 } else { ehp = 0u32 }
+                        }
+                    }
+
+                    ex = gpu_clamp(ex + evx * dt, -hw + 0.04f32, hw - 0.04f32)
+                    ey = gpu_clamp(ey + evy * dt, -hh + 0.04f32, hh - 0.04f32)
+
+                    let hit_rad2 = if kind == 3u32 { 0.0046f32 } else { 0.0030f32 }
+                    if ehp > 0u32 {
+                        let bj: u32 = 0u32
+                        while bj < MAX_BULLETS {
+                            if load_u(push.state_u32, ub + U_BULLET_LIFE + bj) > 0u32 {
+                                let bb = fb + F_BULLETS + bj * 4u32
+                                let bdx = ex - load_f(push.state_f32, bb + 0u32)
+                                let bdy = ey - load_f(push.state_f32, bb + 1u32)
+                                if bdx * bdx + bdy * bdy < hit_rad2 {
+                                    store_u(push.state_u32, ub + U_BULLET_LIFE + bj, 0u32)
+                                    if alive_bullets > 0u32 { alive_bullets -= 1u32 }
+                                    ehp = ehp - 1u32
+                                    rng = rng_next(rng)
+                                    let sa = rng_f01(rng) * 6.283185f32
+                                    let sidx = spark_cur % MAX_SPARKS
+                                    spark_cur += 1u32
+                                    let sb = fb + F_SPARKS + sidx * 4u32
+                                    store_f(push.state_f32, sb + 0u32, ex)
+                                    store_f(push.state_f32, sb + 1u32, ey)
+                                    store_f(push.state_f32, sb + 2u32, gpu_cos(sa) * 1.1f32)
+                                    store_f(push.state_f32, sb + 3u32, gpu_sin(sa) * 1.1f32)
+                                    store_u(push.state_u32, ub + U_SPARK_META + sidx, (kind << 16u32) | 18u32)
+                                    if ehp == 0u32 { break }
+                                }
+                            }
+                            bj += 1u32
+                        }
+                    }
+
+                    if ehp == 0u32 {
+                        store_u(push.state_u32, ub + U_ENEMY_META + ei, 0u32)
+                        kills += 1u32
+                        if combo < 16u32 { combo += 1u32 }
+                        combo_timer = 2.6f32
+                        let pts = (if kind == 3u32 { 300u32 } else if kind == 2u32 { 150u32 } else { 100u32 }) * combo
+                        score += pts
+                        // Chain-Lightning Overdrive at combo >= 6: arc to 2 nearby enemies & damage them
+                        if combo >= 6u32 {
+                            let t1: u32 = MAX_ENEMIES
+                            let t2: u32 = MAX_ENEMIES
+                            let b1 = 0.55f32
+                            let b2 = 0.55f32
+                            let ci: u32 = 0u32
+                            while ci < MAX_ENEMIES {
+                                if ci != ei && load_u(push.state_u32, ub + U_ENEMY_META + ci) != 0u32 {
+                                    let cb = fb + F_ENEMIES + ci * 4u32
+                                    let cdx = load_f(push.state_f32, cb + 0u32) - ex
+                                    let cdy = load_f(push.state_f32, cb + 1u32) - ey
+                                    let cd2 = cdx * cdx + cdy * cdy
+                                    if cd2 < b1 {
+                                        b2 = b1
+                                        t2 = t1
+                                        b1 = cd2
+                                        t1 = ci
+                                    } else if cd2 < b2 {
+                                        b2 = cd2
+                                        t2 = ci
+                                    }
+                                }
+                                ci += 1u32
+                            }
+                            if t1 < MAX_ENEMIES {
+                                arc_x0 = ex
+                                arc_y0 = ey
+                                arc_life = 0.24f32
+                                arc_t1 = t1
+                                arc_t2 = t2
+                                let m1 = load_u(push.state_u32, ub + U_ENEMY_META + t1)
+                                let h1 = m1 & 0xFFu32
+                                if h1 <= 1u32 {
+                                    store_u(push.state_u32, ub + U_ENEMY_META + t1, 0u32)
+                                    kills += 1u32
+                                    score += 120u32 * combo
+                                    if t1 < ei && alive_enemies > 0u32 { alive_enemies -= 1u32 }
+                                } else {
+                                    store_u(push.state_u32, ub + U_ENEMY_META + t1, (m1 & 0xFF00u32) | (h1 - 1u32))
+                                }
+                                if t2 < MAX_ENEMIES {
+                                    let m2 = load_u(push.state_u32, ub + U_ENEMY_META + t2)
+                                    let h2 = m2 & 0xFFu32
+                                    if h2 <= 1u32 {
+                                        store_u(push.state_u32, ub + U_ENEMY_META + t2, 0u32)
+                                        kills += 1u32
+                                        score += 120u32 * combo
+                                        if t2 < ei && alive_enemies > 0u32 { alive_enemies -= 1u32 }
+                                    } else {
+                                        store_u(push.state_u32, ub + U_ENEMY_META + t2, (m2 & 0xFF00u32) | (h2 - 1u32))
+                                    }
+                                }
+                            }
+                        }
+                        shake = gpu_max(shake, if kind == 3u32 { 0.42f32 } else { 0.14f32 })
+                        // Drop 1 orb (2 for Brute + bonus shockwave!)
+                        let orb_n = if kind == 3u32 { 2u32 } else { 1u32 }
+                        let odrop: u32 = 0u32
+                        let os: u32 = 0u32
+                        while os < MAX_ORBS {
+                            if odrop >= orb_n { break }
+                            if load_u(push.state_u32, ub + U_ORB_LIFE + os) == 0u32 {
+                                let ob = fb + F_ORBS + os * 4u32
+                                store_f(push.state_f32, ob + 0u32, ex + odrop.to_f32() * 0.04f32)
+                                store_f(push.state_f32, ob + 1u32, ey)
+                                store_f(push.state_f32, ob + 2u32, evx * 0.25f32)
+                                store_f(push.state_f32, ob + 3u32, evy * 0.25f32)
+                                store_u(push.state_u32, ub + U_ORB_LIFE + os, 420u32)
+                                odrop += 1u32
+                            }
+                            os += 1u32
+                        }
+                        if kind == 3u32 {
+                            shock_x = ex
+                            shock_y = ey
+                            shock_r = 0.05f32
+                            shock_life = 0.85f32
+                        }
+                        let burst_n = if kind == 3u32 { 12u32 } else { 6u32 }
+                        let bk: u32 = 0u32
+                        while bk < burst_n {
+                            rng = rng_next(rng)
+                            let a = bk.to_f32() * (6.283185f32 / burst_n.to_f32()) + rng_f01(rng) * 0.4f32
+                            let spv = 0.8f32 + rng_f01(rng) * 1.4f32
+                            let sidx = spark_cur % MAX_SPARKS
+                            spark_cur += 1u32
+                            let sb = fb + F_SPARKS + sidx * 4u32
+                            store_f(push.state_f32, sb + 0u32, ex)
+                            store_f(push.state_f32, sb + 1u32, ey)
+                            store_f(push.state_f32, sb + 2u32, gpu_cos(a) * spv)
+                            store_f(push.state_f32, sb + 3u32, gpu_sin(a) * spv)
+                            store_u(push.state_u32, ub + U_SPARK_META + sidx, (kind << 16u32) | 28u32)
+                            bk += 1u32
+                        }
+                    } else {
+                        store_f(push.state_f32, eb + 0u32, ex)
+                        store_f(push.state_f32, eb + 1u32, ey)
+                        store_f(push.state_f32, eb + 2u32, evx)
+                        store_f(push.state_f32, eb + 3u32, evy)
+                        store_u(push.state_u32, ub + U_ENEMY_META + ei, (kind << 8u32) | ehp)
+                        alive_enemies += 1u32
+
+                        let pdx = ex - px
+                        let pdy = ey - py
+                        if pdx * pdx + pdy * pdy < 0.0038f32 && iframe <= 0.0f32 {
+                            if hp > 0u32 { hp -= 1u32 }
+                            iframe = 1.05f32
+                            hit_flash = 1.0f32
+                            shake = 0.65f32
+                            combo = 1u32
+                            combo_timer = 0.0f32
+                            shock_x = px
+                            shock_y = py
+                            shock_r = 0.06f32
+                            shock_life = 0.9f32
+                            if hp == 0u32 {
+                                game_over = 1u32
+                            }
+                        }
+                    }
+                }
+                ei += 1u32
+            }
+
+            // 5. Step Energy Orbs (magnetic pickup toward player!)
+            let oi: u32 = 0u32
+            while oi < MAX_ORBS {
+                let olife = load_u(push.state_u32, ub + U_ORB_LIFE + oi)
+                if olife > 0u32 {
+                    let ob = fb + F_ORBS + oi * 4u32
+                    let ox = load_f(push.state_f32, ob + 0u32)
+                    let oy = load_f(push.state_f32, ob + 1u32)
+                    let ovx = load_f(push.state_f32, ob + 2u32) * 0.92f32
+                    let ovy = load_f(push.state_f32, ob + 3u32) * 0.92f32
+                    let dx = px - ox
+                    let dy = py - oy
+                    let d = safe_len(dx, dy)
+                    if d < 0.34f32 {
+                        let pull = (0.34f32 - d) * 14.0f32
+                        ovx = ovx + (dx / d) * pull * dt
+                        ovy = ovy + (dy / d) * pull * dt
+                    }
+                    if bh_life > 0.0f32 {
+                        let odx = bh_x - ox
+                        let ody = bh_y - oy
+                        let od = safe_len(odx, ody)
+                        if od < 0.65f32 {
+                            let onx = odx / od
+                            let ony = ody / od
+                            let opull = (0.65f32 - od) * 7.5f32
+                            ovx = ovx + (onx * 1.1f32 - ony * 1.0f32) * opull * dt
+                            ovy = ovy + (ony * 1.1f32 + onx * 1.0f32) * opull * dt
+                        }
+                    }
+                    ox = ox + ovx * dt
+                    oy = oy + ovy * dt
+                    if d < 0.062f32 {
+                        store_u(push.state_u32, ub + U_ORB_LIFE + oi, 0u32)
+                        score += 50u32 * combo
+                        combo_timer = gpu_max(combo_timer, 2.2f32)
+                        orbs_taken += 1u32
+                        let sidx = spark_cur % MAX_SPARKS
+                        spark_cur += 1u32
+                        let sb = fb + F_SPARKS + sidx * 4u32
+                        store_f(push.state_f32, sb + 0u32, ox)
+                        store_f(push.state_f32, sb + 1u32, oy)
+                        store_f(push.state_f32, sb + 2u32, 0.0f32)
+                        store_f(push.state_f32, sb + 3u32, 0.45f32)
+                        store_u(push.state_u32, ub + U_SPARK_META + sidx, (4u32 << 16u32) | 16u32)
+                    } else if olife == 1u32 {
+                        store_u(push.state_u32, ub + U_ORB_LIFE + oi, 0u32)
+                    } else {
+                        store_f(push.state_f32, ob + 0u32, ox)
+                        store_f(push.state_f32, ob + 1u32, oy)
+                        store_f(push.state_f32, ob + 2u32, ovx)
+                        store_f(push.state_f32, ob + 3u32, ovy)
+                        store_u(push.state_u32, ub + U_ORB_LIFE + oi, olife - 1u32)
+                    }
+                }
+                oi += 1u32
+            }
+
+            // Write back updated world state
+            store_f(push.state_f32, fb + F_PX, px)
+            store_f(push.state_f32, fb + F_PY, py)
+            store_f(push.state_f32, fb + F_VX, vx)
+            store_f(push.state_f32, fb + F_VY, vy)
+            store_f(push.state_f32, fb + F_AIM_X, aim_x)
+            store_f(push.state_f32, fb + F_AIM_Y, aim_y)
+            store_f(push.state_f32, fb + F_FIRE_CD, fire_cd)
+            store_f(push.state_f32, fb + F_DASH_CD, dash_cd)
+            store_f(push.state_f32, fb + F_DASH_TIMER, dash_timer)
+            store_f(push.state_f32, fb + F_IFRAME, iframe)
+            store_f(push.state_f32, fb + F_SHAKE, shake)
+            store_f(push.state_f32, fb + F_SPAWN_CD, spawn_cd)
+            store_f(push.state_f32, fb + F_SHOCK_X, shock_x)
+            store_f(push.state_f32, fb + F_SHOCK_Y, shock_y)
+            store_f(push.state_f32, fb + F_SHOCK_R, shock_r)
+            store_f(push.state_f32, fb + F_SHOCK_LIFE, shock_life)
+            store_f(push.state_f32, fb + F_COMBO_TIMER, combo_timer)
+            store_f(push.state_f32, fb + F_HIT_FLASH, hit_flash)
+            store_f(push.state_f32, fb + F_BH_X, bh_x)
+            store_f(push.state_f32, fb + F_BH_Y, bh_y)
+            store_f(push.state_f32, fb + F_BH_LIFE, bh_life)
+            store_f(push.state_f32, fb + F_BOSS_X, boss_x)
+            store_f(push.state_f32, fb + F_BOSS_Y, boss_y)
+            store_f(push.state_f32, fb + F_BOSS_ANG, boss_ang)
+            store_f(push.state_f32, fb + F_BOSS_RING_R, boss_ring_r)
+            store_f(push.state_f32, fb + F_ARC_X0, arc_x0)
+            store_f(push.state_f32, fb + F_ARC_Y0, arc_y0)
+            store_f(push.state_f32, fb + F_ARC_LIFE, arc_life)
+
+            store_u(push.state_u32, ub + U_HP, hp)
+            store_u(push.state_u32, ub + U_SCORE, score)
+            store_u(push.state_u32, ub + U_KILLS, kills)
+            store_u(push.state_u32, ub + U_WAVE, wave)
+            store_u(push.state_u32, ub + U_COMBO, combo)
+            store_u(push.state_u32, ub + U_RNG, rng)
+            store_u(push.state_u32, ub + U_GAME_OVER, game_over)
+            store_u(push.state_u32, ub + U_ALIVE_ENEMIES, alive_enemies)
+            store_u(push.state_u32, ub + U_ALIVE_BULLETS, alive_bullets)
+            store_u(push.state_u32, ub + U_DASHES, dashes_used)
+            store_u(push.state_u32, ub + U_SHOTS, shots_fired)
+            store_u(push.state_u32, ub + U_ORBS_TAKEN, orbs_taken)
+            store_u(push.state_u32, ub + U_SPARK_CUR, spark_cur)
+            store_u(push.state_u32, ub + U_BH_CD, bh_cd)
+            store_u(push.state_u32, ub + U_BH_BURST, bh_burst)
+            store_u(push.state_u32, ub + U_ARC_T1, arc_t1)
+            store_u(push.state_u32, ub + U_ARC_T2, arc_t2)
+            store_u(push.state_u32, ub + U_BOSS_HP, boss_hp)
+            store_u(push.state_u32, ub + U_BOSS_SHIELDS, boss_shields)
+            store_u(push.state_u32, ub + U_BOSS_RING_CD, boss_ring_cd)
+            store_u(push.state_u32, ub + U_BOSS_RESPAWN, boss_respawn)
+        }
+    }
+}

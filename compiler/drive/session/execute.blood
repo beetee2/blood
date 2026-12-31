@@ -643,8 +643,9 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
     // tests (`LoadPurpose.Ordinary`, not a `.Compiler` `.Tool` root), route
     // the build onto the private `k2-cache/build` cursor instead of repeating
     // `LayoutChanged`.
-    let build = cmd is .Build { kind, emit_ir: false, emit_spirv: false, state_type: .None, .. } &&
-        build_product_kind_ok(kind) && request.mode is .Incremental && !image
+    let spirv_build = cmd is .Build { emit_spirv: true, .. } && request.mode is .Incremental && !image
+    let build = (cmd is .Build { kind, emit_ir: false, emit_spirv: false, state_type: .None, .. } &&
+        build_product_kind_ok(kind) && request.mode is .Incremental && !image) || spirv_build
     let cache_root = k2_cache_dir(db)
     let script_default_ns = opts.script_source is .Some(s) && s.default_ns != ""
     let has_private_build = !script_default_ns && build && !inv.frozen &&
@@ -729,7 +730,7 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
             .Err(err) => return qv2_run_open_err(err, store_dir, fmt)
         }
     } else { .None }
-    let demand: CheckoutTextUse = if image { .Image } else if build || (frozen_build && cmd is .Build { emit_ir: false, emit_spirv: false, .. }) { .LazySource } else { .Check }
+    let demand: CheckoutTextUse = if image { .Image } else if (build && !spirv_build) || (frozen_build && cmd is .Build { emit_ir: false, emit_spirv: false, .. }) { .LazySource } else { .Check }
     let std_cache = if image && inv.frozen { Option<str>.None } else { lib.pack_path(request.mode) }
     let stat_path = "${request.cache_dir}/sources.stat"
     let stat_key: Option<blood.Hash> = if probed_key_set { probed_key } else if read_stats { stat_v3_root_key(disk, root) } else { Option<blood.Hash>.None }
@@ -884,7 +885,7 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
                 if use_stats { request.checkout = .Some(digest) } else { scoped_checkout = .Some(digest) }
             }
         }
-        if build || image {
+        if (build && !spirv_build) || image {
             let content = checkout_content_digest(lib.key, capture.delta, capture.digests, program)
             if build_product_key(disk, inv, root, lib, identity, request, content) is .Some((slot, key)) {
                 product.slot = .Some(slot)
@@ -1067,7 +1068,9 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
     let shape = try { qv2_build_shape(mut owner, decls, program, cmd)? } catch {
         HostRefusal { text, reason } => return qv2_host_refused(HostRefusal { text, reason }, fmt, 1u8)
     }
-    let closed = if sites.reuse is .Some((_, runtime)) { blood.query.CloseTarget { runtime: runtime.clone(), ..target } }
+    let is_spirv = cmd is .Build { emit_spirv: true, .. }
+    let closed = if is_spirv { blood.query.CloseTarget { runtime: [], ..target } }
+        else if sites.reuse is .Some((_, runtime)) { blood.query.CloseTarget { runtime: runtime.clone(), ..target } }
         else if sites.library.catalog is .Some(c) { blood.query.CloseTarget { runtime: c.runtime.clone(), ..target } }
         else { qv2_runtime(mut owner, decls, target) }
     closed.exports = shape.exports.clone()
@@ -1127,7 +1130,12 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
             catch { HostRefusal { text, reason } => return qv2_host_refused(HostRefusal { text, reason }, fmt, 1u8) }
     }
     if request.index is .BranchGreen && cmd is .Build {
-        request.cache_dir = "$cache_root/selected-build"
+        request.cache_dir = if is_spirv {
+            let spv_key = blood.digest("b2.drive.spirv_cache.v1", blood_core.packed(shape.canonical_name)).hex()
+            "$cache_root/selected-spirv-$spv_key"
+        } else {
+            "$cache_root/selected-build"
+        }
         if request.mode is .Incremental { request.borrow_dir = .Some(cache_root.clone()) }
     } else if request.index is .BranchGreen && request.mode is .Incremental &&
         cmd is .Check { names, .. } && names.len() != 0 && request.cache_dir != cache_root {

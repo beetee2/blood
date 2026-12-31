@@ -33,6 +33,7 @@ pub const BUF_UNIFORM: u32 = 0x0040u32
 pub const BUF_STORAGE: u32 = 0x0080u32
 pub const BUF_INDIRECT: u32 = 0x0100u32
 pub const BUF_DEVICE_ADDR: u32 = 0x0200u32
+pub const BUF_ACCEL_INPUT: u32 = 0x0400u32
 
 @inline @budget(max_heap_allocs: 0) pub fn BufferUsage.empty() -> BufferUsage { BufferUsage { bits: 0u32 } }
 @inline @budget(max_heap_allocs: 0) pub fn BufferUsage.from_bits(bits: u32) -> BufferUsage { BufferUsage { bits } }
@@ -210,6 +211,16 @@ pub struct SamplerId {
 @inline @budget(max_heap_allocs: 0) pub fn SamplerId.invalid() -> SamplerId { SamplerId { slot: INVALID_BINDLESS_SLOT } }
 @inline @budget(max_heap_allocs: 0) pub fn SamplerId.is_valid(s: SamplerId) -> bool { s.slot != INVALID_BINDLESS_SLOT }
 
+/// Opaque shader-visible top-level acceleration structure handle (32-bit bindless slot).
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct TlasId {
+    pub slot: u32
+}
+
+@inline @budget(max_heap_allocs: 0) pub fn TlasId.invalid() -> TlasId { TlasId { slot: INVALID_BINDLESS_SLOT } }
+@inline @budget(max_heap_allocs: 0) pub fn TlasId.is_valid(t: TlasId) -> bool { t.slot != INVALID_BINDLESS_SLOT }
+
 /// Immutable typed GPU buffer slice (16-byte `@repr(C)` BDA descriptor: 64-bit GPU VA + count + flags).
 @repr(C)
 @derive(Copy, Eq, Show)
@@ -286,7 +297,7 @@ pub struct BufferDesc {
 pub fn BufferDesc.validate(d: BufferDesc) fails { Error } {
     if d.size == 0u64 || d.usage.is_empty() { fail .InvalidDesc }
     let known = BUF_MAP_READ | BUF_MAP_WRITE | BUF_COPY_SRC | BUF_COPY_DST
-        | BUF_INDEX | BUF_VERTEX | BUF_UNIFORM | BUF_STORAGE | BUF_INDIRECT | BUF_DEVICE_ADDR
+        | BUF_INDEX | BUF_VERTEX | BUF_UNIFORM | BUF_STORAGE | BUF_INDIRECT | BUF_DEVICE_ADDR | BUF_ACCEL_INPUT
     if (d.usage.bits & (0xFFFF_FFFFu32 - known)) != 0u32 { fail .InvalidDesc }
 }
 
@@ -460,6 +471,70 @@ pub linear struct Sampler {
     priv slot: u32
 }
 
+/// Triangle mesh geometry descriptor for building or refitting a bottom-level acceleration
+/// structure (`Blas`). Vertex positions are `R32G32B32_SFLOAT` at `vertex_addr` with byte stride
+/// `vertex_stride >= 12`; indices (when `index_count > 0`) are `u32` at `index_addr`.
+@derive(Copy, Eq, Show)
+pub struct BlasTriangleDesc {
+    pub vertex_addr: u64
+    pub vertex_count: u32
+    pub vertex_stride: u32 = 12u32
+    pub index_addr: u64 = 0u64
+    pub index_count: u32 = 0u32
+    pub opaque: bool = true
+    pub allow_update: bool = false
+}
+
+/// Validates triangle BLAS input geometry invariants (`vertex_addr != 0`, `vertex_stride >= 12`
+/// and 4-byte aligned, non-zero triangle count, and matching index address when indexed).
+@budget(max_heap_allocs: 0)
+pub fn BlasTriangleDesc.validate(d: BlasTriangleDesc) fails { Error } {
+    if d.vertex_addr == 0u64 || d.vertex_count < 3u32 { fail .InvalidDesc }
+    if d.vertex_stride < 12u32 || (d.vertex_stride % 4u32) != 0u32 { fail .Unaligned }
+    if d.index_count > 0u32 {
+        if d.index_addr == 0u64 || (d.index_count % 3u32) != 0u32 { fail .InvalidDesc }
+    } else if (d.vertex_count % 3u32) != 0u32 {
+        fail .InvalidDesc
+    }
+}
+
+/// One BLAS instance placed inside a top-level acceleration structure (`Tlas`). `transform` is a
+/// row-major 3x4 affine matrix (`[r0c0, r0c1, r0c2, tx, r1c0, r1c1, r1c2, ty, r2c0, r2c1, r2c2, tz]`).
+@derive(Eq, Show)
+pub struct TlasInstance {
+    pub blas_addr: u64
+    pub transform: [f32; 12] = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32]
+    pub custom_index: u32 = 0u32
+    pub mask: u8 = 0xFFu8
+    pub flags: u32 = 0u32
+}
+
+/// Validates a TLAS instance descriptor (`blas_addr != 0`, 24-bit `custom_index`).
+@budget(max_heap_allocs: 0)
+pub fn TlasInstance.validate(inst: TlasInstance) fails { Error } {
+    if inst.blas_addr == 0u64 { fail .InvalidDesc }
+    if inst.custom_index > 0x00FF_FFFFu32 { fail .InvalidDesc }
+}
+
+/// Owned bottom-level hardware ray-tracing acceleration structure (`VK_KHR_acceleration_structure`).
+pub linear struct Blas {
+    priv issuer: u64
+    priv raw: u64
+    priv device_addr: u64
+    priv triangle_count: u32
+    priv allow_update: bool
+}
+
+/// Owned top-level hardware ray-tracing acceleration structure with its pre-registered bindless slot.
+pub linear struct Tlas {
+    priv issuer: u64
+    priv raw: u64
+    priv device_addr: u64
+    priv slot: u32
+    priv instance_count: u32
+    priv allow_update: bool
+}
+
 /// Owned compiled shader module.
 pub linear struct Shader { priv issuer: u64, priv raw: u64 }
 /// Owned graphics pipeline state.
@@ -513,6 +588,15 @@ pub fn Buffer.mut_slice_bytes<T>(b: Buffer, offset: u64, count: u32, elem_size: 
 @inline pub fn Texture.storage_tex2d(t: Texture) -> StorageTex2d { StorageTex2d { slot: t.storage_slot } }
 
 @inline pub fn Sampler.id(s: Sampler) -> SamplerId { SamplerId { slot: s.slot } }
+
+@inline pub fn Blas.device_addr(b: Blas) -> u64 { b.device_addr }
+@inline pub fn Blas.triangle_count(b: Blas) -> u32 { b.triangle_count }
+@inline pub fn Blas.allow_update(b: Blas) -> bool { b.allow_update }
+
+@inline pub fn Tlas.device_addr(t: Tlas) -> u64 { t.device_addr }
+@inline pub fn Tlas.id(t: Tlas) -> TlasId { TlasId { slot: t.slot } }
+@inline pub fn Tlas.instance_count(t: Tlas) -> u32 { t.instance_count }
+@inline pub fn Tlas.allow_update(t: Tlas) -> bool { t.allow_update }
 
 @inline pub fn Encoder.queue(e: Encoder) -> QueueKind { e.queue }
 @inline pub fn CommandBuffer.queue(c: CommandBuffer) -> QueueKind { c.queue }

@@ -21,6 +21,8 @@ pub struct ShaderCompileOptions {
     pub source_file: str = "<shader>"
     pub grad_fns: Vec<str> = []
     pub jacobian_fns: Vec<str> = []
+    /// Map from BIR const `def` index to SPIR-V `SpecId` for `@spec_const(ID)` globals.
+    pub spec_const_ids: Map<u32, u32> = Map.new<u32, u32>()
 }
 
 /// Complete compilation output for one GPU shader entry point.
@@ -47,11 +49,12 @@ priv fn bir_def_name(m: compiler.BirModule, def: u32) -> str {
     "fn_${def}"
 }
 
-/// Extract leaf function name after the last `.` or `:` and before any `<...>` generic suffix.
+/// Extract leaf function name after the last `.` or `:` and before any `<...>` or `#...` generic suffix.
 priv fn intrinsic_leaf(cname: str) -> str {
     let end = cname.len()
     for i in 0u64..cname.len() {
-        if cname.byte(i) == '<' { end = i; break }
+        let ch = cname.byte(i)
+        if ch == '<' || ch == '#' { end = i; break }
     }
     let start: u64 = 0u64
     for i in 0u64..end {
@@ -74,7 +77,8 @@ priv fn strip_gpu_prefix(leaf: str) -> str {
 priv fn name_namespace_prefix(cname: str) -> str {
     let end = cname.len()
     for i in 0u64..cname.len() {
-        if cname.byte(i) == '<' { end = i; break }
+        let ch = cname.byte(i)
+        if ch == '<' || ch == '#' { end = i; break }
     }
     let last_dot: Option<u64> = Option.None
     for i in 0u64..end {
@@ -111,14 +115,21 @@ priv fn is_gpu_builtin_intrinsic(cname: str, arity: u64) -> bool {
     let is_gpu_any = is_gpu_prefixed || is_gpu_ns
     let is_std_qual = cname.starts_with("std.") || cname.starts_with("std:")
         || cname.starts_with("core.") || cname.starts_with("core:")
-        || cname.starts_with("f32.") || cname.starts_with("u32.") || cname.starts_with("i32.")
+        || cname.starts_with("f32.") || cname.starts_with("f16.") || cname.starts_with("u32.") || cname.starts_with("i32.")
         || cname.starts_with("u64.") || cname.starts_with("i64.")
     let op = strip_gpu_prefix(leaf)
 
     // BDA Slice / MutSlice & fault helpers
-    if is_gpu_any && (op == "slice_load_f32" || op == "slice_load_u32") && arity == 2u64 { return true }
-    if is_gpu_any && (op == "mut_slice_store_f32" || op == "mut_slice_store_u32") && arity == 3u64 { return true }
-    if is_gpu_any && (op == "atomic_add_u32" || op == "atomic_max_u32") && arity == 3u64 { return true }
+    if is_gpu_any && (op == "slice_load" || op == "mut_slice_load"
+        || op == "slice_load_f32" || op == "slice_load_u32" || op == "slice_load_u64" || op == "slice_load_f16")
+        && arity == 2u64 { return true }
+    if is_gpu_any && (op == "mut_slice_store"
+        || op == "mut_slice_store_f32" || op == "mut_slice_store_u32" || op == "mut_slice_store_u64" || op == "mut_slice_store_f16")
+        && arity == 3u64 { return true }
+    if is_gpu_any && (op == "atomic_add_u32" || op == "atomic_max_u32" || op == "atomic_min_u32"
+        || op == "atomic_exchange_u32" || op == "atomic_or_u32" || op == "atomic_and_u32"
+        || op == "atomic_max_u64") && arity == 3u64 { return true }
+    if is_gpu_any && op == "atomic_cas_u32" && arity == 4u64 { return true }
     if is_gpu_any && op == "fault_buf_addr" && arity == 0u64 { return true }
 
     // Screen-space derivatives, workgroup barriers, shared memory & subgroup ops
@@ -128,13 +139,18 @@ priv fn is_gpu_builtin_intrinsic(cname: str, arity: u64) -> bool {
     if is_gpu_any && op == "subgroup_elect" && arity == 0u64 { return true }
     if is_gpu_any && (op == "shared_load_f32" || op == "shared_load_u32") && arity == 1u64 { return true }
     if is_gpu_any && (op == "shared_store_f32" || op == "shared_store_u32") && arity == 2u64 { return true }
+    if is_gpu_any && (op == "shared_load_f32_sized" || op == "shared_load_u32_sized") && arity == 3u64 { return true }
+    if is_gpu_any && (op == "shared_store_f32_sized" || op == "shared_store_u32_sized") && arity == 4u64 { return true }
 
     // Mesh shader (`SPV_EXT_mesh_shader`) & ray query (`SPV_KHR_ray_query`) intrinsics
     if is_gpu_any && op == "emit_mesh_tasks" && arity == 3u64 { return true }
     if is_gpu_any && op == "set_mesh_outputs" && arity == 2u64 { return true }
     if is_gpu_any && (op == "mesh_set_vertex_pos" || op == "mesh_set_vertex_color") && arity == 2u64 { return true }
     if is_gpu_any && op == "mesh_set_triangle_indices" && arity == 4u64 { return true }
-    if is_gpu_any && (op == "ray_query_terminate" || op == "ray_query_proceed" || op == "ray_query_committed_type") && arity == 0u64 { return true }
+    if is_gpu_any && op == "ray_query_init" && arity == 7u64 { return true }
+    if is_gpu_any && (op == "ray_query_terminate" || op == "ray_query_proceed" || op == "ray_query_committed_type"
+        || op == "ray_query_committed_t" || op == "ray_query_committed_instance_id"
+        || op == "ray_query_committed_primitive_id" || op == "ray_query_committed_barycentrics") && arity == 0u64 { return true }
 
     // Bindless texture & storage image helpers
     if op == "tex_sample" && arity == 3u64 { return true }
@@ -151,7 +167,7 @@ priv fn is_gpu_builtin_intrinsic(cname: str, arity: u64) -> bool {
     // Scalar casts & float predicates (gpu.*, gpu_*, or std.*/primitive method)
     if (is_gpu_any || is_std_qual) && arity == 1u64 {
         match op {
-            "to_f32" | "to_u32" | "to_i32" | "to_u64" | "to_i64" | "to_bits" | "from_bits" | "is_finite" => return true
+            "to_f32" | "to_f16" | "to_u32" | "to_i32" | "to_u64" | "to_i64" | "to_bits" | "from_bits" | "is_finite" => return true
             _ => ()
         }
     }
@@ -183,11 +199,18 @@ priv fn is_gpu_builtin_intrinsic(cname: str, arity: u64) -> bool {
 }
 
 priv fn bir_struct_handle_kind(name: str) -> Option<ResourceHandleKind> {
-    if name == "Tex2d" || name.ends_with(".Tex2d") { return Option.Some(ResourceHandleKind.Tex2d) }
-    if name == "StorageTex2d" || name.ends_with(".StorageTex2d") { return Option.Some(ResourceHandleKind.StorageTex2d) }
-    if name == "SamplerId" || name.ends_with(".SamplerId") { return Option.Some(ResourceHandleKind.SamplerId) }
-    if name == "Slice" || name.ends_with(".Slice") || name.contains(".Slice<") || name.starts_with("Slice<") { return Option.Some(ResourceHandleKind.Slice) }
-    if name == "MutSlice" || name.ends_with(".MutSlice") || name.contains(".MutSlice<") || name.starts_with("MutSlice<") { return Option.Some(ResourceHandleKind.MutSlice) }
+    let base_end = name.len()
+    for i in 0u64..name.len() {
+        let ch = name.byte(i)
+        if ch == '<' || ch == '#' { base_end = i; break }
+    }
+    let base = name[0u64..base_end]
+    if base == "Tex2d" || base.ends_with(".Tex2d") || base.ends_with(":Tex2d") { return Option.Some(ResourceHandleKind.Tex2d) }
+    if base == "StorageTex2d" || base.ends_with(".StorageTex2d") || base.ends_with(":StorageTex2d") { return Option.Some(ResourceHandleKind.StorageTex2d) }
+    if base == "SamplerId" || base.ends_with(".SamplerId") || base.ends_with(":SamplerId") { return Option.Some(ResourceHandleKind.SamplerId) }
+    if base == "TlasId" || base.ends_with(".TlasId") || base.ends_with(":TlasId") { return Option.Some(ResourceHandleKind.TlasId) }
+    if base == "Slice" || base.ends_with(".Slice") || base.ends_with(":Slice") { return Option.Some(ResourceHandleKind.Slice) }
+    if base == "MutSlice" || base.ends_with(".MutSlice") || base.ends_with(":MutSlice") { return Option.Some(ResourceHandleKind.MutSlice) }
     Option.None
 }
 
@@ -473,12 +496,18 @@ priv struct LowerCtx {
     priv spv: SpirvModule
     priv ty_cache: Map<u32, u32>
     priv struct_cache: Map<u32, u32>
+    /// Separate explicit-layout type/struct caches for `Block`-reachable `PushConstant` / `PhysicalStorageBuffer`
+    /// members so `Function`-storage structs & arrays never receive `Block`/`Offset`/`ArrayStride` decorations
+    /// (`VUID-StandaloneSpirv-None-10684`).
+    priv layout_ty_cache: Map<u32, u32>
+    priv layout_struct_cache: Map<u32, u32>
     priv fn_map: Map<u32, u32>
     priv grad_map: Map<u32, AutodiffResult>
-    priv bda_f32_blk: Option<u32> = Option<u32>.None
-    priv bda_u32_blk: Option<u32> = Option<u32>.None
+    priv bda_elem_blocks: Map<u32, u32>
     priv wg_f32_var: Option<u32> = Option<u32>.None
     priv wg_u32_var: Option<u32> = Option<u32>.None
+    priv wg_sized_f32: Map<u32, (u32, u32)>
+    priv wg_sized_u32: Map<u32, (u32, u32)>
     priv mesh_verts_var: Option<u32> = Option<u32>.None
     priv mesh_color_var: Option<u32> = Option<u32>.None
     priv mesh_prims_var: Option<u32> = Option<u32>.None
@@ -583,9 +612,11 @@ priv fn lower_scalar(mut spv: SpirvModule, sc: compiler.BirScalar) -> u32 {
     }
 }
 
-priv fn lower_type(bir: compiler.BirModule, mut cx: LowerCtx, bir_ty: u32, is_block: bool) -> u32 {
-    if !is_block {
+priv fn lower_type_ex(bir: compiler.BirModule, mut cx: LowerCtx, bir_ty: u32, in_layout: bool, is_block: bool) -> u32 {
+    if !in_layout {
         if cx.ty_cache.lookup(bir_ty) is Option.Some(t) { return t }
+    } else if !is_block {
+        if cx.layout_ty_cache.lookup(bir_ty) is Option.Some(t) { return t }
     }
     if bir_ty.to_u64() >= bir.types.len() { return cx.spv.ty_void() }
     let res: u32 = match bir.types[bir_ty.to_u64()] {
@@ -597,10 +628,15 @@ priv fn lower_type(bir: compiler.BirModule, mut cx: LowerCtx, bir_ty: u32, is_bl
             cx.spv.ty_vec(e, width)
         }
         compiler.BirTypeNode.Array { elem, len } => {
-            let et = lower_type(bir, mut cx, elem, is_block)
-            let stride: u32 = if is_block {
-                let (esz, eal) = scalar_type_size_align(cx.spv, et)
-                scalar_align_up(esz, eal)
+            let et = lower_type_ex(bir, mut cx, elem, in_layout, false)
+            let stride: u32 = if in_layout {
+                let (esz, eal) = bir_gpu_type_size_align(bir, elem, 0u32)
+                if esz > 0u64 {
+                    bir_align_up(esz, eal).to_u32()
+                } else {
+                    let (sz, al) = scalar_type_size_align(cx.spv, et)
+                    scalar_align_up(sz, al)
+                }
             } else {
                 0u32
             }
@@ -609,32 +645,40 @@ priv fn lower_type(bir: compiler.BirModule, mut cx: LowerCtx, bir_ty: u32, is_bl
         compiler.BirTypeNode.Tuple { items } => {
             let fields: Vec<SpirvStructField> = Vec.with_capacity(items.len())
             for i in 0u64..items.len() {
-                let ft = lower_type(bir, mut cx, items[i], false)
+                let ft = lower_type_ex(bir, mut cx, items[i], in_layout, false)
                 fields.push(SpirvStructField { name: "f${i}", ty: ft })
             }
-            let st = cx.spv.add_type(SpirvType.Struct { name: "Tuple_${bir_ty}", fields, is_block })
-            let _ = compute_struct_scalar_layout(mut cx.spv, st)
+            let tname = if in_layout && !is_block { "Tuple_${bir_ty}__layout" } else { "Tuple_${bir_ty}" }
+            let st = cx.spv.add_type(SpirvType.Struct { name: tname, fields, is_block })
+            if in_layout { let _ = compute_struct_scalar_layout(mut cx.spv, st) }
             st
         }
         compiler.BirTypeNode.Struct { def } => {
-            if !is_block {
+            if !in_layout {
                 if cx.struct_cache.lookup(def) is Option.Some(t) { return t }
+            } else if !is_block {
+                if cx.layout_struct_cache.lookup(def) is Option.Some(t) { return t }
             }
-            let sname = bir_def_name(bir, def)
+            let sname_raw = bir_def_name(bir, def)
             if compiler.struct_at(bir, def) is Option.Some(si) {
                 let s = bir.structs[si.to_u64()]
                 // Erase `@repr(transparent)` phantom wrappers (Point<S>, Color<Linear>, etc.) directly to inner field.
                 if !is_block && s.repr is compiler.BirRepr.Transparent && s.fields.len() == 1u64 {
-                    let inner = lower_type(bir, mut cx, s.fields[0].ty, false)
-                    cx.struct_cache.insert(def, inner)
-                    cx.ty_cache.insert(bir_ty, inner)
+                    let inner = lower_type_ex(bir, mut cx, s.fields[0].ty, in_layout, false)
+                    if !in_layout {
+                        cx.struct_cache.insert(def, inner)
+                        cx.ty_cache.insert(bir_ty, inner)
+                    } else {
+                        cx.layout_struct_cache.insert(def, inner)
+                        cx.layout_ty_cache.insert(bir_ty, inner)
+                    }
                     return inner
                 }
                 let plan_opt = bir_gpu_struct_layout(bir, def, 0u32)
                 let fields: Vec<SpirvStructField> = Vec.with_capacity(s.fields.len())
                 for fi in 0u64..s.fields.len() {
                     let bf = s.fields[fi]
-                    let ft = lower_type(bir, mut cx, bf.ty, false)
+                    let ft = lower_type_ex(bir, mut cx, bf.ty, in_layout, false)
                     let foff: u32 = match plan_opt {
                         Option.Some((_, _, offsets)) if fi < offsets.len() => offsets[fi].to_u32()
                         _ => 0u32
@@ -664,11 +708,13 @@ priv fn lower_type(bir: compiler.BirModule, mut cx: LowerCtx, bir_ty: u32, is_bl
                     } else { Option.None }
                     fields.push(SpirvStructField { name: bf.name.clone(), ty: ft, offset: foff, handle_kind: hkind })
                 }
+                let sname = if in_layout && !is_block { "${sname_raw}__layout" } else { sname_raw }
                 let st = cx.spv.add_type(SpirvType.Struct { name: sname, fields, is_block })
-                if plan_opt is Option.None {
+                if in_layout && plan_opt is Option.None {
                     let _ = compute_struct_scalar_layout(mut cx.spv, st)
                 }
-                if !is_block { cx.struct_cache.insert(def, st) }
+                if !in_layout { cx.struct_cache.insert(def, st) }
+                else if !is_block { cx.layout_struct_cache.insert(def, st) }
                 st
             } else {
                 cx.spv.ty_u32()
@@ -677,8 +723,13 @@ priv fn lower_type(bir: compiler.BirModule, mut cx: LowerCtx, bir_ty: u32, is_bl
         compiler.BirTypeNode.Enum { .. } => cx.spv.ty_u32()
         _ => cx.spv.ty_void()
     }
-    if !is_block { cx.ty_cache.insert(bir_ty, res) }
+    if !in_layout { cx.ty_cache.insert(bir_ty, res) }
+    else if !is_block { cx.layout_ty_cache.insert(bir_ty, res) }
     res
+}
+
+priv fn lower_type(bir: compiler.BirModule, mut cx: LowerCtx, bir_ty: u32, is_block: bool) -> u32 {
+    lower_type_ex(bir, mut cx, bir_ty, is_block, is_block)
 }
 
 priv fn lb_r(reg_map: Map<u32, u32>, r: u32) -> u32 { reg_map.lookup(r) ?? 0u32 }
@@ -824,29 +875,312 @@ priv fn lb_scalar_cast(mut cx: LowerCtx, mut insts: Vec<SpirvInst>, src: u32, sr
     lb_emit(mut cx, mut insts, dst_ty, sk)
 }
 
-/// Intern the BDA `PhysicalStorageBuffer` `Block` wrapper struct `{ v: f32 @0 }` or `{ v: u32 @0 }`.
-priv fn lb_bda_elem_block(mut cx: LowerCtx, is_f32: bool) -> u32 {
-    if is_f32 {
-        if cx.bda_f32_blk is Option.Some(t) { return t }
-        let f32_ty = cx.spv.ty_f32()
-        let st = cx.spv.add_type(SpirvType.Struct {
-            name: "__BloodBdaF32",
-            fields: [SpirvStructField { name: "v", ty: f32_ty, offset: 0u32 }],
-            is_block: true,
-        })
-        cx.bda_f32_blk = Option.Some(st)
-        st
-    } else {
-        if cx.bda_u32_blk is Option.Some(t) { return t }
-        let u32_ty = cx.spv.ty_u32()
-        let st = cx.spv.add_type(SpirvType.Struct {
-            name: "__BloodBdaU32",
-            fields: [SpirvStructField { name: "v", ty: u32_ty, offset: 0u32 }],
-            is_block: true,
-        })
-        cx.bda_u32_blk = Option.Some(st)
-        st
+/// Recursively coerce a composite value between explicit-layout (`Block`/decorated) and
+/// non-decorated (`Function`) struct/array types, or between `Vec` and `Array` (`simd_from_array`/`simd_to_array`).
+priv fn lb_coerce_type(mut cx: LowerCtx, mut insts: Vec<SpirvInst>, val: u32, src_ty: u32, dst_ty: u32) -> u32 {
+    if src_ty == dst_ty { return val }
+    if src_ty.to_u64() >= cx.spv.types.len() || dst_ty.to_u64() >= cx.spv.types.len() { return val }
+    let st = cx.spv.types[src_ty.to_u64()].clone()
+    let dt = cx.spv.types[dst_ty.to_u64()].clone()
+    match (st, dt) {
+        (SpirvType.Struct { fields: sf, .. }, SpirvType.Struct { fields: df, .. }) if sf.len() == df.len() => {
+            let elems: Vec<u32> = Vec.with_capacity(sf.len())
+            for k in 0u64..sf.len() {
+                let raw = lb_emit(mut cx, mut insts, sf[k].ty, SpirvInstKind.CompositeExtract { composite: val, index: k.to_u32() })
+                elems.push(lb_coerce_type(mut cx, mut insts, raw, sf[k].ty, df[k].ty))
+            }
+            lb_emit(mut cx, mut insts, dst_ty, SpirvInstKind.CompositeConstruct { elems })
+        }
+        (SpirvType.Array { elem: se, len: sl, .. }, SpirvType.Array { elem: de, len: dl, .. }) if sl == dl => {
+            let elems: Vec<u32> = Vec.with_capacity(sl.to_u64())
+            for k in 0u32..sl {
+                let raw = lb_emit(mut cx, mut insts, se, SpirvInstKind.CompositeExtract { composite: val, index: k })
+                elems.push(lb_coerce_type(mut cx, mut insts, raw, se, de))
+            }
+            lb_emit(mut cx, mut insts, dst_ty, SpirvInstKind.CompositeConstruct { elems })
+        }
+        (SpirvType.Vec { elem: ve, lanes }, SpirvType.Array { elem: ae, len, .. }) if lanes == len => {
+            let elems: Vec<u32> = Vec.with_capacity(len.to_u64())
+            for k in 0u32..len {
+                let raw = lb_emit(mut cx, mut insts, ve, SpirvInstKind.CompositeExtract { composite: val, index: k })
+                elems.push(lb_coerce_type(mut cx, mut insts, raw, ve, ae))
+            }
+            lb_emit(mut cx, mut insts, dst_ty, SpirvInstKind.CompositeConstruct { elems })
+        }
+        (SpirvType.Array { elem: ae, len, .. }, SpirvType.Vec { elem: ve, lanes }) if lanes == len => {
+            let elems: Vec<u32> = Vec.with_capacity(len.to_u64())
+            for k in 0u32..len {
+                let raw = lb_emit(mut cx, mut insts, ae, SpirvInstKind.CompositeExtract { composite: val, index: k })
+                elems.push(lb_coerce_type(mut cx, mut insts, raw, ae, ve))
+            }
+            lb_emit(mut cx, mut insts, dst_ty, SpirvInstKind.CompositeConstruct { elems })
+        }
+        _ => val
     }
+}
+
+/// Emit a zero-initialized SSA value of any legal GPU SPIR-V type (scalars, vectors, arrays, structs).
+priv fn lb_emit_zero(mut cx: LowerCtx, mut insts: Vec<SpirvInst>, ty_id: u32) -> u32 {
+    if ty_id.to_u64() >= cx.spv.types.len() { return 0u32 }
+    let t = cx.spv.types[ty_id.to_u64()].clone()
+    match t {
+        SpirvType.Bool => lb_emit(mut cx, mut insts, ty_id, SpirvInstKind.ConstBool { value: false })
+        SpirvType.I32 => lb_emit(mut cx, mut insts, ty_id, SpirvInstKind.ConstI32 { value: 0i32 })
+        SpirvType.U32 => lb_emit(mut cx, mut insts, ty_id, SpirvInstKind.ConstU32 { value: 0u32 })
+        SpirvType.I64 => lb_emit(mut cx, mut insts, ty_id, SpirvInstKind.ConstI64 { value: 0i64 })
+        SpirvType.U64 => lb_emit(mut cx, mut insts, ty_id, SpirvInstKind.ConstU64 { value: 0u64 })
+        SpirvType.F16 => lb_emit(mut cx, mut insts, ty_id, SpirvInstKind.ConstF16 { bits: 0u32 })
+        SpirvType.F32 => lb_emit(mut cx, mut insts, ty_id, SpirvInstKind.ConstF32 { bits: 0u32 })
+        SpirvType.Vec { elem, lanes } => {
+            let z = lb_emit_zero(mut cx, mut insts, elem)
+            lb_emit(mut cx, mut insts, ty_id, SpirvInstKind.CompositeConstruct { elems: Vec.filled(lanes.to_u64(), z) })
+        }
+        SpirvType.Array { elem, len, .. } => {
+            let z = lb_emit_zero(mut cx, mut insts, elem)
+            lb_emit(mut cx, mut insts, ty_id, SpirvInstKind.CompositeConstruct { elems: Vec.filled(len.to_u64(), z) })
+        }
+        SpirvType.Struct { fields, .. } => {
+            let elems: Vec<u32> = Vec.with_capacity(fields.len())
+            for fld in fields { elems.push(lb_emit_zero(mut cx, mut insts, fld.ty)) }
+            lb_emit(mut cx, mut insts, ty_id, SpirvInstKind.CompositeConstruct { elems })
+        }
+        _ => 0u32
+    }
+}
+
+/// Intern the BDA `PhysicalStorageBuffer` `Block` wrapper struct `{ v: elem_layout_ty @0 }`.
+priv fn lb_bda_block_for(mut cx: LowerCtx, elem_layout_ty: u32) -> u32 {
+    if cx.bda_elem_blocks.lookup(elem_layout_ty) is Option.Some(t) { return t }
+    let st = cx.spv.add_type(SpirvType.Struct {
+        name: "__BloodBda_${elem_layout_ty}",
+        fields: [SpirvStructField { name: "v", ty: elem_layout_ty, offset: 0u32 }],
+        is_block: true,
+    })
+    cx.bda_elem_blocks.insert(elem_layout_ty, st)
+    st
+}
+
+/// Ensure a sized workgroup shared array (`[f32; len]` or `[u32; len]`) for `bank`.
+priv fn lb_ensure_wg_sized(mut cx: LowerCtx, is_f32: bool, bank: u32, len: u32) -> Result<u32, Vec<str>> {
+    if len == 0u32 { return Result.Err(["sized workgroup shared array length must be > 0"]) }
+    if is_f32 {
+        if cx.wg_sized_f32.lookup(bank) is Option.Some((v, prev_len)) {
+            if prev_len != len {
+                return Result.Err(["workgroup shared f32 bank ${bank} declared with conflicting lengths ${prev_len} and ${len}"])
+            }
+            return Result.Ok(v)
+        }
+        let f32_ty = cx.spv.ty_f32()
+        let (v, _, _) = cx.spv.add_workgroup_array("__blood_wg_f32_b${bank}", f32_ty, len)
+        cx.wg_sized_f32.insert(bank, (v, len))
+        Result.Ok(v)
+    } else {
+        if cx.wg_sized_u32.lookup(bank) is Option.Some((v, prev_len)) {
+            if prev_len != len {
+                return Result.Err(["workgroup shared u32 bank ${bank} declared with conflicting lengths ${prev_len} and ${len}"])
+            }
+            return Result.Ok(v)
+        }
+        let u32_ty = cx.spv.ty_u32()
+        let (v, _, _) = cx.spv.add_workgroup_array("__blood_wg_u32_b${bank}", u32_ty, len)
+        cx.wg_sized_u32.insert(bank, (v, len))
+        Result.Ok(v)
+    }
+}
+
+/// Lower a baked `BirConstNode` (scalar, bool, array, tuple, struct, enum) into SPIR-V SSA constants
+/// (or `OpSpecConstant*` when `spec_id_opt is Option.Some(sid)`). Returns `(ssa_id, const_u32_opt)`.
+priv fn lb_lower_const_node(
+    bir: compiler.BirModule,
+    mut cx: LowerCtx,
+    mut insts: Vec<SpirvInst>,
+    node_idx: u32,
+    bir_ty: u32,
+    spv_ty: u32,
+    spec_id_opt: Option<u32>,
+) -> Result<(u32, Option<u32>), Vec<str>> {
+    if node_idx.to_u64() >= bir.baked.len() {
+        return Result.Err(["const node index ${node_idx} out of range"])
+    }
+    let node = bir.baked[node_idx.to_u64()]
+    match node {
+        compiler.BirConstNode.Unit => Result.Ok((0u32, Option.None))
+        compiler.BirConstNode.Bool { value } => {
+            let kind = match spec_id_opt {
+                Option.Some(spec_id) => SpirvInstKind.SpecConstBool { spec_id, value }
+                Option.None => SpirvInstKind.ConstBool { value }
+            }
+            Result.Ok((lb_emit(mut cx, mut insts, spv_ty, kind), Option.None))
+        }
+        compiler.BirConstNode.Scalar { bits, .. } => {
+            let (kind, cu32): (SpirvInstKind, Option<u32>) = match cx.spv.types[spv_ty.to_u64()] {
+                SpirvType.I32 => match spec_id_opt {
+                    Option.Some(spec_id) => (SpirvInstKind.SpecConstI32 { spec_id, value: bits.to_i32() }, Option.None)
+                    Option.None => (SpirvInstKind.ConstI32 { value: bits.to_i32() }, if bits.to_i32() >= 0i32 { Option.Some(bits.to_u32()) } else { Option.None })
+                }
+                SpirvType.I64 => match spec_id_opt {
+                    Option.Some(spec_id) => (SpirvInstKind.SpecConstI64 { spec_id, value: bits.to_i64() }, Option.None)
+                    Option.None => (SpirvInstKind.ConstI64 { value: bits.to_i64() }, if bits.to_i64() >= 0i64 && bits <= 0xFFFF_FFFFu64 { Option.Some(bits.to_u32()) } else { Option.None })
+                }
+                SpirvType.U64 => match spec_id_opt {
+                    Option.Some(spec_id) => (SpirvInstKind.SpecConstU64 { spec_id, value: bits }, Option.None)
+                    Option.None => (SpirvInstKind.ConstU64 { value: bits }, if bits <= 0xFFFF_FFFFu64 { Option.Some(bits.to_u32()) } else { Option.None })
+                }
+                SpirvType.F16 => match spec_id_opt {
+                    Option.Some(spec_id) => (SpirvInstKind.SpecConstF16 { spec_id, bits: bits.to_u32() }, Option.None)
+                    Option.None => (SpirvInstKind.ConstF16 { bits: bits.to_u32() }, Option.None)
+                }
+                SpirvType.F32 => match spec_id_opt {
+                    Option.Some(spec_id) => (SpirvInstKind.SpecConstF32 { spec_id, bits: bits.to_u32() }, Option.None)
+                    Option.None => (SpirvInstKind.ConstF32 { bits: bits.to_u32() }, Option.None)
+                }
+                _ => match spec_id_opt {
+                    Option.Some(spec_id) => (SpirvInstKind.SpecConstU32 { spec_id, value: bits.to_u32() }, Option.None)
+                    Option.None => (SpirvInstKind.ConstU32 { value: bits.to_u32() }, Option.Some(bits.to_u32()))
+                }
+            }
+            Result.Ok((lb_emit(mut cx, mut insts, spv_ty, kind), cu32))
+        }
+        compiler.BirConstNode.Array { items } => {
+            if spec_id_opt is Option.Some {
+                return Result.Err(["@spec_const only supports scalar or bool types (i32, u32, i64, u64, f16, f32, bool)"])
+            }
+            let (elem_bir_ty, elem_spv_ty): (u32, u32) = if bir_ty.to_u64() < bir.types.len() {
+                match bir.types[bir_ty.to_u64()] {
+                    compiler.BirTypeNode.Array { elem, .. } => (elem, lower_type(bir, mut cx, elem, false))
+                    compiler.BirTypeNode.Simd { lane, .. } => (bir_ty, lower_scalar(mut cx.spv, lane))
+                    _ => (0u32, cx.spv.ty_u32())
+                }
+            } else { (0u32, cx.spv.ty_u32()) }
+            let elems: Vec<u32> = Vec.with_capacity(items.len())
+            for it in items {
+                let (ev, _) = lb_lower_const_node(bir, mut cx, mut insts, it, elem_bir_ty, elem_spv_ty, Option.None)?
+                elems.push(ev)
+            }
+            let id = lb_emit(mut cx, mut insts, spv_ty, SpirvInstKind.CompositeConstruct { elems })
+            Result.Ok((id, Option.None))
+        }
+        compiler.BirConstNode.Tuple { items } => {
+            if spec_id_opt is Option.Some {
+                return Result.Err(["@spec_const only supports scalar or bool types"])
+            }
+            let item_bir_tys: Vec<u32> = if bir_ty.to_u64() < bir.types.len() {
+                match bir.types[bir_ty.to_u64()] { compiler.BirTypeNode.Tuple { items: ts } => ts, _ => [] }
+            } else { [] }
+            let elems: Vec<u32> = Vec.with_capacity(items.len())
+            for i in 0u64..items.len() {
+                let bt = if i < item_bir_tys.len() { item_bir_tys[i] } else { 0u32 }
+                let st = lower_type(bir, mut cx, bt, false)
+                let (ev, _) = lb_lower_const_node(bir, mut cx, mut insts, items[i], bt, st, Option.None)?
+                elems.push(ev)
+            }
+            let id = lb_emit(mut cx, mut insts, spv_ty, SpirvInstKind.CompositeConstruct { elems })
+            Result.Ok((id, Option.None))
+        }
+        compiler.BirConstNode.Struct { def, fields } => {
+            if spec_id_opt is Option.Some {
+                return Result.Err(["@spec_const only supports scalar or bool types"])
+            }
+            if compiler.struct_at(bir, def) is Option.Some(si) {
+                let s = bir.structs[si.to_u64()]
+                if s.repr is compiler.BirRepr.Transparent && s.fields.len() == 1u64 && fields.len() == 1u64 {
+                    return lb_lower_const_node(bir, mut cx, mut insts, fields[0].value, s.fields[0].ty, spv_ty, Option.None)
+                }
+                let elems: Vec<u32> = Vec.with_capacity(s.fields.len())
+                for fi in 0u64..s.fields.len() {
+                    let bf = s.fields[fi]
+                    let fnode: u32 = for cf in fields {
+                        if cf.name == bf.name { break cf.value }
+                    } else {
+                        if fi < fields.len() { fields[fi].value } else { 0u32 }
+                    }
+                    let fst = lower_type(bir, mut cx, bf.ty, false)
+                    let (ev, _) = lb_lower_const_node(bir, mut cx, mut insts, fnode, bf.ty, fst, Option.None)?
+                    elems.push(ev)
+                }
+                let id = lb_emit(mut cx, mut insts, spv_ty, SpirvInstKind.CompositeConstruct { elems })
+                Result.Ok((id, Option.None))
+            } else {
+                Result.Err(["GPU const struct def ${def} not found in BIR module"])
+            }
+        }
+        compiler.BirConstNode.Enum { def, variant, .. } => {
+            let vidx: u32 = if compiler.enum_at(bir, def) is Option.Some(ei) {
+                let e = bir.enums[ei.to_u64()]
+                for vi in 0u64..e.variants.len() {
+                    if e.variants[vi].name == variant { break vi.to_u32() }
+                } else { 0u32 }
+            } else { 0u32 }
+            let kind = match spec_id_opt {
+                Option.Some(spec_id) => SpirvInstKind.SpecConstU32 { spec_id, value: vidx }
+                Option.None => SpirvInstKind.ConstU32 { value: vidx }
+            }
+            let cu32: Option<u32> = if spec_id_opt is Option.None { Option.Some(vidx) } else { Option.None }
+            Result.Ok((lb_emit(mut cx, mut insts, spv_ty, kind), cu32))
+        }
+        _ => Result.Err(["unsupported GPU const node kind in `LoadConstDef`"])
+    }
+}
+
+/// Lower a `BirPlace` read (either from `PushConstant` `Block` or `Function` local slot) into an SSA value
+/// of non-`Block` value type `dst_ty`.
+priv fn lb_load_place(
+    bir: compiler.BirModule,
+    mut cx: LowerCtx,
+    bfn: compiler.BirFunction,
+    mut insts: Vec<SpirvInst>,
+    place: compiler.BirPlace,
+    push_param_slot: Option<u32>,
+    slot_vars: Vec<u32>,
+    slot_tys: Vec<u32>,
+    reg_map: Map<u32, u32>,
+    void_ty: u32,
+    u32_ty: u32,
+    dst_ty: u32,
+) -> u32 {
+    let root_u = place.root.to_u64()
+    let is_push = push_param_slot is Option.Some(ps) && ps == place.root
+    let base_ptr = slot_vars[root_u]
+    if dst_ty == void_ty || base_ptr == 0u32 { return 0u32 }
+    if place.projections.len() == 0u64 {
+        let load_ty = if is_push { slot_tys[root_u] } else { dst_ty }
+        let raw = lb_emit(mut cx, mut insts, load_ty, SpirvInstKind.Load { ptr: base_ptr })
+        return lb_coerce_type(mut cx, mut insts, raw, load_ty, dst_ty)
+    }
+    let storage = if is_push { SpirvStorageClass.PushConstant } else { SpirvStorageClass.Function }
+    let indices: Vec<u32> = []
+    let cur_bir_ty = bfn.slots[root_u].ty
+    let cur_is_block = is_push
+    for proj in place.projections {
+        match proj {
+            compiler.BirProj.Field { field_idx, field_ty } => {
+                if !(field_idx == 0u32 && !cur_is_block && bir_is_transparent_single(bir, cur_bir_ty)) {
+                    indices.push(lb_emit(mut cx, mut insts, u32_ty, SpirvInstKind.ConstU32 { value: field_idx.to_u32() }))
+                }
+                cur_bir_ty = field_ty
+                cur_is_block = false
+            }
+            compiler.BirProj.Index { index, elem_ty, .. } => {
+                let ity = lb_rty(bir, mut cx, bfn, index, u32_ty)
+                let idx32 = lb_to_u32(mut cx, mut insts, lb_r(reg_map, index), ity)
+                indices.push(idx32)
+                cur_bir_ty = elem_ty
+                cur_is_block = false
+            }
+            _ => ()
+        }
+    }
+    let load_ty = if is_push { lower_type_ex(bir, mut cx, cur_bir_ty, true, false) } else { dst_ty }
+    let no_indices = indices.len() == 0u64
+    let raw = if no_indices {
+        lb_emit(mut cx, mut insts, if is_push { slot_tys[root_u] } else { load_ty }, SpirvInstKind.Load { ptr: base_ptr })
+    } else {
+        let ptr_ty = cx.spv.ty_ptr(storage, load_ty)
+        let elem_ptr = lb_emit(mut cx, mut insts, ptr_ty, SpirvInstKind.AccessChain { base: base_ptr, indices })
+        lb_emit(mut cx, mut insts, load_ty, SpirvInstKind.Load { ptr: elem_ptr })
+    }
+    let actual_ty = if no_indices && is_push { slot_tys[root_u] } else { load_ty }
+    lb_coerce_type(mut cx, mut insts, raw, actual_ty, dst_ty)
 }
 
 // ---------------------------------------------------------------------------
@@ -967,6 +1301,570 @@ priv fn cfg_forward_reach(
         }
     }
     (reached, reaches_cont)
+}
+
+/// Compute in-scope post-dominators `ipdom` for acyclic scope `scope_rpo` (`scope_set`),
+/// excluding back-edges and (when inside a loop) edges back to `header_opt` or outside `scope_set`.
+/// Returns a vector of length `n` where `ipdom[b] < n` is `b`'s immediate in-scope post-dominator
+/// and `ipdom[b] == n` means all paths from `b` exit the scope.
+priv fn cfg_compute_scope_ipdom(
+    bfn: compiler.BirFunction,
+    scope_rpo: Vec<u64>,
+    scope_set: Set<u64>,
+    header_opt: Option<u64>,
+    idom: Vec<u64>,
+    n: u64,
+) -> Vec<u64> {
+    let v_exit = n
+    let undef = n + 1u64
+    let ipdom: Vec<u64> = Vec.filled(n + 1u64, undef)
+    if scope_rpo.len() == 0u64 { return ipdom }
+
+    // Build in-scope forward successors and reversed edges rooted at `v_exit`.
+    // Only true scope exits (`Return`/`Trap`, edges leaving `scope_set`, or back-edges to
+    // `header_opt` itself) connect to `v_exit`. Inner-loop back-edges (`v` dominates `u` with
+    // `v != header_opt`) stay inside the scope and MUST NOT create spurious `u -> v_exit` edges.
+    let in_succs: Vec<Vec<u64>> = Vec.with_capacity(n)
+    for _ in 0u64..n { in_succs.push([]) }
+    let rev_adj: Vec<Vec<u64>> = Vec.with_capacity(n + 1u64)
+    for _ in 0u64..(n + 1u64) { rev_adj.push([]) }
+    for u in scope_rpo {
+        let raw_succs = bir_term_succs(bfn.blocks[u].term)
+        let exits_scope = raw_succs.len() == 0u64
+        for v in raw_succs {
+            if v >= n || !scope_set.contains(v) {
+                exits_scope = true
+                continue
+            }
+            if header_opt is Option.Some(h) && v == h {
+                exits_scope = true
+                continue
+            }
+            if cfg_dominates(idom, n, v, u) { continue }
+            in_succs[u].push(v)
+            rev_adj[v].push(u)
+        }
+        if exits_scope {
+            in_succs[u].push(v_exit)
+            rev_adj[v_exit].push(u)
+        }
+    }
+
+    // Iterative postorder DFS from `v_exit` over `rev_adj` to obtain reverse-DAG RPO.
+    let vis = Vec.filled(n + 1u64, false)
+    let post: Vec<u64> = Vec.with_capacity(scope_rpo.len() + 1u64)
+    let dfs_n: Vec<u64> = [v_exit]
+    let dfs_i: Vec<u64> = [0u64]
+    vis[v_exit] = true
+    while dfs_n.len() > 0u64 {
+        let top = dfs_n.len() - 1u64
+        let u = dfs_n[top]
+        let ci = dfs_i[top]
+        if ci < rev_adj[u].len() {
+            dfs_i[top] = ci + 1u64
+            let w = rev_adj[u][ci]
+            if !vis[w] {
+                vis[w] = true
+                dfs_n.push(w)
+                dfs_i.push(0u64)
+            }
+        } else {
+            let _ = dfs_n.pop() ?? 0u64
+            let _ = dfs_i.pop() ?? 0u64
+            post.push(u)
+        }
+    }
+    let rev_rpo: Vec<u64> = Vec.with_capacity(post.len())
+    let pi = post.len()
+    while pi > 0u64 {
+        pi -= 1u64
+        rev_rpo.push(post[pi])
+    }
+    let rev_pos: Vec<u64> = Vec.filled(n + 1u64, undef)
+    for i in 0u64..rev_rpo.len() { rev_pos[rev_rpo[i]] = i }
+
+    ipdom[v_exit] = v_exit
+    let changed = true
+    while changed {
+        changed = false
+        for ri in 1u64..rev_rpo.len() {
+            let b = rev_rpo[ri]
+            let new_p = undef
+            if in_succs[b].len() == 0u64 {
+                new_p = v_exit
+            } else {
+                for s in in_succs[b] {
+                    if ipdom[s] < undef {
+                        new_p = if new_p == undef { s } else { cfg_dom_intersect(ipdom, rev_pos, s, new_p) }
+                    }
+                }
+            }
+            if new_p < undef && ipdom[b] != new_p {
+                ipdom[b] = new_p
+                changed = true
+            }
+        }
+    }
+    ipdom
+}
+
+priv fn cfg_postdoms(ipdom: Vec<u64>, n: u64, target: u64, from: u64) -> bool {
+    let cur = from
+    let steps: u64 = 0u64
+    while cur < n && steps <= n {
+        let nxt = ipdom[cur]
+        if nxt == target { return true }
+        if nxt >= n || nxt == cur { return false }
+        cur = nxt
+        steps += 1u64
+    }
+    false
+}
+
+priv fn bir_rewrite_term_edge(term: compiler.BirTerminator, old_dst: u32, new_dst: u32) -> compiler.BirTerminator {
+    match term {
+        compiler.BirTerminator.Jump { target } => {
+            compiler.BirTerminator.Jump { target: if target == old_dst { new_dst } else { target } }
+        }
+        compiler.BirTerminator.Branch { cond, then_bb, else_bb, weights } => {
+            compiler.BirTerminator.Branch {
+                cond,
+                then_bb: if then_bb == old_dst { new_dst } else { then_bb },
+                else_bb: if else_bb == old_dst { new_dst } else { else_bb },
+                weights,
+            }
+        }
+        compiler.BirTerminator.Switch { discr, discr_ty, cases, default_bb } => {
+            let ncases: Vec<compiler.BirSwitchCase> = Vec.with_capacity(cases.len())
+            for c in cases {
+                ncases.push(compiler.BirSwitchCase {
+                    case: c.case,
+                    block: if c.block == old_dst { new_dst } else { c.block },
+                })
+            }
+            compiler.BirTerminator.Switch {
+                discr, discr_ty, cases: ncases,
+                default_bb: if default_bb == old_dst { new_dst } else { default_bb },
+            }
+        }
+        other => other.clone()
+    }
+}
+
+/// Structurize a BIR function's CFG before `analyze_bir_cfg`:
+/// 1. Lower multi-case `Switch` terminators into `Branch` ladders so `match` arms join cleanly.
+/// 2. Unify multiple `Return` blocks into a single exit block (unless `@task` `emit_mesh_tasks` is present).
+/// 3. Iteratively eliminate non-postdominating shared join blocks (such as jump-threaded multi-clause
+///    `if a && b || c`, `a && b && c`, `while a && b || c`) by hoisting a `bool` Function slot flag at
+///    `idom[X]` and routing edges through a structured merge block `M_X` before `X`.
+priv fn structurize_bir_cfg(bir: compiler.BirModule, raw_bfn: compiler.BirFunction) -> compiler.BirFunction {
+    let bfn = raw_bfn.clone()
+    let bool_bir_ty: Option<u32> = for ti in 0u64..bir.types.len() {
+        if bir.types[ti] is compiler.BirTypeNode.Bool { break Option.Some(ti.to_u32()) }
+    } else { Option.None }
+
+    // 1. Lower `Switch` terminators into `Binary(Eq) + Branch` chains when `Bool` exists in `bir.types`.
+    if bool_bir_ty is Option.Some(bty) {
+        let orig_n = bfn.blocks.len()
+        for bi in 0u64..orig_n {
+            let sw_term = bfn.blocks[bi].term.clone()
+            if sw_term is compiler.BirTerminator.Switch { discr, discr_ty, cases, default_bb } {
+                if cases.len() == 0u64 {
+                    bfn.blocks[bi].term = compiler.BirTerminator.Jump { target: default_bb }
+                } else {
+                    let discr_bir_ty = if discr.to_u64() < bfn.reg_types.len() { bfn.reg_types[discr.to_u64()] } else { 0u32 }
+                    let cur_bi = bi
+                    for ci in 0u64..cases.len() {
+                        let c = cases[ci]
+                        let next_bb: u32 = if ci + 1u64 < cases.len() {
+                            let nid = bfn.blocks.len().to_u32()
+                            bfn.blocks.push(compiler.BirBlock {
+                                id: nid, label: "sw_${bi}_${ci}", insts: [],
+                                term: compiler.BirTerminator.Jump { target: default_bb },
+                                loop_origin: Option.None,
+                            })
+                            nid
+                        } else {
+                            default_bb
+                        }
+                        let c_reg = bfn.reg_types.len().to_u32()
+                        bfn.reg_types.push(discr_bir_ty)
+                        let eq_reg = bfn.reg_types.len().to_u32()
+                        bfn.reg_types.push(bty)
+                        bfn.blocks[cur_bi].insts.push(compiler.BirInst {
+                            origin: Option.None,
+                            op: compiler.BirOp.Const { dst: c_reg, value: compiler.BirLiteral.Scalar { scalar: discr_ty, bits: c.case } },
+                            body_start: 0u64, body_len: 0u64,
+                        })
+                        bfn.blocks[cur_bi].insts.push(compiler.BirInst {
+                            origin: Option.None,
+                            op: compiler.BirOp.Binary { dst: eq_reg, operand_ty: discr_bir_ty, op: compiler.BirBinOp.Eq, lhs: discr, rhs: c_reg },
+                            body_start: 0u64, body_len: 0u64,
+                        })
+                        bfn.blocks[cur_bi].term = compiler.BirTerminator.Branch {
+                            cond: eq_reg, then_bb: c.block, else_bb: next_bb, weights: Option.None,
+                        }
+                        cur_bi = next_bb.to_u64()
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Single-return normalization (when >= 2 Return blocks exist and no emit_mesh_tasks is present).
+    let has_emit_mesh = false
+    let ret_bbs: Vec<u64> = []
+    for bi in 0u64..bfn.blocks.len() {
+        for inst in bfn.blocks[bi].insts {
+            if inst.op is compiler.BirOp.Call { callee, .. } {
+                if strip_gpu_prefix(intrinsic_leaf(bir_def_name(bir, callee))) == "emit_mesh_tasks" {
+                    has_emit_mesh = true
+                }
+            }
+        }
+        if bfn.blocks[bi].term is compiler.BirTerminator.Return { .. } { ret_bbs.push(bi) }
+    }
+    if ret_bbs.len() >= 2u64 && !has_emit_mesh {
+        let is_unit_ret = bfn.return_type.to_u64() >= bir.types.len()
+            || (bir.types[bfn.return_type.to_u64()] is compiler.BirTypeNode.Unit)
+        let ret_bb_id = bfn.blocks.len().to_u32()
+        let ret_reg = bfn.reg_types.len().to_u32()
+        bfn.reg_types.push(bfn.return_type)
+        if is_unit_ret {
+            for rbi in ret_bbs {
+                bfn.blocks[rbi].term = compiler.BirTerminator.Jump { target: ret_bb_id }
+            }
+            bfn.blocks.push(compiler.BirBlock {
+                id: ret_bb_id, label: "__spv_ret",
+                insts: [compiler.BirInst {
+                    origin: Option.None,
+                    op: compiler.BirOp.Const { dst: ret_reg, value: compiler.BirLiteral.Unit },
+                    body_start: 0u64, body_len: 0u64,
+                }],
+                term: compiler.BirTerminator.Return { value: ret_reg, origin: Option.None },
+                loop_origin: Option.None,
+            })
+        } else {
+            let ret_slot = bfn.slots.len().to_u32()
+            bfn.slots.push(compiler.BirSlot {
+                id: ret_slot, name: "__spv_ret_slot", ty: bfn.return_type, kind: compiler.BirSlotKind.Local,
+            })
+            let ret_place = compiler.BirPlace { root: ret_slot, projections: [] }
+            for rbi in ret_bbs {
+                let rterm = bfn.blocks[rbi].term.clone()
+                if rterm is compiler.BirTerminator.Return { value, .. } {
+                    bfn.blocks[rbi].insts.push(compiler.BirInst {
+                        origin: Option.None,
+                        op: compiler.BirOp.StorePlace { place: ret_place.clone(), src: value },
+                        body_start: 0u64, body_len: 0u64,
+                    })
+                    bfn.blocks[rbi].term = compiler.BirTerminator.Jump { target: ret_bb_id }
+                }
+            }
+            bfn.blocks.push(compiler.BirBlock {
+                id: ret_bb_id, label: "__spv_ret",
+                insts: [compiler.BirInst {
+                    origin: Option.None,
+                    op: compiler.BirOp.LoadPlace { dst: ret_reg, place: ret_place },
+                    body_start: 0u64, body_len: 0u64,
+                }],
+                term: compiler.BirTerminator.Return { value: ret_reg, origin: Option.None },
+                loop_origin: Option.None,
+            })
+        }
+    }
+
+    let Option.Some(bty) = bool_bir_ty else { return bfn }
+
+    // 3. Iteratively eliminate non-postdominating shared joins (jump-threaded `&&` / `||` ladders).
+    let round: u32 = 0u32
+    while round < 256u32 {
+        round += 1u32
+        let n = bfn.blocks.len()
+        if n <= 2u64 { break }
+
+        // Compute RPO, preds, idom, natural loops.
+        let visited = Vec.filled(n, false)
+        let postorder: Vec<u64> = Vec.with_capacity(n)
+        let dfs_node: Vec<u64> = [0u64]
+        let dfs_idx: Vec<u64> = [0u64]
+        visited[0] = true
+        while dfs_node.len() > 0u64 {
+            let top = dfs_node.len() - 1u64
+            let u = dfs_node[top]
+            let ci = dfs_idx[top]
+            let succs = bir_term_succs(bfn.blocks[u].term)
+            if ci < succs.len() {
+                dfs_idx[top] = ci + 1u64
+                let v = succs[ci]
+                if v < n && !visited[v] {
+                    visited[v] = true
+                    dfs_node.push(v)
+                    dfs_idx.push(0u64)
+                }
+            } else {
+                let _ = dfs_node.pop() ?? 0u64
+                let _ = dfs_idx.pop() ?? 0u64
+                postorder.push(u)
+            }
+        }
+        let rpo: Vec<u64> = Vec.with_capacity(postorder.len())
+        let pi = postorder.len()
+        while pi > 0u64 {
+            pi -= 1u64
+            rpo.push(postorder[pi])
+        }
+        let undef = n + 1u64
+        let rpo_pos: Vec<u64> = Vec.filled(n, undef)
+        for i in 0u64..rpo.len() { rpo_pos[rpo[i]] = i }
+
+        let preds: Vec<Vec<u64>> = Vec.with_capacity(n)
+        for _ in 0u64..n { preds.push([]) }
+        for u in rpo {
+            for v in bir_term_succs(bfn.blocks[u].term) {
+                if v < n && rpo_pos[v] < undef { preds[v].push(u) }
+            }
+        }
+
+        let idom: Vec<u64> = Vec.filled(n, undef)
+        idom[0] = 0u64
+        let dchanged = true
+        while dchanged {
+            dchanged = false
+            for ri in 1u64..rpo.len() {
+                let b = rpo[ri]
+                let new_idom = undef
+                for p in preds[b] {
+                    if idom[p] < undef {
+                        new_idom = if new_idom == undef { p } else { cfg_dom_intersect(idom, rpo_pos, p, new_idom) }
+                    }
+                }
+                if new_idom < undef && idom[b] != new_idom {
+                    idom[b] = new_idom
+                    dchanged = true
+                }
+            }
+        }
+
+        // Natural loop headers and bodies (innermost first, then top-level).
+        let back_sources = Map.new<u64, Vec<u64>>()
+        for u in rpo {
+            for h in bir_term_succs(bfn.blocks[u].term) {
+                if h < n && rpo_pos[h] < undef && cfg_dominates(idom, n, h, u) {
+                    let srcs = back_sources.lookup(h) ?? []
+                    srcs.push(u)
+                    back_sources.insert(h, srcs)
+                }
+            }
+        }
+        let loop_headers = Set.new<u64>()
+        let scopes_hdr: Vec<Option<u64>> = []
+        let scopes_rpo: Vec<Vec<u64>> = []
+        let scopes_set: Vec<Set<u64>> = []
+        let hi_i = rpo.len()
+        while hi_i > 0u64 {
+            hi_i -= 1u64
+            let h = rpo[hi_i]
+            let Option.Some(srcs) = back_sources.lookup(h) else { continue }
+            let _ = loop_headers.insert(h)
+            let body = Set.new<u64>()
+            let _ = body.insert(h)
+            let work: Vec<u64> = []
+            for s in srcs { if body.insert(s) { work.push(s) } }
+            while work.len() > 0u64 {
+                let cur = work.pop() ?? 0u64
+                for p in preds[cur] { if body.insert(p) { work.push(p) } }
+            }
+            let srpo: Vec<u64> = []
+            for u in rpo { if body.contains(u) { srpo.push(u) } }
+            scopes_hdr.push(Option.Some(h))
+            scopes_rpo.push(srpo)
+            scopes_set.push(body)
+        }
+        let all_set = Set.new<u64>()
+        for u in rpo { let _ = all_set.insert(u) }
+        scopes_hdr.push(Option.None)
+        scopes_rpo.push(rpo.clone())
+        scopes_set.push(all_set)
+
+        // Innermost enclosing loop for each block (scopes_hdr[0..len-1] are loops ordered innermost first).
+        let enc_loop: Vec<Option<u64>> = Vec.filled(n, Option<u64>.None)
+        for u in rpo {
+            let best: Option<u64> = Option.None
+            for si in 0u64..(scopes_hdr.len() - 1u64) {
+                if scopes_set[si].contains(u) {
+                    if scopes_hdr[si] is Option.Some(lh) {
+                        match best {
+                            Option.None => { best = Option.Some(lh) }
+                            Option.Some(prev_h) => {
+                                if rpo_pos[lh] > rpo_pos[prev_h] { best = Option.Some(lh) }
+                            }
+                        }
+                    }
+                }
+            }
+            enc_loop[u] = best
+        }
+
+        let did_rewrite = false
+        for si in 0u64..scopes_hdr.len() {
+            let hdr_opt = scopes_hdr[si]
+            let srpo = scopes_rpo[si]
+            let sset = scopes_set[si]
+            let ipdom_s = cfg_compute_scope_ipdom(bfn, srpo, sset, hdr_opt, idom, n)
+
+            // Scan in descending RPO order for the deepest shared non-postdominating block `X` owned by this scope.
+            let ri = srpo.len()
+            while ri > 0u64 {
+                ri -= 1u64
+                let x = srpo[ri]
+                if x == 0u64 || loop_headers.contains(x) { continue }
+                let x_in_this_scope = match (enc_loop[x], hdr_opt) {
+                    (Option.None, Option.None) => true
+                    (Option.Some(a), Option.Some(b)) => a == b
+                    _ => false
+                }
+                if !x_in_this_scope { continue }
+                let fwd_preds: u64 = 0u64
+                for p in preds[x] {
+                    if sset.contains(p) && !cfg_dominates(idom, n, x, p) {
+                        fwd_preds += 1u64
+                    }
+                }
+                if fwd_preds < 2u64 { continue }
+                let h = idom[x]
+                if h >= n || h == x || !sset.contains(h) { continue }
+                if cfg_postdoms(ipdom_s, n, x, h) { continue }
+
+                // Found violation `(x, h)`! Find region merge `m_opt`.
+                let m_opt: Option<u64> = if ipdom_s[h] < n { Option.Some(ipdom_s[h]) } else { Option.None }
+
+                // Compute `x_region`: blocks in `sset` forward-reachable from `x` before `m_opt`.
+                let x_region = Set.new<u64>()
+                let x_stack: Vec<u64> = [x]
+                let _ = x_region.insert(x)
+                while x_stack.len() > 0u64 {
+                    let cur = x_stack.pop() ?? 0u64
+                    for nxt in bir_term_succs(bfn.blocks[cur].term) {
+                        if nxt >= n || !sset.contains(nxt) { continue }
+                        if hdr_opt is Option.Some(lh) && nxt == lh { continue }
+                        if m_opt is Option.Some(m) && nxt == m { continue }
+                        if cfg_dominates(idom, n, nxt, cur) { continue }
+                        if x_region.insert(nxt) { x_stack.push(nxt) }
+                    }
+                }
+
+                // If `ipdom_s[h] == v_exit` (multi-exit loop body), pick an external exit target from `h`'s region outside `x_region`.
+                if m_opt is Option.None {
+                    let ext_cand: Option<u64> = Option.None
+                    for u in srpo {
+                        if !cfg_dominates(idom, n, h, u) || x_region.contains(u) { continue }
+                        for v in bir_term_succs(bfn.blocks[u].term) {
+                            if v < n && !sset.contains(v) {
+                                ext_cand = Option.Some(v)
+                                break
+                            }
+                        }
+                        if ext_cand is Option.Some { break }
+                    }
+                    m_opt = ext_cand
+                }
+
+                // Allocate `go_x: bool` Function slot, initialize `go_x = false` at end of `h`.
+                let go_slot = bfn.slots.len().to_u32()
+                bfn.slots.push(compiler.BirSlot {
+                    id: go_slot, name: "__spv_go_${round}_${x}", ty: bty, kind: compiler.BirSlotKind.Local,
+                })
+                let go_place = compiler.BirPlace { root: go_slot, projections: [] }
+                let false_reg = bfn.reg_types.len().to_u32()
+                bfn.reg_types.push(bty)
+                bfn.blocks[h].insts.push(compiler.BirInst {
+                    origin: Option.None,
+                    op: compiler.BirOp.Const { dst: false_reg, value: compiler.BirLiteral.Bool { value: false } },
+                    body_start: 0u64, body_len: 0u64,
+                })
+                bfn.blocks[h].insts.push(compiler.BirInst {
+                    origin: Option.None,
+                    op: compiler.BirOp.StorePlace { place: go_place.clone(), src: false_reg },
+                    body_start: 0u64, body_len: 0u64,
+                })
+
+                let else_bb_id: u32 = match m_opt {
+                    Option.Some(m) => m.to_u32()
+                    Option.None => {
+                        let uid = bfn.blocks.len().to_u32()
+                        bfn.blocks.push(compiler.BirBlock {
+                            id: uid, label: "__spv_unreach_${round}_${x}", insts: [],
+                            term: compiler.BirTerminator.Trap { kind: compiler.BirTrapKind.AssertionFailed, origin: Option.None },
+                            loop_origin: Option.None,
+                        })
+                        uid
+                    }
+                }
+                let mx_id = bfn.blocks.len().to_u32()
+                let cond_reg = bfn.reg_types.len().to_u32()
+                bfn.reg_types.push(bty)
+                bfn.blocks.push(compiler.BirBlock {
+                    id: mx_id, label: "__spv_mx_${round}_${x}",
+                    insts: [compiler.BirInst {
+                        origin: Option.None,
+                        op: compiler.BirOp.LoadPlace { dst: cond_reg, place: go_place.clone() },
+                        body_start: 0u64, body_len: 0u64,
+                    }],
+                    term: compiler.BirTerminator.Branch {
+                        cond: cond_reg, then_bb: x.to_u32(), else_bb: else_bb_id, weights: Option.None,
+                    },
+                    loop_origin: Option.None,
+                })
+
+                // Redirect all edges `u -> x` (via `go_x = true; Jump(mx_id)`) and `u -> m` (to `mx_id`)
+                // from blocks `u` in `sset` dominated by `h` outside `x_region`.
+                for u in srpo {
+                    if !cfg_dominates(idom, n, h, u) || x_region.contains(u) { continue }
+                    let succs_u = bir_term_succs(bfn.blocks[u].term)
+                    let hits_x = false
+                    let hits_m = false
+                    for v in succs_u {
+                        if v == x { hits_x = true }
+                        if m_opt is Option.Some(m) && v == m { hits_m = true }
+                    }
+                    if hits_x {
+                        let stub_id = bfn.blocks.len().to_u32()
+                        let true_reg = bfn.reg_types.len().to_u32()
+                        bfn.reg_types.push(bty)
+                        bfn.blocks.push(compiler.BirBlock {
+                            id: stub_id, label: "__spv_set_${round}_${u}_${x}",
+                            insts: [
+                                compiler.BirInst {
+                                    origin: Option.None,
+                                    op: compiler.BirOp.Const { dst: true_reg, value: compiler.BirLiteral.Bool { value: true } },
+                                    body_start: 0u64, body_len: 0u64,
+                                },
+                                compiler.BirInst {
+                                    origin: Option.None,
+                                    op: compiler.BirOp.StorePlace { place: go_place.clone(), src: true_reg },
+                                    body_start: 0u64, body_len: 0u64,
+                                },
+                            ],
+                            term: compiler.BirTerminator.Jump { target: mx_id },
+                            loop_origin: Option.None,
+                        })
+                        bfn.blocks[u].term = bir_rewrite_term_edge(bfn.blocks[u].term, x.to_u32(), stub_id)
+                    }
+                    if hits_m {
+                        if m_opt is Option.Some(m) {
+                            bfn.blocks[u].term = bir_rewrite_term_edge(bfn.blocks[u].term, m.to_u32(), mx_id)
+                        }
+                    }
+                }
+                did_rewrite = true
+                break
+            }
+            if did_rewrite { break }
+        }
+        if !did_rewrite { break }
+    }
+    bfn
 }
 
 /// Analyze `bfn`'s CFG to produce a SPIR-V 1.6 structured CFG plan (`OpLoopMerge` + `OpSelectionMerge`).
@@ -1204,7 +2102,19 @@ priv fn analyze_bir_cfg(bfn: compiler.BirFunction, mut spv: SpirvModule) -> CfgP
         enclosing_loop[b] = best
     }
 
-    // 4. Compute unique OpSelectionMerge for every Branch block in RPO order (outer headers first).
+    // 4. Compute per-scope in-scope post-dominators and unique OpSelectionMerge for every Branch block in RPO order.
+    let scope_ipdom_top = {
+        let all_set = Set.new<u64>()
+        for u in rpo { let _ = all_set.insert(u) }
+        cfg_compute_scope_ipdom(bfn, rpo, all_set, Option.None, idom, n)
+    }
+    let scope_ipdom_loops: Vec<Vec<u64>> = Vec.with_capacity(loops.len())
+    for lp in loops {
+        let lrpo: Vec<u64> = []
+        for u in rpo { if lp.body.contains(u) { lrpo.push(u) } }
+        scope_ipdom_loops.push(cfg_compute_scope_ipdom(bfn, lrpo, lp.body, Option.Some(lp.header), idom, n))
+    }
+
     let sel_plan = Map.new<u64, SelPlan>()
     for b in rpo {
         let compiler.BirTerminator.Branch { then_bb, else_bb, .. } = bfn.blocks[b].term else { continue }
@@ -1216,28 +2126,24 @@ priv fn analyze_bir_cfg(bfn: compiler.BirFunction, mut spv: SpirvModule) -> CfgP
         let e_spv = edge_redirect.lookup(cfg_edge_key(b, raw_e)) ?? raw_e
         let enc = enclosing_loop[b]
 
-        let (rt, rt_cont) = cfg_forward_reach(bfn, t_bir, enc, loops, loop_by_header, idom)
-        let (re, re_cont) = cfg_forward_reach(bfn, e_bir, enc, loops, loop_by_header, idom)
-
-        // Find earliest common block in R_t ∩ R_e by RPO order.
-        let common_bir: Option<u64> = Option.None
-        for cand in rpo {
-            if cand != b && rt.contains(cand) && re.contains(cand) {
-                common_bir = Option.Some(cand)
-                break
+        // Use exact in-scope post-dominator `ipdom_s[b]` computed on the structurized CFG.
+        let pdom_cand: u64 = match enc {
+            Option.Some(lh) => {
+                let li = loop_by_header.lookup(lh) ?? 0u64
+                if li < scope_ipdom_loops.len() && b < scope_ipdom_loops[li].len() { scope_ipdom_loops[li][b] } else { n }
             }
+            Option.None => if b < scope_ipdom_top.len() { scope_ipdom_top[b] } else { n }
         }
-
-        let cand_bir_opt: Option<u64> = match common_bir {
-            Option.Some(m) => Option.Some(m)
-            Option.None => {
-                // One arm exits immediately (break/continue/return) while the other continues!
-                if rt.len() == 0u64 && re.len() > 0u64 { Option.Some(e_bir) }
-                else if re.len() == 0u64 && rt.len() > 0u64 { Option.Some(t_bir) }
-                else if !rt_cont && re_cont { Option.Some(e_bir) }
-                else if !re_cont && rt_cont { Option.Some(t_bir) }
-                else { Option.None }
-            }
+        let cand_bir_opt: Option<u64> = if pdom_cand < n && pdom_cand != b {
+            Option.Some(pdom_cand)
+        } else {
+            let (rt, rt_cont) = cfg_forward_reach(bfn, t_bir, enc, loops, loop_by_header, idom)
+            let (re, re_cont) = cfg_forward_reach(bfn, e_bir, enc, loops, loop_by_header, idom)
+            if rt.len() == 0u64 && re.len() > 0u64 { Option.Some(e_bir) }
+            else if re.len() == 0u64 && rt.len() > 0u64 { Option.Some(t_bir) }
+            else if !rt_cont && re_cont { Option.Some(e_bir) }
+            else if !re_cont && rt_cont { Option.Some(t_bir) }
+            else { Option.None }
         }
 
         let merge_bb: u32 = match cand_bir_opt {
@@ -1250,9 +2156,9 @@ priv fn analyze_bir_cfg(bfn: compiler.BirFunction, mut spv: SpirvModule) -> CfgP
                     let ts = tramps_before.lookup(mb) ?? []
                     ts.push((tramp, eff_m))
                     tramps_before.insert(mb, ts)
-                    // Redirect edges from `b` and blocks strictly dominated by `b` (inside the same loop) targeting `eff_m` -> `tramp`.
+                    // Redirect edges from `b` and blocks strictly inside `b`'s construct before `mb` targeting `eff_m` -> `tramp`.
                     for u in rpo {
-                        if u != mb && cfg_dominates(idom, n, b, u) {
+                        if u != mb && cfg_dominates(idom, n, b, u) && !cfg_dominates(idom, n, mb, u) {
                             let same_scope = match (enc, enclosing_loop[u]) {
                                 (Option.Some(h1), Option.Some(h2)) => h1 == h2 || loops[loop_by_header.lookup(h1) ?? 0u64].body.contains(u)
                                 (Option.None, _) => true
@@ -1314,7 +2220,7 @@ priv fn lower_bir_function(
     let Option.Some(fi) = find_bir_fn(bir, def) else {
         return Result.Err(["BIR function def ${def} not found"])
     }
-    let bfn = bir.functions[fi].function
+    let bfn = structurize_bir_cfg(bir, bir.functions[fi].function)
     let fn_id = cx.spv.fresh_id()
     cx.fn_map.insert(def, fn_id)
 
@@ -1484,9 +2390,12 @@ priv fn lower_bir_function(
     // Emit reachable BIR blocks in RPO order.
     for ri in 0u64..plan.rpo.len() {
         let bi = plan.rpo[ri]
-        // Emit any trampoline merge blocks targeting `bi` right before `bi`.
+        // Emit any trampoline merge blocks targeting `bi` right before `bi` (innermost first -> RPO order).
         if plan.tramps_before.lookup(bi) is Option.Some(tramps) {
-            for (tramp_id, tgt_id) in tramps {
+            let ti = tramps.len()
+            while ti > 0u64 {
+                ti -= 1u64
+                let (tramp_id, tgt_id) = tramps[ti]
                 spv_blocks.push(SpirvBlock { id: tramp_id, insts: [], term: SpirvTerm.Branch { target: tgt_id } })
             }
         }
@@ -1549,13 +2458,96 @@ priv fn lower_bir_function(
                         reg_map.insert(dst, id)
                     }
                 }
+                compiler.BirOp.LoadConstDef { dst, def_hash } => {
+                    let dt = lb_rty(bir, mut cx, bfn, dst, void_ty)
+                    let dst_bir_ty = if dst.to_u64() < bfn.reg_types.len() { bfn.reg_types[dst.to_u64()] } else { 0u32 }
+                    if dt == void_ty {
+                        reg_map.insert(dst, 0u32)
+                    } else {
+                        let c_opt: Option<u64> = for ci in 0u64..bir.consts.len() {
+                            if bir.consts[ci].def == def_hash { break Option.Some(ci) }
+                        } else { Option.None }
+                        let Option.Some(ci) = c_opt else {
+                            return Result.Err(["GPU shader references const def ${def_hash} (${bir_def_name(bir, def_hash)}) which is missing from BirModule.consts"])
+                        }
+                        let cd = bir.consts[ci]
+                        let spec_id_opt = opts.spec_const_ids.lookup(def_hash)
+                        let node_opt: Option<u32> = match cd.value {
+                            Option.Some(v) => Option.Some(v)
+                            Option.None => match cd.baked {
+                                Option.Some(compiler.BirConstValue.Value { value }) => Option.Some(value)
+                                _ => Option.None
+                            }
+                        }
+                        match node_opt {
+                            Option.Some(nidx) => {
+                                let (cid, cu32) = lb_lower_const_node(bir, mut cx, mut insts, nidx, dst_bir_ty, dt, spec_id_opt)?
+                                reg_map.insert(dst, cid)
+                                if cu32 is Option.Some(cv) { reg_const_u32.insert(dst, cv) }
+                            }
+                            Option.None => {
+                                // Fallback for simple single-block literal `init_fn` in direct BIR tests.
+                                let lit_opt: Option<compiler.BirLiteral> = if cd.init_fn.blocks.len() == 1u64 {
+                                    for cinst in cd.init_fn.blocks[0].insts {
+                                        if cinst.op is compiler.BirOp.Const { value, .. } { break Option.Some(value) }
+                                    } else { Option.None }
+                                } else { Option.None }
+                                let Option.Some(lit) = lit_opt else {
+                                    return Result.Err(["GPU const `${bir_def_name(bir, def_hash)}` is not baked as a compile-time constant"])
+                                }
+                                let (kind, cu32): (SpirvInstKind, Option<u32>) = match lit {
+                                    compiler.BirLiteral.Bool { value: bv } => match spec_id_opt {
+                                        Option.Some(spec_id) => (SpirvInstKind.SpecConstBool { spec_id, value: bv }, Option.None)
+                                        Option.None => (SpirvInstKind.ConstBool { value: bv }, Option.None)
+                                    }
+                                    compiler.BirLiteral.Scalar { bits, .. } => match cx.spv.types[dt.to_u64()] {
+                                        SpirvType.I32 => match spec_id_opt {
+                                            Option.Some(spec_id) => (SpirvInstKind.SpecConstI32 { spec_id, value: bits.to_i32() }, Option.None)
+                                            Option.None => (SpirvInstKind.ConstI32 { value: bits.to_i32() }, if bits.to_i32() >= 0i32 { Option.Some(bits.to_u32()) } else { Option.None })
+                                        }
+                                        SpirvType.I64 => match spec_id_opt {
+                                            Option.Some(spec_id) => (SpirvInstKind.SpecConstI64 { spec_id, value: bits.to_i64() }, Option.None)
+                                            Option.None => (SpirvInstKind.ConstI64 { value: bits.to_i64() }, Option.None)
+                                        }
+                                        SpirvType.U64 => match spec_id_opt {
+                                            Option.Some(spec_id) => (SpirvInstKind.SpecConstU64 { spec_id, value: bits }, Option.None)
+                                            Option.None => (SpirvInstKind.ConstU64 { value: bits }, if bits <= 0xFFFF_FFFFu64 { Option.Some(bits.to_u32()) } else { Option.None })
+                                        }
+                                        SpirvType.F16 => match spec_id_opt {
+                                            Option.Some(spec_id) => (SpirvInstKind.SpecConstF16 { spec_id, bits: bits.to_u32() }, Option.None)
+                                            Option.None => (SpirvInstKind.ConstF16 { bits: bits.to_u32() }, Option.None)
+                                        }
+                                        SpirvType.F32 => match spec_id_opt {
+                                            Option.Some(spec_id) => (SpirvInstKind.SpecConstF32 { spec_id, bits: bits.to_u32() }, Option.None)
+                                            Option.None => (SpirvInstKind.ConstF32 { bits: bits.to_u32() }, Option.None)
+                                        }
+                                        _ => match spec_id_opt {
+                                            Option.Some(spec_id) => (SpirvInstKind.SpecConstU32 { spec_id, value: bits.to_u32() }, Option.None)
+                                            Option.None => (SpirvInstKind.ConstU32 { value: bits.to_u32() }, Option.Some(bits.to_u32()))
+                                        }
+                                    }
+                                    compiler.BirLiteral.Unit => (SpirvInstKind.ConstU32 { value: 0u32 }, Option.None)
+                                }
+                                let cid = lb_emit(mut cx, mut insts, dt, kind)
+                                reg_map.insert(dst, cid)
+                                if cu32 is Option.Some(cv) { reg_const_u32.insert(dst, cv) }
+                            }
+                        }
+                    }
+                }
                 compiler.BirOp.Copy { dst, src } => {
                     let dt = lb_rty(bir, mut cx, bfn, dst, void_ty)
                     if dt == void_ty {
                         reg_map.insert(dst, 0u32)
                     } else {
                         if reg_const_u32.lookup(src) is Option.Some(cv) { reg_const_u32.insert(dst, cv) }
-                        let id = lb_emit(mut cx, mut insts, dt, SpirvInstKind.CopyObject { src: lb_r(reg_map, src) })
+                        let st = lb_rty(bir, mut cx, bfn, src, dt)
+                        let sv = lb_r(reg_map, src)
+                        let id = if st != dt {
+                            lb_coerce_type(mut cx, mut insts, sv, st, dt)
+                        } else {
+                            lb_emit(mut cx, mut insts, dt, SpirvInstKind.CopyObject { src: sv })
+                        }
                         reg_map.insert(dst, id)
                     }
                 }
@@ -1658,6 +2650,8 @@ priv fn lower_bir_function(
                     let l = lb_r(reg_map, lhs); let r = lb_r(reg_map, rhs)
                     let is_flt = bir_scalar_is_float(bir, ty)
                     let is_sgn = bir_scalar_is_signed(bir, ty)
+                    let is_cmp = op is compiler.BirBinOp.Eq | compiler.BirBinOp.Ne | compiler.BirBinOp.Lt
+                        | compiler.BirBinOp.Le | compiler.BirBinOp.Gt | compiler.BirBinOp.Ge
                     let kind = match op {
                         compiler.BirBinOp.FloatAdd => SpirvInstKind.FAdd { lhs: l, rhs: r }
                         compiler.BirBinOp.FloatSub => SpirvInstKind.FSub { lhs: l, rhs: r }
@@ -1666,6 +2660,9 @@ priv fn lower_bir_function(
                         compiler.BirBinOp.IntAddChecked | compiler.BirBinOp.IntAddWrap | compiler.BirBinOp.IntAddNoWrap => SpirvInstKind.IAdd { lhs: l, rhs: r }
                         compiler.BirBinOp.IntSubChecked | compiler.BirBinOp.IntSubWrap | compiler.BirBinOp.IntSubNoWrap => SpirvInstKind.ISub { lhs: l, rhs: r }
                         compiler.BirBinOp.IntMulChecked | compiler.BirBinOp.IntMulWrap | compiler.BirBinOp.IntMulNoWrap => SpirvInstKind.IMul { lhs: l, rhs: r }
+                        compiler.BirBinOp.BitAnd => SpirvInstKind.BitAnd { lhs: l, rhs: r }
+                        compiler.BirBinOp.BitOr => SpirvInstKind.BitOr { lhs: l, rhs: r }
+                        compiler.BirBinOp.BitXor => SpirvInstKind.BitXor { lhs: l, rhs: r }
                         compiler.BirBinOp.Eq => if is_flt { SpirvInstKind.FOrdEqual { lhs: l, rhs: r } } else { SpirvInstKind.IEqual { lhs: l, rhs: r } }
                         compiler.BirBinOp.Ne => if is_flt { SpirvInstKind.FOrdNotEqual { lhs: l, rhs: r } } else { SpirvInstKind.INotEqual { lhs: l, rhs: r } }
                         compiler.BirBinOp.Lt => if is_flt { SpirvInstKind.FOrdLessThan { lhs: l, rhs: r } } else if is_sgn { SpirvInstKind.SLessThan { lhs: l, rhs: r } } else { SpirvInstKind.ULessThan { lhs: l, rhs: r } }
@@ -1674,7 +2671,14 @@ priv fn lower_bir_function(
                         compiler.BirBinOp.Ge => if is_flt { SpirvInstKind.FOrdGreaterThanEqual { lhs: l, rhs: r } } else if is_sgn { SpirvInstKind.SGreaterThanEqual { lhs: l, rhs: r } } else { SpirvInstKind.UGreaterThanEqual { lhs: l, rhs: r } }
                         _ => if is_flt { SpirvInstKind.FAdd { lhs: l, rhs: r } } else { SpirvInstKind.IAdd { lhs: l, rhs: r } }
                     }
-                    let id = lb_emit(mut cx, mut insts, dt, kind)
+                    let op_ty: u32 = if is_cmp && dt.to_u64() < cx.spv.types.len() {
+                        match cx.spv.types[dt.to_u64()] {
+                            SpirvType.Array { elem, len, .. } if elem == bool_ty && len >= 2u32 && len <= 4u32 => cx.spv.ty_vec(bool_ty, len)
+                            _ => dt
+                        }
+                    } else { dt }
+                    let raw = lb_emit(mut cx, mut insts, op_ty, kind)
+                    let id = lb_vec_to_target(mut cx, mut insts, raw, op_ty, dt)
                     reg_map.insert(dst, id)
                 }
                 compiler.BirOp.LaneSplat { dst, src, .. } => {
@@ -1712,7 +2716,35 @@ priv fn lower_bir_function(
                             reg_map.insert(dst, id)
                         }
                         compiler.LaneOpKind.Select if args.len() >= 3u64 => {
-                            let id = lb_emit(mut cx, mut insts, dt, SpirvInstKind.Select { cond: lb_r(reg_map, args[0]), true_val: lb_r(reg_map, args[1]), false_val: lb_r(reg_map, args[2]) })
+                            let cty = lb_rty(bir, mut cx, bfn, args[0], bool_ty)
+                            let (cond_v, _) = lb_array_to_vec(mut cx, mut insts, lb_r(reg_map, args[0]), cty)
+                            let id = lb_emit(mut cx, mut insts, dt, SpirvInstKind.Select { cond: cond_v, true_val: lb_r(reg_map, args[1]), false_val: lb_r(reg_map, args[2]) })
+                            reg_map.insert(dst, id)
+                        }
+                        compiler.LaneOpKind.Swizzle if args.len() >= 2u64 => {
+                            let vty = lower_type(bir, mut cx, ty, false)
+                            let (elem_ty, lanes): (u32, u32) = match cx.spv.types[vty.to_u64()] {
+                                SpirvType.Vec { elem, lanes } => (elem, lanes)
+                                _ => (f32_ty, 4u32)
+                            }
+                            let p_vec = cx.spv.ty_ptr(SpirvStorageClass.Function, vty)
+                            let tmp = lb_emit(mut cx, mut insts, p_vec, SpirvInstKind.Variable { storage: SpirvStorageClass.Function })
+                            insts.push(SpirvInst { id: 0u32, ty: void_ty, kind: SpirvInstKind.Store { ptr: tmp, val: lb_r(reg_map, args[0]) } })
+                            let idx_vec = lb_r(reg_map, args[1])
+                            let idx_ty = lb_rty(bir, mut cx, bfn, args[1], u32_ty)
+                            let idx_elem_ty: u32 = match cx.spv.types[idx_ty.to_u64()] {
+                                SpirvType.Vec { elem, .. } | SpirvType.Array { elem, .. } => elem
+                                _ => u32_ty
+                            }
+                            let p_elem = cx.spv.ty_ptr(SpirvStorageClass.Function, elem_ty)
+                            let elems: Vec<u32> = Vec.with_capacity(lanes.to_u64())
+                            for k in 0u32..lanes {
+                                let ik_raw = lb_emit(mut cx, mut insts, idx_elem_ty, SpirvInstKind.CompositeExtract { composite: idx_vec, index: k })
+                                let ik = lb_to_u32(mut cx, mut insts, ik_raw, idx_elem_ty)
+                                let ep = lb_emit(mut cx, mut insts, p_elem, SpirvInstKind.AccessChain { base: tmp, indices: [ik] })
+                                elems.push(lb_emit(mut cx, mut insts, elem_ty, SpirvInstKind.Load { ptr: ep }))
+                            }
+                            let id = lb_emit(mut cx, mut insts, dt, SpirvInstKind.CompositeConstruct { elems })
                             reg_map.insert(dst, id)
                         }
                         compiler.LaneOpKind.ReduceAdd if args.len() >= 1u64 => {
@@ -1776,57 +2808,13 @@ priv fn lower_bir_function(
                 }
                 compiler.BirOp.LoadPlace { dst, place } => {
                     let dt = lb_rty(bir, mut cx, bfn, dst, void_ty)
-                    let root_u = place.root.to_u64()
-                    let is_push = push_param_slot is Option.Some(ps) && ps == place.root
-                    let base_ptr = slot_vars[root_u]
-                    if dt == void_ty || base_ptr == 0u32 {
-                        reg_map.insert(dst, 0u32)
-                    } else if place.projections.len() == 0u64 {
-                        let id = lb_emit(mut cx, mut insts, dt, SpirvInstKind.Load { ptr: base_ptr })
-                        reg_map.insert(dst, id)
-                    } else {
-                        let storage = if is_push { SpirvStorageClass.PushConstant } else { SpirvStorageClass.Function }
-                        let indices: Vec<u32> = []
-                        let cur_bir_ty = bfn.slots[root_u].ty
-                        let cur_is_block = is_push
-                        for proj in place.projections {
-                            match proj {
-                                compiler.BirProj.Field { field_idx, field_ty } => {
-                                    if !(field_idx == 0u32 && !cur_is_block && bir_is_transparent_single(bir, cur_bir_ty)) {
-                                        indices.push(lb_emit(mut cx, mut insts, u32_ty, SpirvInstKind.ConstU32 { value: field_idx.to_u32() }))
-                                    }
-                                    cur_bir_ty = field_ty
-                                    cur_is_block = false
-                                }
-                                compiler.BirProj.Index { index, elem_ty, .. } => {
-                                    let ity = lb_rty(bir, mut cx, bfn, index, u32_ty)
-                                    let idx32 = lb_to_u32(mut cx, mut insts, lb_r(reg_map, index), ity)
-                                    indices.push(idx32)
-                                    cur_bir_ty = elem_ty
-                                    cur_is_block = false
-                                }
-                                _ => ()
-                            }
-                        }
-                        let id = if indices.len() == 0u64 {
-                            lb_emit(mut cx, mut insts, dt, SpirvInstKind.Load { ptr: base_ptr })
-                        } else {
-                            let ptr_ty = cx.spv.ty_ptr(storage, dt)
-                            let elem_ptr = lb_emit(mut cx, mut insts, ptr_ty, SpirvInstKind.AccessChain { base: base_ptr, indices })
-                            lb_emit(mut cx, mut insts, dt, SpirvInstKind.Load { ptr: elem_ptr })
-                        }
-                        reg_map.insert(dst, id)
-                    }
+                    let id = lb_load_place(bir, mut cx, bfn, mut insts, place, push_param_slot, slot_vars, slot_tys, reg_map, void_ty, u32_ty, dt)
+                    reg_map.insert(dst, id)
                 }
                 compiler.BirOp.TakeSlot { dst, slot } => {
                     let dt = lb_rty(bir, mut cx, bfn, dst, void_ty)
-                    let sv = slot_vars[slot.to_u64()]
-                    if dt == void_ty || sv == 0u32 {
-                        reg_map.insert(dst, 0u32)
-                    } else {
-                        let id = lb_emit(mut cx, mut insts, dt, SpirvInstKind.Load { ptr: sv })
-                        reg_map.insert(dst, id)
-                    }
+                    let id = lb_load_place(bir, mut cx, bfn, mut insts, compiler.BirPlace { root: slot, projections: [] }, push_param_slot, slot_vars, slot_tys, reg_map, void_ty, u32_ty, dt)
+                    reg_map.insert(dst, id)
                 }
                 compiler.BirOp.StorePlace { place, src } => {
                     let root_u = place.root.to_u64()
@@ -1872,53 +2860,27 @@ priv fn lower_bir_function(
                 }
                 compiler.BirOp.Call { dst, callee, args } => {
                     let dt = lb_rty(bir, mut cx, bfn, dst, void_ty)
+                    let dst_bir_ty = if dst.to_u64() < bfn.reg_types.len() { bfn.reg_types[dst.to_u64()] } else { 0u32 }
                     let arg_ids: Vec<u32> = Vec.with_capacity(args.len())
                     let arg_tys: Vec<u32> = Vec.with_capacity(args.len())
+                    let arg_bir_tys: Vec<u32> = Vec.with_capacity(args.len())
+                    let arg_regs: Vec<Option<u32>> = Vec.with_capacity(args.len())
                     for a in args {
                         match a {
                             compiler.BirCallArg.ByValue { reg, .. } => {
                                 arg_ids.push(lb_r(reg_map, reg))
                                 arg_tys.push(lb_rty(bir, mut cx, bfn, reg, void_ty))
+                                arg_bir_tys.push(if reg.to_u64() < bfn.reg_types.len() { bfn.reg_types[reg.to_u64()] } else { 0u32 })
+                                arg_regs.push(Option.Some(reg))
                             }
                             compiler.BirCallArg.ByPlace { place, .. } => {
-                                let pty = lower_type(bir, mut cx, compiler.place_ty(bfn, place), false)
-                                let is_push = push_param_slot is Option.Some(ps) && ps == place.root
-                                let root_u = place.root.to_u64()
-                                let base_ptr = slot_vars[root_u]
-                                let lv = if place.projections.len() == 0u64 {
-                                    lb_emit(mut cx, mut insts, pty, SpirvInstKind.Load { ptr: base_ptr })
-                                } else {
-                                    let storage = if is_push { SpirvStorageClass.PushConstant } else { SpirvStorageClass.Function }
-                                    let indices: Vec<u32> = []
-                                    let cur_bir_ty = bfn.slots[root_u].ty
-                                    let cur_is_block = is_push
-                                    for proj in place.projections {
-                                        match proj {
-                                            compiler.BirProj.Field { field_idx, field_ty } => {
-                                                if !(field_idx == 0u32 && !cur_is_block && bir_is_transparent_single(bir, cur_bir_ty)) {
-                                                    indices.push(lb_emit(mut cx, mut insts, u32_ty, SpirvInstKind.ConstU32 { value: field_idx.to_u32() }))
-                                                }
-                                                cur_bir_ty = field_ty
-                                                cur_is_block = false
-                                            }
-                                            compiler.BirProj.Index { index, elem_ty, .. } => {
-                                                let ity = lb_rty(bir, mut cx, bfn, index, u32_ty)
-                                                indices.push(lb_to_u32(mut cx, mut insts, lb_r(reg_map, index), ity))
-                                                cur_bir_ty = elem_ty
-                                                cur_is_block = false
-                                            }
-                                            _ => ()
-                                        }
-                                    }
-                                    if indices.len() == 0u64 {
-                                        lb_emit(mut cx, mut insts, pty, SpirvInstKind.Load { ptr: base_ptr })
-                                    } else {
-                                        let elem_ptr = lb_emit(mut cx, mut insts, cx.spv.ty_ptr(storage, pty), SpirvInstKind.AccessChain { base: base_ptr, indices })
-                                        lb_emit(mut cx, mut insts, pty, SpirvInstKind.Load { ptr: elem_ptr })
-                                    }
-                                }
+                                let p_bir_ty = compiler.place_ty(bfn, place)
+                                let pty = lower_type(bir, mut cx, p_bir_ty, false)
+                                let lv = lb_load_place(bir, mut cx, bfn, mut insts, place, push_param_slot, slot_vars, slot_tys, reg_map, void_ty, u32_ty, pty)
                                 arg_ids.push(lv)
                                 arg_tys.push(pty)
+                                arg_bir_tys.push(p_bir_ty)
+                                arg_regs.push(Option.None)
                             }
                         }
                     }
@@ -1979,10 +2941,19 @@ priv fn lower_bir_function(
                         }
                         reg_map.insert(dst, packed)
                     }
-                    // 2. BDA guarded `Slice<f32>` / `Slice<u32>` load: `gpu.slice_load_{f32,u32}(slice, idx)`
-                    else if is_gpu_any && (op == "slice_load_f32" || op == "slice_load_u32") && arg_ids.len() == 2u64 {
-                        let is_f = op == "slice_load_f32"
-                        let elem_ty = if is_f { f32_ty } else { u32_ty }
+                    // 2. BDA guarded typed `Slice<T>` / `MutSlice<T>` load (scalars & `@repr(C)` structs using canonical layout)
+                    else if is_gpu_any && (op == "slice_load" || op == "mut_slice_load"
+                        || op == "slice_load_f32" || op == "slice_load_u32" || op == "slice_load_u64" || op == "slice_load_f16")
+                        && arg_ids.len() == 2u64 {
+                        let elem_val_ty = dt
+                        let elem_layout_ty = lower_type_ex(bir, mut cx, dst_bir_ty, true, false)
+                        let (esz0, eal0) = bir_gpu_type_size_align(bir, dst_bir_ty, 0u32)
+                        let (elem_stride, elem_align): (u64, u32) = if esz0 > 0u64 {
+                            (bir_align_up(esz0, eal0), if eal0 > 0u64 { eal0.to_u32() } else { 4u32 })
+                        } else {
+                            let (sz, al) = scalar_type_size_align(cx.spv, elem_layout_ty)
+                            (scalar_align_up(sz, al).to_u64(), if al > 0u32 { al } else { 4u32 })
+                        }
                         let slice_val = arg_ids[0]
                         let idx32 = lb_to_u32(mut cx, mut insts, arg_ids[1], arg_tys[1])
                         let addr = lb_emit(mut cx, mut insts, u64_ty, SpirvInstKind.CompositeExtract { composite: slice_val, index: 0u32 })
@@ -1992,12 +2963,8 @@ priv fn lower_bir_function(
                             kind: SpirvInstKind.SliceBoundsCheck { index: idx32, count },
                             loc: Option.Some(SpirvDebugLoc { file: cx.source_file.clone(), line: line_no, col: 0u32 }),
                         })
-                        let tmp_ptr = lb_emit(mut cx, mut insts, cx.spv.ty_ptr(SpirvStorageClass.Function, elem_ty), SpirvInstKind.Variable { storage: SpirvStorageClass.Function })
-                        let def_val = if is_f {
-                            lb_emit(mut cx, mut insts, f32_ty, SpirvInstKind.ConstF32 { bits: 0u32 })
-                        } else {
-                            lb_emit(mut cx, mut insts, u32_ty, SpirvInstKind.ConstU32 { value: 0u32 })
-                        }
+                        let tmp_ptr = lb_emit(mut cx, mut insts, cx.spv.ty_ptr(SpirvStorageClass.Function, elem_val_ty), SpirvInstKind.Variable { storage: SpirvStorageClass.Function })
+                        let def_val = lb_emit_zero(mut cx, mut insts, elem_val_ty)
                         insts.push(SpirvInst { id: 0u32, ty: void_ty, kind: SpirvInstKind.Store { ptr: tmp_ptr, val: def_val } })
                         let in_bounds = lb_emit(mut cx, mut insts, bool_ty, SpirvInstKind.ULessThan { lhs: idx32, rhs: count })
                         let c0_64 = lb_emit(mut cx, mut insts, u64_ty, SpirvInstKind.ConstU64 { value: 0u64 })
@@ -2012,26 +2979,37 @@ priv fn lower_bir_function(
                         })
                         let ok_insts: Vec<SpirvInst> = []
                         let idx64 = lb_emit(mut cx, mut ok_insts, u64_ty, SpirvInstKind.UConvert { src: idx32 })
-                        let c4_64 = lb_emit(mut cx, mut ok_insts, u64_ty, SpirvInstKind.ConstU64 { value: 4u64 })
-                        let byte_off = lb_emit(mut cx, mut ok_insts, u64_ty, SpirvInstKind.IMul { lhs: idx64, rhs: c4_64 })
+                        let cs_64 = lb_emit(mut cx, mut ok_insts, u64_ty, SpirvInstKind.ConstU64 { value: elem_stride })
+                        let byte_off = lb_emit(mut cx, mut ok_insts, u64_ty, SpirvInstKind.IMul { lhs: idx64, rhs: cs_64 })
                         let elem_addr = lb_emit(mut cx, mut ok_insts, u64_ty, SpirvInstKind.IAdd { lhs: addr, rhs: byte_off })
-                        let blk_ty = lb_bda_elem_block(mut cx, is_f)
+                        let blk_ty = lb_bda_block_for(mut cx, elem_layout_ty)
                         let blk_ptr = lb_emit(mut cx, mut ok_insts, cx.spv.ty_ptr(SpirvStorageClass.PhysicalStorageBuffer, blk_ty), SpirvInstKind.ConvertUToPtr { addr: elem_addr })
                         let c0_32 = lb_emit(mut cx, mut ok_insts, u32_ty, SpirvInstKind.ConstU32 { value: 0u32 })
-                        let e_ptr = lb_emit(mut cx, mut ok_insts, cx.spv.ty_ptr(SpirvStorageClass.PhysicalStorageBuffer, elem_ty), SpirvInstKind.AccessChain { base: blk_ptr, indices: [c0_32] })
-                        let loaded = lb_emit(mut cx, mut ok_insts, elem_ty, SpirvInstKind.Load { ptr: e_ptr, align: 4u32 })
-                        ok_insts.push(SpirvInst { id: 0u32, ty: void_ty, kind: SpirvInstKind.Store { ptr: tmp_ptr, val: loaded } })
+                        let e_ptr = lb_emit(mut cx, mut ok_insts, cx.spv.ty_ptr(SpirvStorageClass.PhysicalStorageBuffer, elem_layout_ty), SpirvInstKind.AccessChain { base: blk_ptr, indices: [c0_32] })
+                        let loaded = lb_emit(mut cx, mut ok_insts, elem_layout_ty, SpirvInstKind.Load { ptr: e_ptr, align: elem_align })
+                        let coerced = lb_coerce_type(mut cx, mut ok_insts, loaded, elem_layout_ty, elem_val_ty)
+                        ok_insts.push(SpirvInst { id: 0u32, ty: void_ty, kind: SpirvInstKind.Store { ptr: tmp_ptr, val: coerced } })
                         spv_blocks.push(SpirvBlock { id: bb_ok, insts: ok_insts, term: SpirvTerm.Branch { target: bb_after } })
 
                         cur_bb_id = bb_after
                         insts = []
-                        let res = lb_emit(mut cx, mut insts, elem_ty, SpirvInstKind.Load { ptr: tmp_ptr })
+                        let res = lb_emit(mut cx, mut insts, elem_val_ty, SpirvInstKind.Load { ptr: tmp_ptr })
                         reg_map.insert(dst, res)
                     }
-                    // 3. BDA guarded `MutSlice<f32>` / `MutSlice<u32>` store: `gpu.mut_slice_store_{f32,u32}(slice, idx, val)`
-                    else if is_gpu_any && (op == "mut_slice_store_f32" || op == "mut_slice_store_u32") && arg_ids.len() == 3u64 {
-                        let is_f = op == "mut_slice_store_f32"
-                        let elem_ty = if is_f { f32_ty } else { u32_ty }
+                    // 3. BDA guarded typed `MutSlice<T>` store (scalars & `@repr(C)` structs using canonical layout)
+                    else if is_gpu_any && (op == "mut_slice_store"
+                        || op == "mut_slice_store_f32" || op == "mut_slice_store_u32" || op == "mut_slice_store_u64" || op == "mut_slice_store_f16")
+                        && arg_ids.len() == 3u64 {
+                        let elem_bir_ty = arg_bir_tys[2]
+                        let elem_val_ty = arg_tys[2]
+                        let elem_layout_ty = lower_type_ex(bir, mut cx, elem_bir_ty, true, false)
+                        let (esz0, eal0) = bir_gpu_type_size_align(bir, elem_bir_ty, 0u32)
+                        let (elem_stride, elem_align): (u64, u32) = if esz0 > 0u64 {
+                            (bir_align_up(esz0, eal0), if eal0 > 0u64 { eal0.to_u32() } else { 4u32 })
+                        } else {
+                            let (sz, al) = scalar_type_size_align(cx.spv, elem_layout_ty)
+                            (scalar_align_up(sz, al).to_u64(), if al > 0u32 { al } else { 4u32 })
+                        }
                         let slice_val = arg_ids[0]
                         let idx32 = lb_to_u32(mut cx, mut insts, arg_ids[1], arg_tys[1])
                         let store_val = arg_ids[2]
@@ -2055,25 +3033,32 @@ priv fn lower_bir_function(
                         })
                         let ok_insts: Vec<SpirvInst> = []
                         let idx64 = lb_emit(mut cx, mut ok_insts, u64_ty, SpirvInstKind.UConvert { src: idx32 })
-                        let c4_64 = lb_emit(mut cx, mut ok_insts, u64_ty, SpirvInstKind.ConstU64 { value: 4u64 })
-                        let byte_off = lb_emit(mut cx, mut ok_insts, u64_ty, SpirvInstKind.IMul { lhs: idx64, rhs: c4_64 })
+                        let cs_64 = lb_emit(mut cx, mut ok_insts, u64_ty, SpirvInstKind.ConstU64 { value: elem_stride })
+                        let byte_off = lb_emit(mut cx, mut ok_insts, u64_ty, SpirvInstKind.IMul { lhs: idx64, rhs: cs_64 })
                         let elem_addr = lb_emit(mut cx, mut ok_insts, u64_ty, SpirvInstKind.IAdd { lhs: addr, rhs: byte_off })
-                        let blk_ty = lb_bda_elem_block(mut cx, is_f)
+                        let blk_ty = lb_bda_block_for(mut cx, elem_layout_ty)
                         let blk_ptr = lb_emit(mut cx, mut ok_insts, cx.spv.ty_ptr(SpirvStorageClass.PhysicalStorageBuffer, blk_ty), SpirvInstKind.ConvertUToPtr { addr: elem_addr })
                         let c0_32 = lb_emit(mut cx, mut ok_insts, u32_ty, SpirvInstKind.ConstU32 { value: 0u32 })
-                        let e_ptr = lb_emit(mut cx, mut ok_insts, cx.spv.ty_ptr(SpirvStorageClass.PhysicalStorageBuffer, elem_ty), SpirvInstKind.AccessChain { base: blk_ptr, indices: [c0_32] })
-                        ok_insts.push(SpirvInst { id: 0u32, ty: void_ty, kind: SpirvInstKind.Store { ptr: e_ptr, val: store_val, align: 4u32 } })
+                        let e_ptr = lb_emit(mut cx, mut ok_insts, cx.spv.ty_ptr(SpirvStorageClass.PhysicalStorageBuffer, elem_layout_ty), SpirvInstKind.AccessChain { base: blk_ptr, indices: [c0_32] })
+                        let coerced_val = lb_coerce_type(mut cx, mut ok_insts, store_val, elem_val_ty, elem_layout_ty)
+                        ok_insts.push(SpirvInst { id: 0u32, ty: void_ty, kind: SpirvInstKind.Store { ptr: e_ptr, val: coerced_val, align: elem_align } })
                         spv_blocks.push(SpirvBlock { id: bb_ok, insts: ok_insts, term: SpirvTerm.Branch { target: bb_after } })
 
                         cur_bb_id = bb_after
                         insts = []
                     }
-                    // 3b. BDA guarded `MutSlice<u32>` atomics: `gpu.atomic_add_u32(slice, idx, val) -> u32`, `gpu.atomic_max_u32(slice, idx, val) -> u32`
-                    else if is_gpu_any && (op == "atomic_add_u32" || op == "atomic_max_u32") && arg_ids.len() == 3u64 {
-                        let is_add = op == "atomic_add_u32"
+                    // 3b. BDA guarded `MutSlice<u32>` / `MutSlice<u64>` device atomics (add, max, min, exchange, or, and, cas, max_u64)
+                    else if is_gpu_any && (((op == "atomic_add_u32" || op == "atomic_max_u32" || op == "atomic_min_u32"
+                        || op == "atomic_exchange_u32" || op == "atomic_or_u32" || op == "atomic_and_u32"
+                        || op == "atomic_max_u64") && arg_ids.len() == 3u64)
+                        || (op == "atomic_cas_u32" && arg_ids.len() == 4u64)) {
+                        let is_u64 = op == "atomic_max_u64"
+                        let atom_ty = if is_u64 { u64_ty } else { u32_ty }
+                        let atom_stride: u64 = if is_u64 { 8u64 } else { 4u64 }
                         let slice_val = arg_ids[0]
                         let idx32 = lb_to_u32(mut cx, mut insts, arg_ids[1], arg_tys[1])
-                        let op_val = lb_to_u32(mut cx, mut insts, arg_ids[2], arg_tys[2])
+                        let val_a = if is_u64 { lb_scalar_cast(mut cx, mut insts, arg_ids[2], arg_tys[2], u64_ty) } else { lb_to_u32(mut cx, mut insts, arg_ids[2], arg_tys[2]) }
+                        let val_b = if op == "atomic_cas_u32" { lb_to_u32(mut cx, mut insts, arg_ids[3], arg_tys[3]) } else { 0u32 }
                         let addr = lb_emit(mut cx, mut insts, u64_ty, SpirvInstKind.CompositeExtract { composite: slice_val, index: 0u32 })
                         let count = lb_emit(mut cx, mut insts, u32_ty, SpirvInstKind.CompositeExtract { composite: slice_val, index: 1u32 })
                         insts.push(SpirvInst {
@@ -2081,8 +3066,8 @@ priv fn lower_bir_function(
                             kind: SpirvInstKind.SliceBoundsCheck { index: idx32, count },
                             loc: Option.Some(SpirvDebugLoc { file: cx.source_file.clone(), line: line_no, col: 0u32 }),
                         })
-                        let tmp_ptr = lb_emit(mut cx, mut insts, cx.spv.ty_ptr(SpirvStorageClass.Function, u32_ty), SpirvInstKind.Variable { storage: SpirvStorageClass.Function })
-                        let def_val = lb_emit(mut cx, mut insts, u32_ty, SpirvInstKind.ConstU32 { value: 0u32 })
+                        let tmp_ptr = lb_emit(mut cx, mut insts, cx.spv.ty_ptr(SpirvStorageClass.Function, atom_ty), SpirvInstKind.Variable { storage: SpirvStorageClass.Function })
+                        let def_val = lb_emit_zero(mut cx, mut insts, atom_ty)
                         insts.push(SpirvInst { id: 0u32, ty: void_ty, kind: SpirvInstKind.Store { ptr: tmp_ptr, val: def_val } })
                         let in_bounds = lb_emit(mut cx, mut insts, bool_ty, SpirvInstKind.ULessThan { lhs: idx32, rhs: count })
                         let c0_64 = lb_emit(mut cx, mut insts, u64_ty, SpirvInstKind.ConstU64 { value: 0u64 })
@@ -2097,24 +3082,35 @@ priv fn lower_bir_function(
                         })
                         let ok_insts: Vec<SpirvInst> = []
                         let idx64 = lb_emit(mut cx, mut ok_insts, u64_ty, SpirvInstKind.UConvert { src: idx32 })
-                        let c4_64 = lb_emit(mut cx, mut ok_insts, u64_ty, SpirvInstKind.ConstU64 { value: 4u64 })
-                        let byte_off = lb_emit(mut cx, mut ok_insts, u64_ty, SpirvInstKind.IMul { lhs: idx64, rhs: c4_64 })
+                        let cs_64 = lb_emit(mut cx, mut ok_insts, u64_ty, SpirvInstKind.ConstU64 { value: atom_stride })
+                        let byte_off = lb_emit(mut cx, mut ok_insts, u64_ty, SpirvInstKind.IMul { lhs: idx64, rhs: cs_64 })
                         let elem_addr = lb_emit(mut cx, mut ok_insts, u64_ty, SpirvInstKind.IAdd { lhs: addr, rhs: byte_off })
-                        let blk_ty = lb_bda_elem_block(mut cx, false)
+                        let blk_ty = lb_bda_block_for(mut cx, atom_ty)
                         let blk_ptr = lb_emit(mut cx, mut ok_insts, cx.spv.ty_ptr(SpirvStorageClass.PhysicalStorageBuffer, blk_ty), SpirvInstKind.ConvertUToPtr { addr: elem_addr })
                         let c0_32 = lb_emit(mut cx, mut ok_insts, u32_ty, SpirvInstKind.ConstU32 { value: 0u32 })
-                        let e_ptr = lb_emit(mut cx, mut ok_insts, cx.spv.ty_ptr(SpirvStorageClass.PhysicalStorageBuffer, u32_ty), SpirvInstKind.AccessChain { base: blk_ptr, indices: [c0_32] })
-                        let prev_val = lb_emit(
-                            mut cx, mut ok_insts, u32_ty,
-                            if is_add { SpirvInstKind.AtomicIAdd { ptr: e_ptr, val: op_val } }
-                            else { SpirvInstKind.AtomicUMax { ptr: e_ptr, val: op_val } },
-                        )
+                        let e_ptr = lb_emit(mut cx, mut ok_insts, cx.spv.ty_ptr(SpirvStorageClass.PhysicalStorageBuffer, atom_ty), SpirvInstKind.AccessChain { base: blk_ptr, indices: [c0_32] })
+                        let akind: SpirvInstKind = if op == "atomic_add_u32" {
+                            SpirvInstKind.AtomicIAdd { ptr: e_ptr, val: val_a }
+                        } else if op == "atomic_min_u32" {
+                            SpirvInstKind.AtomicUMin { ptr: e_ptr, val: val_a }
+                        } else if op == "atomic_exchange_u32" {
+                            SpirvInstKind.AtomicExchange { ptr: e_ptr, val: val_a }
+                        } else if op == "atomic_or_u32" {
+                            SpirvInstKind.AtomicOr { ptr: e_ptr, val: val_a }
+                        } else if op == "atomic_and_u32" {
+                            SpirvInstKind.AtomicAnd { ptr: e_ptr, val: val_a }
+                        } else if op == "atomic_cas_u32" {
+                            SpirvInstKind.AtomicCompareExchange { ptr: e_ptr, expected: val_a, desired: val_b }
+                        } else {
+                            SpirvInstKind.AtomicUMax { ptr: e_ptr, val: val_a }
+                        }
+                        let prev_val = lb_emit(mut cx, mut ok_insts, atom_ty, akind)
                         ok_insts.push(SpirvInst { id: 0u32, ty: void_ty, kind: SpirvInstKind.Store { ptr: tmp_ptr, val: prev_val } })
                         spv_blocks.push(SpirvBlock { id: bb_ok, insts: ok_insts, term: SpirvTerm.Branch { target: bb_after } })
 
                         cur_bb_id = bb_after
                         insts = []
-                        let res = lb_emit(mut cx, mut insts, u32_ty, SpirvInstKind.Load { ptr: tmp_ptr })
+                        let res = lb_emit(mut cx, mut insts, atom_ty, SpirvInstKind.Load { ptr: tmp_ptr })
                         reg_map.insert(dst, res)
                     }
                     // 4. Fault buffer address helper
@@ -2236,6 +3232,37 @@ priv fn lower_bir_function(
                             id: 0u32, ty: void_ty, kind: SpirvInstKind.Store { ptr: ep, val },
                             loc: Option.Some(SpirvDebugLoc { file: cx.source_file.clone(), line: line_no, col: 0u32 }),
                         })
+                    } else if is_gpu_any && (op == "shared_load_f32_sized" || op == "shared_load_u32_sized") && arg_ids.len() == 3u64 {
+                        let is_f = op == "shared_load_f32_sized"
+                        let elem_ty = if is_f { f32_ty } else { u32_ty }
+                        let bank_c: Option<u32> = match arg_regs[0] { Option.Some(r) => reg_const_u32.lookup(r), Option.None => Option.None }
+                        let len_c: Option<u32> = match arg_regs[1] { Option.Some(r) => reg_const_u32.lookup(r), Option.None => Option.None }
+                        let (Option.Some(bank), Option.Some(arr_len)) = (bank_c, len_c) else {
+                            return Result.Err(["`${op}` requires compile-time constant `bank` and `len` arguments"])
+                        }
+                        let wg_var = lb_ensure_wg_sized(mut cx, is_f, bank, arr_len)?
+                        let idx32 = lb_to_u32(mut cx, mut insts, arg_ids[2], arg_tys[2])
+                        let ptr_ty = cx.spv.ty_ptr(SpirvStorageClass.Workgroup, elem_ty)
+                        let ep = lb_emit(mut cx, mut insts, ptr_ty, SpirvInstKind.AccessChain { base: wg_var, indices: [idx32] })
+                        let id = lb_emit_loc(mut cx, mut insts, elem_ty, SpirvInstKind.Load { ptr: ep }, line_no)
+                        reg_map.insert(dst, id)
+                    } else if is_gpu_any && (op == "shared_store_f32_sized" || op == "shared_store_u32_sized") && arg_ids.len() == 4u64 {
+                        let is_f = op == "shared_store_f32_sized"
+                        let elem_ty = if is_f { f32_ty } else { u32_ty }
+                        let bank_c: Option<u32> = match arg_regs[0] { Option.Some(r) => reg_const_u32.lookup(r), Option.None => Option.None }
+                        let len_c: Option<u32> = match arg_regs[1] { Option.Some(r) => reg_const_u32.lookup(r), Option.None => Option.None }
+                        let (Option.Some(bank), Option.Some(arr_len)) = (bank_c, len_c) else {
+                            return Result.Err(["`${op}` requires compile-time constant `bank` and `len` arguments"])
+                        }
+                        let wg_var = lb_ensure_wg_sized(mut cx, is_f, bank, arr_len)?
+                        let idx32 = lb_to_u32(mut cx, mut insts, arg_ids[2], arg_tys[2])
+                        let val = if is_f { arg_ids[3] } else { lb_to_u32(mut cx, mut insts, arg_ids[3], arg_tys[3]) }
+                        let ptr_ty = cx.spv.ty_ptr(SpirvStorageClass.Workgroup, elem_ty)
+                        let ep = lb_emit(mut cx, mut insts, ptr_ty, SpirvInstKind.AccessChain { base: wg_var, indices: [idx32] })
+                        insts.push(SpirvInst {
+                            id: 0u32, ty: void_ty, kind: SpirvInstKind.Store { ptr: ep, val },
+                            loc: Option.Some(SpirvDebugLoc { file: cx.source_file.clone(), line: line_no, col: 0u32 }),
+                        })
                     }
                     // 4f. Task/Mesh shaders (`SPV_EXT_mesh_shader`) & Ray Query (`SPV_KHR_ray_query`)
                     else if is_gpu_any && op == "emit_mesh_tasks" && arg_ids.len() == 3u64 {
@@ -2282,6 +3309,27 @@ priv fn lower_bir_function(
                         let ptr_ty = cx.spv.ty_ptr(SpirvStorageClass.Output, uvec3_ty)
                         let ep = lb_emit(mut cx, mut insts, ptr_ty, SpirvInstKind.AccessChain { base: mp_var, indices: [pidx] })
                         insts.push(SpirvInst { id: 0u32, ty: void_ty, kind: SpirvInstKind.Store { ptr: ep, val: tri } })
+                    } else if is_gpu_any && op == "ray_query_init" && arg_ids.len() == 7u64 {
+                        let rq_var = lb_ensure_ray_query_var(mut cx)
+                        let tlas_arr = cx.spv.ensure_bindless_tlas()
+                        let as_ty = cx.spv.intern_type(SpirvType.AccelerationStructureKHR)
+                        let t_slot = lb_handle_u32(mut cx, mut insts, arg_ids[0], arg_tys[0], u32_ty)
+                        let t_ptr = lb_emit(mut cx, mut insts, cx.spv.ty_ptr(SpirvStorageClass.UniformConstant, as_ty), SpirvInstKind.AccessChain { base: tlas_arr, indices: [t_slot] })
+                        let accel = lb_emit(mut cx, mut insts, as_ty, SpirvInstKind.Load { ptr: t_ptr })
+                        let ray_flags = lb_to_u32(mut cx, mut insts, arg_ids[1], arg_tys[1])
+                        let cull_mask = lb_to_u32(mut cx, mut insts, arg_ids[2], arg_tys[2])
+                        let (origin_v, _) = lb_array_to_vec(mut cx, mut insts, arg_ids[3], arg_tys[3])
+                        let t_min = arg_ids[4]
+                        let (dir_v, _) = lb_array_to_vec(mut cx, mut insts, arg_ids[5], arg_tys[5])
+                        let t_max = arg_ids[6]
+                        insts.push(SpirvInst {
+                            id: 0u32, ty: void_ty,
+                            kind: SpirvInstKind.RayQueryInitialize {
+                                rq_ptr: rq_var, accel, ray_flags, cull_mask,
+                                origin: origin_v, t_min, dir: dir_v, t_max,
+                            },
+                            loc: Option.Some(SpirvDebugLoc { file: cx.source_file.clone(), line: line_no, col: 0u32 }),
+                        })
                     } else if is_gpu_any && op == "ray_query_terminate" && arg_ids.len() == 0u64 {
                         let rq_var = lb_ensure_ray_query_var(mut cx)
                         insts.push(SpirvInst {
@@ -2297,6 +3345,23 @@ priv fn lower_bir_function(
                         let rq_var = lb_ensure_ray_query_var(mut cx)
                         let id = lb_emit_loc(mut cx, mut insts, u32_ty, SpirvInstKind.RayQueryGetIntersectionType { rq_ptr: rq_var, kind: 1u32 }, line_no)
                         reg_map.insert(dst, id)
+                    } else if is_gpu_any && op == "ray_query_committed_t" && arg_ids.len() == 0u64 {
+                        let rq_var = lb_ensure_ray_query_var(mut cx)
+                        let id = lb_emit_loc(mut cx, mut insts, f32_ty, SpirvInstKind.RayQueryGetIntersectionT { rq_ptr: rq_var, kind: 1u32 }, line_no)
+                        reg_map.insert(dst, id)
+                    } else if is_gpu_any && op == "ray_query_committed_instance_id" && arg_ids.len() == 0u64 {
+                        let rq_var = lb_ensure_ray_query_var(mut cx)
+                        let id = lb_emit_loc(mut cx, mut insts, u32_ty, SpirvInstKind.RayQueryGetIntersectionInstanceId { rq_ptr: rq_var, kind: 1u32 }, line_no)
+                        reg_map.insert(dst, id)
+                    } else if is_gpu_any && op == "ray_query_committed_primitive_id" && arg_ids.len() == 0u64 {
+                        let rq_var = lb_ensure_ray_query_var(mut cx)
+                        let id = lb_emit_loc(mut cx, mut insts, u32_ty, SpirvInstKind.RayQueryGetIntersectionPrimitiveIndex { rq_ptr: rq_var, kind: 1u32 }, line_no)
+                        reg_map.insert(dst, id)
+                    } else if is_gpu_any && op == "ray_query_committed_barycentrics" && arg_ids.len() == 0u64 {
+                        let rq_var = lb_ensure_ray_query_var(mut cx)
+                        let vec2_f = cx.spv.ty_vec(f32_ty, 2u32)
+                        let raw = lb_emit_loc(mut cx, mut insts, vec2_f, SpirvInstKind.RayQueryGetIntersectionBarycentrics { rq_ptr: rq_var, kind: 1u32 }, line_no)
+                        reg_map.insert(dst, lb_vec_to_target(mut cx, mut insts, raw, vec2_f, dt))
                     }
                     // 5. Bindless texture & storage image intrinsics (accepts typed `Tex2d`/`StorageTex2d`/`SamplerId` or raw `u32` slots)
                     else if op == "tex_sample" && arg_ids.len() == 3u64 {
@@ -2368,9 +3433,9 @@ priv fn lower_bir_function(
                         let id = lb_emit(mut cx, mut insts, dt, SpirvInstKind.CompositeConstruct { elems: Vec.filled(lanes, arg_ids[0]) })
                         reg_map.insert(dst, id)
                     }
-                    // 7. Scalar casts & float predicates (`to_f32`, `to_u32`, ..., `is_finite`)
+                    // 7. Scalar casts & float predicates (`to_f32`, `to_f16`, `to_u32`, ..., `is_finite`)
                     else if arg_ids.len() == 1u64 && is_gpu_builtin_intrinsic(cname, 1u64)
-                        && (op == "to_f32" || op == "to_u32" || op == "to_i32" || op == "to_u64" || op == "to_i64" || op == "to_bits" || op == "from_bits" || op == "is_finite") {
+                        && (op == "to_f32" || op == "to_f16" || op == "to_u32" || op == "to_i32" || op == "to_u64" || op == "to_i64" || op == "to_bits" || op == "from_bits" || op == "is_finite") {
                         let id = if op == "is_finite" {
                             let is_n = lb_emit(mut cx, mut insts, bool_ty, SpirvInstKind.IsNan { src: arg_ids[0] })
                             let is_i = lb_emit(mut cx, mut insts, bool_ty, SpirvInstKind.IsInf { src: arg_ids[0] })
@@ -2638,8 +3703,13 @@ pub fn lower_bir_to_spirv_ssa(
         spv: spirv_module_new(),
         ty_cache: Map.new<u32, u32>(),
         struct_cache: Map.new<u32, u32>(),
+        layout_ty_cache: Map.new<u32, u32>(),
+        layout_struct_cache: Map.new<u32, u32>(),
         fn_map: Map.new<u32, u32>(),
         grad_map: Map.new<u32, AutodiffResult>(),
+        bda_elem_blocks: Map.new<u32, u32>(),
+        wg_sized_f32: Map.new<u32, (u32, u32)>(),
+        wg_sized_u32: Map.new<u32, (u32, u32)>(),
         source_file: opts.source_file.clone(),
     }
     let _ = lower_bir_function(m, mut cx, entry_def, true, opts)?

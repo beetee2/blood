@@ -1024,38 +1024,8 @@ fn qv2_artifacts(
     }
     for ri in 0..env.roots.len() {
         let root = env.roots[ri]
-        let prefetched_hit: Option<blood.query.LinkInputs> = if prefetched.len() != 0 && root.product.phase is .Link && cs.complete_selection() {
-            prefetched.remove(root.product)
-        } else {
-            Option<blood.query.LinkInputs>.None
-        }
-        let link = match move prefetched_hit {
-            Option.Some(held) => move held
-            Option.None => try { cs.selected_link(root.product)? } catch {
-                why => fail HostRefusal { text: "cannot read selected link: ${qv2_query_fault_text(why)}" }
-            }
-        }
-        if prefetched.len() == 0 { prefetched = Map.new() }
-        // Populate `sources` directly for unspecialized rows (memoizing only specialized rows
-        // inside `qv2_collect_unit_sources` so the temporary memo drops before emit/close). The
-        // build receipt's effective digest reads `sources` directly when `sources_complete` holds.
-        let src_cap = if native {
-            let n: u64 = 0u64
-            for row in link.units {
-                if row.name.pkg != "std" { n += 1u64 }
-            }
-            n
-        } else {
-            link.units.len()
-        }
-        let std_source_request = blood.emit.sealed_std_source_request(env.source_request, triple)
-        let sources = Map.with_capacity<blood.link.UnitId, compiler.UnitSource>(src_cap)
-        qv2_collect_unit_sources(link.units.view_of(), sites, env.source_request, std_source_request, if native { .SkipStd } else { .All }, mut sources)
-        let sources_complete = !native
-        let .Build { out, dev, emit_ir, emit_spirv, emit_header, rt_prefix, .. } = env.cmd else { fail HostRefusal { text: "expected a build request" } }
-        product.warnings = []
-        if native_simulation_warning(link, env.request) is .Some(warning) { product.warnings.push(warning) }
-        if emit_spirv {
+        if env.cmd is .Build { out, dev, emit_spirv: true, .. } {
+            product.warnings = []
             prefetched = Map.new()
             blood.drive_core.advance_span(mut prof, mut phase, .Close)
             let prog = try { cs.closed(root.product)? } catch {
@@ -1102,6 +1072,21 @@ fn qv2_artifacts(
                 Option.Some(blood.ShaderStage.Mesh { x, y, z, max_verts, max_prims }) => compiler.spirv.SpirvStage.Mesh { x, y, z, max_verts, max_prims }
                 Option.None => fail HostRefusal { text: "missing shader stage metadata for `${root.name}`" }
             }
+            let spec_const_ids = Map.new<u32, u32>()
+            for cdef in linked.wire.module.consts {
+                let d_idx = cdef.def.to_u64()
+                if d_idx >= linked.row_hashes.len() { continue }
+                let ch = linked.row_hashes[d_idx]
+                let .Some(srow) = prog.def_rows.lookup(ch) else { continue }
+                let srow_u = srow.to_u64()
+                if srow_u >= prog.sigs.lineages.len() { continue }
+                if prog.sigs.lineages[srow_u] is blood.DefSubject.Definition { hi, lo } {
+                    let cid = blood_core.DefId { hi, lo }
+                    if qv2_const_spec_id(mut cs, cid) is .Some(sid) {
+                        spec_const_ids.insert(cdef.def, sid)
+                    }
+                }
+            }
             let opts = compiler.spirv.ShaderCompileOptions {
                 entry_name: "main",
                 stage: spv_stage,
@@ -1110,6 +1095,7 @@ fn qv2_artifacts(
                 instrument_faults: dev,
                 shader_id: 1u32,
                 source_file: env.shape.shader_file.clone(),
+                spec_const_ids,
             }
             let trace_spec = blood.drive_core.env_text("BLOOD_SPIRV_TRACE").trim()
             let trace_json: Option<str> = Option.None
@@ -1183,6 +1169,37 @@ fn qv2_artifacts(
             }
             return .Built { text: "spirv ${out} (${compiled.spv_bytes.len()} bytes, push ${compiled.access_summary.push_size} B, ${compiled.fault_sites.sites.len()} fault sites, bir->spv ${spv_us} us)" }
         }
+        let prefetched_hit: Option<blood.query.LinkInputs> = if prefetched.len() != 0 && root.product.phase is .Link && cs.complete_selection() {
+            prefetched.remove(root.product)
+        } else {
+            Option<blood.query.LinkInputs>.None
+        }
+        let link = match move prefetched_hit {
+            Option.Some(held) => move held
+            Option.None => try { cs.selected_link(root.product)? } catch {
+                why => fail HostRefusal { text: "cannot read selected link: ${qv2_query_fault_text(why)}" }
+            }
+        }
+        if prefetched.len() == 0 { prefetched = Map.new() }
+        // Populate `sources` directly for unspecialized rows (memoizing only specialized rows
+        // inside `qv2_collect_unit_sources` so the temporary memo drops before emit/close). The
+        // build receipt's effective digest reads `sources` directly when `sources_complete` holds.
+        let src_cap = if native {
+            let n: u64 = 0u64
+            for row in link.units {
+                if row.name.pkg != "std" { n += 1u64 }
+            }
+            n
+        } else {
+            link.units.len()
+        }
+        let std_source_request = blood.emit.sealed_std_source_request(env.source_request, triple)
+        let sources = Map.with_capacity<blood.link.UnitId, compiler.UnitSource>(src_cap)
+        qv2_collect_unit_sources(link.units.view_of(), sites, env.source_request, std_source_request, if native { .SkipStd } else { .All }, mut sources)
+        let sources_complete = !native
+        let .Build { out, dev, emit_ir, emit_header, rt_prefix, .. } = env.cmd else { fail HostRefusal { text: "expected a build request" } }
+        product.warnings = []
+        if native_simulation_warning(link, env.request) is .Some(warning) { product.warnings.push(warning) }
         // `--emit-ir` writes every closed unit's LLVM text through the bankless export path: the
         // manifest, staged native sources and `bootstrap.ps1` alone, never an object.
         if emit_ir {

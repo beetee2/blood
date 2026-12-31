@@ -364,7 +364,7 @@ priv fn sn_node_with_wants(d: blood.Def, deps: blood.Sigs, mut types: blood.Type
             }
             blood.SigNode.Enum { origin: sn_origin(origin), variants: out, ownership, repr, align, lang: d.lang.clone(), attrs: sn_attrs(d, attrs)? }
         }
-        blood.DefKind.Const { origin, ty, value } => {
+        blood.DefKind.Const { origin, ty, value, .. } => {
             let t = resolve_type_with(d, deps, ty, mut types, mut ix)?
             blood.SigNode.Const { origin: sn_origin(origin), ty: t, value: sn_const_value(d, t, types, value) }
         }

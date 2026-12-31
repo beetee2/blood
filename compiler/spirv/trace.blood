@@ -1019,6 +1019,13 @@ priv fn inst_op_name(kind: SpirvInstKind) -> str {
         SpirvInstKind.ConstF16 { .. } => "ConstF16"
         SpirvInstKind.ConstF32 { .. } => "ConstF32"
         SpirvInstKind.ConstComposite { .. } => "ConstComposite"
+        SpirvInstKind.SpecConstBool { .. } => "SpecConstBool"
+        SpirvInstKind.SpecConstI32 { .. } => "SpecConstI32"
+        SpirvInstKind.SpecConstU32 { .. } => "SpecConstU32"
+        SpirvInstKind.SpecConstI64 { .. } => "SpecConstI64"
+        SpirvInstKind.SpecConstU64 { .. } => "SpecConstU64"
+        SpirvInstKind.SpecConstF16 { .. } => "SpecConstF16"
+        SpirvInstKind.SpecConstF32 { .. } => "SpecConstF32"
         SpirvInstKind.IAdd { .. } => "IAdd"
         SpirvInstKind.ISub { .. } => "ISub"
         SpirvInstKind.IMul { .. } => "IMul"
@@ -1123,6 +1130,10 @@ priv fn inst_op_name(kind: SpirvInstKind) -> str {
         SpirvInstKind.AtomicIAdd { .. } => "AtomicIAdd"
         SpirvInstKind.AtomicUMin { .. } => "AtomicUMin"
         SpirvInstKind.AtomicUMax { .. } => "AtomicUMax"
+        SpirvInstKind.AtomicExchange { .. } => "AtomicExchange"
+        SpirvInstKind.AtomicCompareExchange { .. } => "AtomicCompareExchange"
+        SpirvInstKind.AtomicAnd { .. } => "AtomicAnd"
+        SpirvInstKind.AtomicOr { .. } => "AtomicOr"
         SpirvInstKind.AtomicLoad { .. } => "AtomicLoad"
         SpirvInstKind.AtomicStore { .. } => "AtomicStore"
         SpirvInstKind.Phi { .. } => "Phi"
@@ -1136,9 +1147,14 @@ priv fn inst_op_name(kind: SpirvInstKind) -> str {
         SpirvInstKind.GroupNonUniformIAdd { .. } => "GroupNonUniformIAdd"
         SpirvInstKind.GroupNonUniformElect => "GroupNonUniformElect"
         SpirvInstKind.SetMeshOutputsEXT { .. } => "SetMeshOutputsEXT"
+        SpirvInstKind.RayQueryInitialize { .. } => "RayQueryInitialize"
         SpirvInstKind.RayQueryTerminate { .. } => "RayQueryTerminate"
         SpirvInstKind.RayQueryProceed { .. } => "RayQueryProceed"
         SpirvInstKind.RayQueryGetIntersectionType { .. } => "RayQueryGetIntersectionType"
+        SpirvInstKind.RayQueryGetIntersectionT { .. } => "RayQueryGetIntersectionT"
+        SpirvInstKind.RayQueryGetIntersectionInstanceId { .. } => "RayQueryGetIntersectionInstanceId"
+        SpirvInstKind.RayQueryGetIntersectionPrimitiveIndex { .. } => "RayQueryGetIntersectionPrimitiveIndex"
+        SpirvInstKind.RayQueryGetIntersectionBarycentrics { .. } => "RayQueryGetIntersectionBarycentrics"
     }
 }
 
@@ -1319,6 +1335,13 @@ priv fn eval_lane_inst(
         SpirvInstKind.ConstF16 { bits } => TraceValue.F32 { v: std.f32.from_bits(bits) }
         SpirvInstKind.ConstF32 { bits } => TraceValue.F32 { v: std.f32.from_bits(bits) }
         SpirvInstKind.ConstComposite { elems } => TraceValue.Vec { elems: [lane_get(lm, e) for e in elems] }
+        SpirvInstKind.SpecConstBool { value, .. } => TraceValue.Bool { v: value }
+        SpirvInstKind.SpecConstI32 { value, .. } => TraceValue.I32 { v: value }
+        SpirvInstKind.SpecConstU32 { value, .. } => TraceValue.U32 { v: value }
+        SpirvInstKind.SpecConstI64 { value, .. } => TraceValue.I64 { v: value }
+        SpirvInstKind.SpecConstU64 { value, .. } => TraceValue.U64 { v: value }
+        SpirvInstKind.SpecConstF16 { bits, .. } => TraceValue.F32 { v: std.f32.from_bits(bits) }
+        SpirvInstKind.SpecConstF32 { bits, .. } => TraceValue.F32 { v: std.f32.from_bits(bits) }
         SpirvInstKind.IAdd { lhs, rhs } => eval_int_bin(m, inst.ty, 0u32, lane_get(lm, lhs), lane_get(lm, rhs))
         SpirvInstKind.ISub { lhs, rhs } => eval_int_bin(m, inst.ty, 1u32, lane_get(lm, lhs), lane_get(lm, rhs))
         SpirvInstKind.IMul { lhs, rhs } => eval_int_bin(m, inst.ty, 2u32, lane_get(lm, lhs), lane_get(lm, rhs))
@@ -1514,6 +1537,35 @@ priv fn eval_lane_inst(
             eval_store_ptr(m, pv, next, mut lm, mut wg_mem, mut storage_mem)
             cur
         }
+        SpirvInstKind.AtomicExchange { ptr, val } => {
+            let pv = lane_get(lm, ptr)
+            let cur = eval_load_ptr(m, pv, lm, push_bytes, wg_mem, storage_mem)
+            let dv = lane_get(lm, val)
+            eval_store_ptr(m, pv, dv, mut lm, mut wg_mem, mut storage_mem)
+            cur
+        }
+        SpirvInstKind.AtomicCompareExchange { ptr, expected, desired } => {
+            let pv = lane_get(lm, ptr)
+            let cur = eval_load_ptr(m, pv, lm, push_bytes, wg_mem, storage_mem)
+            if tv_as_u64(cur) == tv_as_u64(lane_get(lm, expected)) {
+                eval_store_ptr(m, pv, lane_get(lm, desired), mut lm, mut wg_mem, mut storage_mem)
+            }
+            cur
+        }
+        SpirvInstKind.AtomicAnd { ptr, val } => {
+            let pv = lane_get(lm, ptr)
+            let cur = eval_load_ptr(m, pv, lm, push_bytes, wg_mem, storage_mem)
+            let next = eval_int_bin(m, inst.ty, 5u32, cur, lane_get(lm, val))
+            eval_store_ptr(m, pv, next, mut lm, mut wg_mem, mut storage_mem)
+            cur
+        }
+        SpirvInstKind.AtomicOr { ptr, val } => {
+            let pv = lane_get(lm, ptr)
+            let cur = eval_load_ptr(m, pv, lm, push_bytes, wg_mem, storage_mem)
+            let next = eval_int_bin(m, inst.ty, 6u32, cur, lane_get(lm, val))
+            eval_store_ptr(m, pv, next, mut lm, mut wg_mem, mut storage_mem)
+            cur
+        }
         SpirvInstKind.Phi { incoming } => {
             let chosen = TraceValue.Void
             for (vid, pred) in incoming {
@@ -1556,6 +1608,13 @@ priv fn seed_globals_and_consts(m: SpirvModule, func: SpirvFunc, mut lm: LaneMem
                     SpirvInstKind.ConstU64 { value } => lm.vals.insert(inst.id, TraceValue.U64 { v: value })
                     SpirvInstKind.ConstF16 { bits } => lm.vals.insert(inst.id, TraceValue.F32 { v: std.f32.from_bits(bits) })
                     SpirvInstKind.ConstF32 { bits } => lm.vals.insert(inst.id, TraceValue.F32 { v: std.f32.from_bits(bits) })
+                    SpirvInstKind.SpecConstBool { value, .. } => lm.vals.insert(inst.id, TraceValue.Bool { v: value })
+                    SpirvInstKind.SpecConstI32 { value, .. } => lm.vals.insert(inst.id, TraceValue.I32 { v: value })
+                    SpirvInstKind.SpecConstU32 { value, .. } => lm.vals.insert(inst.id, TraceValue.U32 { v: value })
+                    SpirvInstKind.SpecConstI64 { value, .. } => lm.vals.insert(inst.id, TraceValue.I64 { v: value })
+                    SpirvInstKind.SpecConstU64 { value, .. } => lm.vals.insert(inst.id, TraceValue.U64 { v: value })
+                    SpirvInstKind.SpecConstF16 { bits, .. } => lm.vals.insert(inst.id, TraceValue.F32 { v: std.f32.from_bits(bits) })
+                    SpirvInstKind.SpecConstF32 { bits, .. } => lm.vals.insert(inst.id, TraceValue.F32 { v: std.f32.from_bits(bits) })
                     _ => ()
                 }
             }

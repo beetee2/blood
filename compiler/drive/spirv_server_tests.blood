@@ -1,0 +1,145 @@
+/// Unit and integration tests for the resident `blood spirv-server` JSON-lines shader compiler.
+namespace blood.drive;
+
+priv const SPIRV_SERVER_TEST_SHADER: str = """
+namespace spv_srv_t
+
+@repr(C) @derive(Copy)
+pub struct GpuBuf { pub addr: u64, pub count: u32, pub flags: u32 }
+
+@repr(C) @derive(Copy)
+pub struct Push { pub out: GpuBuf }
+
+pub fn gpu_mut_slice_store_u32(buf: GpuBuf, idx: u32, val: u32) {
+    let _ = buf; let _ = idx; let _ = val
+}
+
+@compute(64, 1, 1)
+pub fn cs_fill(push: Push, @builtin(global_id) gid: [u32; 3]) {
+    let i = gid[0]
+    if i < push.out.count {
+        gpu_mut_slice_store_u32(push.out, i, i + 10u32)
+    }
+}
+"""
+
+priv const SPIRV_SERVER_TEST_SHADER_V2: str = """
+namespace spv_srv_t
+
+@repr(C) @derive(Copy)
+pub struct GpuBuf { pub addr: u64, pub count: u32, pub flags: u32 }
+
+@repr(C) @derive(Copy)
+pub struct Push { pub out: GpuBuf }
+
+pub fn gpu_mut_slice_store_u32(buf: GpuBuf, idx: u32, val: u32) {
+    let _ = buf; let _ = idx; let _ = val
+}
+
+@compute(64, 1, 1)
+pub fn cs_fill(push: Push, @builtin(global_id) gid: [u32; 3]) {
+    let i = gid[0]
+    if i < push.out.count {
+        gpu_mut_slice_store_u32(push.out, i, i + 42u32)
+    }
+}
+"""
+
+priv const SPIRV_SERVER_TEST_SHADER_BROKEN: str = """
+namespace spv_srv_t
+
+@repr(C) @derive(Copy)
+pub struct GpuBuf { pub addr: u64, pub count: u32, pub flags: u32 }
+
+@repr(C) @derive(Copy)
+pub struct Push { pub out: GpuBuf }
+
+@compute(64, 1, 1)
+pub fn cs_fill(push: Push, @builtin(global_id) gid: [u32; 3]) {
+    let x: u32 = "broken"
+}
+"""
+
+test "spirv_server: CLI parses --stdio, --socket, default, and rejects conflicting flags" {
+    let def_inv = parse_args(["spirv-server"], DRIVE_DEFAULT_DB, .Compact)?
+    assert def_inv.cmd is Command.SpirvServer { stdio: true, socket: .None }
+
+    let stdio_inv = parse_args(["spirv-server", "--stdio"], DRIVE_DEFAULT_DB, .Compact)?
+    assert stdio_inv.cmd is Command.SpirvServer { stdio: true, socket: .None }
+
+    let sock_inv = parse_args(["spirv-server", "--socket", "/tmp/spv.sock"], DRIVE_DEFAULT_DB, .Compact)?
+    assert sock_inv.cmd is Command.SpirvServer { stdio: false, socket: .Some("/tmp/spv.sock") }
+
+    let both_err = (try parse_args(["spirv-server", "--stdio", "--socket", "/tmp/spv.sock"], DRIVE_DEFAULT_DB, .Compact)).is_err()
+    assert both_err
+
+    let empty_sock_err = (try parse_args(["spirv-server", "--socket", ""], DRIVE_DEFAULT_DB, .Compact)).is_err()
+    assert empty_sock_err
+}
+
+test "spirv_server: ping, compile cold/hit/edit/error recovery, and quit over live state" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Snapshot } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-spv-srv-")?
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+        let dir = tmp.path()
+
+        std.sys.write_text("${dir}/workspace.blood", "Workspace { members: [\".\"] }\n")?
+        std.sys.write_text("${dir}/package.blood", "Package { name: \"spv_srv_t\", src: \".\" }\n")?
+        std.sys.write_text("${dir}/shader.blood", SPIRV_SERVER_TEST_SHADER)?
+
+        let inv_init = CliInvocation {
+            db: "${dir}/${DRIVE_DEFAULT_DB}",
+            branch: DRIVE_DEFAULT_BRANCH,
+            format: .Compact,
+            db_explicit: true,
+            cmd: Command.SpirvServer {},
+            verb: "spirv-server",
+        }
+        let id = blood.emit.resolve_image_identity_cached()?
+        let st = spirv_server_state_new(inv_init, id)
+        defer spirv_server_state_close(mut st)
+
+        // 1. Ping
+        let (ping_r, ping_q) = spirv_server_handle_line(mut st, "{\"cmd\":\"ping\"}")
+        assert !ping_q
+        assert ping_r.contains("\"ok\":true") && ping_r.contains("\"cmd\":\"ping\"")
+
+        // 2. Cold compile
+        let out_spv = "${dir}/cs_fill.spv"
+        let req1 = "{\"cmd\":\"compile\",\"entry\":\"spv_srv_t.cs_fill\",\"out\":\"${out_spv}\",\"dev\":false,\"cwd\":\"${dir}\"}"
+        let (r1, q1) = spirv_server_handle_line(mut st, req1)
+        assert !q1
+        assert r1.contains("\"ok\":true") && r1.contains("\"cache_hit\":false")
+        let spv1 = std.sys.Fs.read(out_spv)?
+        assert spv1.len() >= 20u64 && spv1[0u64] == 0x03u8 && spv1[1u64] == 0x02u8
+
+        // 3. Warm cache hit (unchanged source)
+        let (r2, q2) = spirv_server_handle_line(mut st, req1)
+        assert !q2
+        assert r2.contains("\"ok\":true") && r2.contains("\"cache_hit\":true")
+
+        // 4. Real edit invalidates content digest and recompiles cleanly
+        std.sys.write_text("${dir}/shader.blood", SPIRV_SERVER_TEST_SHADER_V2)?
+        let (r3, q3) = spirv_server_handle_line(mut st, req1)
+        assert !q3
+        assert r3.contains("\"ok\":true") && r3.contains("\"cache_hit\":false")
+        let spv3 = std.sys.Fs.read(out_spv)?
+        assert spv3 != spv1
+
+        // 5. Broken edit fails closed with ok:false without crashing the server
+        std.sys.write_text("${dir}/shader.blood", SPIRV_SERVER_TEST_SHADER_BROKEN)?
+        let (r4, q4) = spirv_server_handle_line(mut st, req1)
+        assert !q4
+        assert r4.contains("\"ok\":false") && r4.contains("\"error\":")
+
+        // 6. Recovery after fixing the shader
+        std.sys.write_text("${dir}/shader.blood", SPIRV_SERVER_TEST_SHADER_V2)?
+        let (r5, q5) = spirv_server_handle_line(mut st, req1)
+        assert !q5
+        assert r5.contains("\"ok\":true")
+
+        // 7. Quit
+        let (r6, q6) = spirv_server_handle_line(mut st, "{\"cmd\":\"quit\"}")
+        assert q6 && r6.contains("\"ok\":true") && r6.contains("\"cmd\":\"quit\"")
+    }
+}

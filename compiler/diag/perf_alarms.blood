@@ -59,6 +59,7 @@ pub fn perf_flag_takes_value(verb: str, tok: str) -> bool {
         "--name" => verb == "pkg" || verb == "new"
         "--path" | "--branch" | "--rev" | "--hash" | "--caps" | "--allow-callback" => verb == "pkg"
         "--max-gb" => verb == "cache"
+        "--socket" => verb == "spirv-server"
         "--entry" => verb == "lint"
         "--kind" => verb == "show" || verb == "map"
         "--in" | "--file" => verb == "map"

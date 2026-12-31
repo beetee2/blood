@@ -610,3 +610,59 @@ test "SimDepList deduplicates accurately before, across, and past the 16-entry S
     }
     assert d.items.len() == 99u64
 }
+
+priv fn run_blas_tlas_sim() -> u32 needs { Gpu, SimGpuTape } fails { Error } {
+    // Default DeviceCaps has ray_query == false -> must fail closed with CapabilityUnsupported.
+    if Gpu.supports(.RayQuery) { return 1u32 }
+    let vb = Gpu.create_buffer(BufferDesc {
+        size: 64u64
+        usage: BufferUsage.from_bits(BUF_STORAGE | BUF_DEVICE_ADDR | BUF_ACCEL_INPUT)
+    })?
+    defer Gpu.destroy_buffer(move vb)
+    let bdesc = BlasTriangleDesc { vertex_addr: vb.device_addr(), vertex_count: 3u32, vertex_stride: 12u32, allow_update: true }
+    let rej_blas = try { let b = Gpu.build_blas(bdesc)?; Gpu.destroy_blas(move b); false } catch { e => e is .CapabilityUnsupported }
+    if !rej_blas { return 2u32 }
+    let rej_tlas = try { let t = Gpu.build_tlas([], true)?; Gpu.destroy_tlas(move t); false } catch { e => e is .CapabilityUnsupported }
+    if !rej_tlas { return 3u32 }
+
+    // Enable RayQuery capability and verify build/refit/destroy + validation invariants.
+    SimGpuTape.set_caps(DeviceCaps { ray_query: true })
+    if !Gpu.supports(.RayQuery) { return 4u32 }
+
+    let blas = Gpu.build_blas(bdesc)?
+    defer Gpu.destroy_blas(move blas)
+    if blas.device_addr() == 0u64 || blas.triangle_count() != 1u32 || !blas.allow_update() { return 5u32 }
+    if SimGpuTape.live_blases() != 1u64 { return 6u32 }
+    Gpu.refit_blas(mut blas, bdesc)?
+
+    // Non-updatable BLAS must reject refit with InvalidUsage.
+    let static_desc = BlasTriangleDesc { vertex_addr: vb.device_addr(), vertex_count: 3u32, vertex_stride: 12u32, allow_update: false }
+    let sblas = Gpu.build_blas(static_desc)?
+    defer Gpu.destroy_blas(move sblas)
+    let rej_refit = try { Gpu.refit_blas(mut sblas, static_desc)?; false } catch { e => e is .InvalidUsage }
+    if !rej_refit { return 7u32 }
+
+    let inst = TlasInstance { blas_addr: blas.device_addr(), custom_index: 7u32 }
+    let tlas = Gpu.build_tlas([inst], true)?
+    defer Gpu.destroy_tlas(move tlas)
+    if tlas.device_addr() == 0u64 || !tlas.id().is_valid() || tlas.instance_count() != 1u32 || !tlas.allow_update() { return 8u32 }
+    if SimGpuTape.live_tlases() != 1u64 { return 9u32 }
+
+    let inst2 = TlasInstance {
+        blas_addr: blas.device_addr()
+        transform: [1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 3.0f32]
+        custom_index: 7u32
+    }
+    Gpu.refit_tlas(mut tlas, [inst2])?
+    let rej_count = try { Gpu.refit_tlas(mut tlas, [])?; false } catch { e => e is .InvalidDesc }
+    if !rej_count { return 10u32 }
+    0u32
+}
+
+test "Gpu.Sim validates BLAS/TLAS build, refit, capability gating, and zero-leak counts" {
+    provide { Gpu.Sim } {
+        let res: Result<u32, Error> = try { Result.Ok(run_blas_tlas_sim()?) } catch { e => Result.Err(e) }
+        assert res == Result.Ok(0u32)
+        assert SimGpuTape.live_blases() == 0u64 && SimGpuTape.live_tlases() == 0u64 && SimGpuTape.live_buffers() == 0u64
+    }
+}

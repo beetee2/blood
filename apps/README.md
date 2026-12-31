@@ -32,3 +32,4 @@ Build any app from the repository root with `blood build <entry> -o <name>` (see
 | [`btoml`](btoml/) | Comment-preserving TOML 1.1/1.0 query, edit, and formatter |
 | [`bwc`](bwc/) | Streaming `wc` (lines, words, bytes, UTF-8 chars, max line length) |
 | [`sdf-studio`](sdf-studio/) | Interactive live-sculpted analytical-SDF world studio (`@grad` + `< 1 ms` Vulkan hot-reload) |
+| [`shader-game`](shader-game/) | Frozen Vulkan 1.3 host + hot-reloaded all-shader game cartridge (`NEON VORTEX`) with multi-world GPU rollout daemon |

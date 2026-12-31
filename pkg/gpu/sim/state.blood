@@ -48,6 +48,12 @@ pub enum SimOp {
     DestroyTexture { id: u64 }
     CreateSampler { id: u64, slot: u32 }
     DestroySampler { id: u64 }
+    BuildBlas { id: u64, triangles: u32 }
+    RefitBlas { id: u64, triangles: u32 }
+    DestroyBlas { id: u64 }
+    BuildTlas { id: u64, slot: u32, instances: u32 }
+    RefitTlas { id: u64, instances: u32 }
+    DestroyTlas { id: u64 }
     CompileShader { id: u64, format: ShaderFormat, len: u64 }
     DestroyShader { id: u64 }
     CreateComputePipeline { id: u64 }
@@ -106,6 +112,25 @@ priv struct SimTex {
 priv struct SimObj {
     priv id: u64
     priv device_gen: u64
+}
+
+@derive(Copy, Eq)
+priv struct SimBlas {
+    priv id: u64
+    priv device_gen: u64
+    priv device_addr: u64
+    priv triangle_count: u32
+    priv allow_update: bool
+}
+
+@derive(Copy, Eq)
+priv struct SimTlas {
+    priv id: u64
+    priv device_gen: u64
+    priv device_addr: u64
+    priv slot: u32
+    priv max_instances: u32
+    priv allow_update: bool
 }
 
 @derive(Copy, Eq)
@@ -186,12 +211,17 @@ priv struct SimState {
     priv next_sampled_slot: u32
     priv next_storage_slot: u32
     priv next_sampler_slot: u32
+    priv next_tlas_slot: u32
     priv buffers: Vec<SimBuf>
     priv textures: Vec<SimTex>
     priv buf_index: Map<u64, u64>
     priv tex_index: Map<u64, u64>
     priv samplers: Vec<SimObj>
     priv sampler_index: Map<u64, u64>
+    priv blases: Vec<SimBlas>
+    priv blas_index: Map<u64, u64>
+    priv tlases: Vec<SimTlas>
+    priv tlas_index: Map<u64, u64>
     priv shaders: Vec<SimObj>
     priv shader_index: Map<u64, u64>
     priv compute_pipes: Vec<SimComputePipe>
@@ -232,12 +262,17 @@ priv fn sim_state_new() -> SimState {
         next_sampled_slot: 1u32
         next_storage_slot: 1u32
         next_sampler_slot: 1u32
+        next_tlas_slot: 0u32
         buffers: []
         textures: []
         buf_index: Map.new()
         tex_index: Map.new()
         samplers: []
         sampler_index: Map.new()
+        blases: []
+        blas_index: Map.new()
+        tlases: []
+        tlas_index: Map.new()
         shaders: []
         shader_index: Map.new()
         compute_pipes: []
@@ -352,6 +387,8 @@ impl SimIndexed for SimObj { fn sim_id(x: SimObj) -> u64 { x.id } fn sim_gen(x: 
 impl SimIndexed for SimComputePipe { fn sim_id(x: SimComputePipe) -> u64 { x.id } fn sim_gen(x: SimComputePipe) -> u64 { x.device_gen } }
 impl SimIndexed for SimEncoder { fn sim_id(x: SimEncoder) -> u64 { x.id } fn sim_gen(x: SimEncoder) -> u64 { x.device_gen } }
 impl SimIndexed for SimRenderPipe { fn sim_id(x: SimRenderPipe) -> u64 { x.id } fn sim_gen(x: SimRenderPipe) -> u64 { x.device_gen } }
+impl SimIndexed for SimBlas { fn sim_id(x: SimBlas) -> u64 { x.id } fn sim_gen(x: SimBlas) -> u64 { x.device_gen } }
+impl SimIndexed for SimTlas { fn sim_id(x: SimTlas) -> u64 { x.id } fn sim_gen(x: SimTlas) -> u64 { x.device_gen } }
 
 priv fn sim_store_indexed<T: SimIndexed>(mut xs: Vec<T>, mut index: Map<u64, u64>, move item: T) {
     let idx = xs.len()
@@ -397,6 +434,10 @@ priv fn sim_remove_enc(mut st: SimState, id: u64) { let _ = sim_remove_indexed(m
 priv fn sim_remove_buf(mut st: SimState, id: u64) -> bool { sim_remove_indexed(mut st.buffers, mut st.buf_index, id) }
 priv fn sim_remove_tex(mut st: SimState, id: u64) -> bool { sim_remove_indexed(mut st.textures, mut st.tex_index, id) }
 priv fn sim_remove_rpipe(mut st: SimState, id: u64) -> bool { sim_remove_indexed(mut st.render_pipes, mut st.rpipe_index, id) }
+priv fn sim_find_blas(st: SimState, id: u64) -> Option<u64> { sim_find_indexed(st.blases.view_of(), st.blas_index, id, st.device_gen) }
+priv fn sim_remove_blas(mut st: SimState, id: u64) -> bool { sim_remove_indexed(mut st.blases, mut st.blas_index, id) }
+priv fn sim_find_tlas(st: SimState, id: u64) -> Option<u64> { sim_find_indexed(st.tlases.view_of(), st.tlas_index, id, st.device_gen) }
+priv fn sim_remove_tlas(mut st: SimState, id: u64) -> bool { sim_remove_indexed(mut st.tlases, mut st.tlas_index, id) }
 
 priv fn sim_indirect_span_ok(offset: u64, count: u32, stride: u32, total: u64) -> bool {
     if count == 0u32 { return offset <= total }
