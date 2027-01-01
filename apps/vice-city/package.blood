@@ -16,8 +16,16 @@ Package {
     src: "src"
     entry: "vice_city_host.main"
     caps: [.Env, .Fs, .Stdio, .Clock, .Process]
-    ffi: Ffi {}
+    ffi: Ffi {
+        symbols: ["vc_audio_*"]
+        linux: Link {
+            c_sources: ["audio_linux.c"]
+            c_flags: ["-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror"]
+            libs: ["dl"]
+        }
+    }
     deps: [
+        Dep { name: "audio", caps: [.Fs] },
         Dep { name: "gpu" },
         Dep { name: "gpu.vulkan", allow_ffi: true },
         Dep { name: "image" },

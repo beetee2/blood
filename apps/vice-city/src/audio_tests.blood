@@ -1,0 +1,59 @@
+namespace vice_city_host
+
+test "audio silences the score through a blackout and restarts on the first recovery sample" {
+    let pcm: Vec<f32> = Vec.filled((DROP_FRAME + 1024u64) * 2u64, 0.25f32)
+    pcm[DROP_FRAME * 2u64] = -0.75f32
+    let out: [f32; 512] = [0.0f32; 512]
+    let v = Voice {}
+    mix_voice(mut v, pcm.view_of(), mut out, SCORE, 1u64)
+    assert out[100] > 0.0f32
+    let fade: [f32; 512] = [0.0f32; 512]
+    mix_voice(mut v, pcm.view_of(), mut fade, SCORE, 5u64)
+    assert fade[0] > 0.0f32 && fade[510] == 0.0f32
+    let dark: [f32; 512] = [0.0f32; 512]
+    mix_voice(mut v, pcm.view_of(), mut dark, SCORE, 5u64)
+    for x in dark { assert x == 0.0f32 }
+    mix_voice(mut v, pcm.view_of(), mut dark, SCORE, 9u64)
+    assert dark[0] < 0.0f32 && dark[1] > 0.0f32
+    mix_voice(mut v, pcm.view_of(), mut dark, SCORE, 9u64)
+    assert v.cursor == DROP_FRAME.to_f32() + 512.0f32
+    mix_voice(mut v, pcm.view_of(), mut dark, SCORE, 65537u64)
+    assert v.cursor == 256.0f32
+}
+
+test "engine pitch follows the drive and the controls menu freezes playback after the ramp" {
+    let pcm: [f32; 2048] = [0.25f32; 2048]
+    let signal: [f32; 512] = [0.0f32; 512]
+    let idle = Voice {}
+    let full = Voice {}
+    mix_voice(mut idle, pcm, mut signal, MOTOR, 0x0000_FF00_0000_0001u64)
+    mix_voice(mut full, pcm, mut signal, MOTOR, 0x0000_FFFF_0000_0001u64)
+    assert full.cursor > idle.cursor * 2.0f32
+    mix_voice(mut full, pcm, mut signal, MOTOR, 3u64)
+    let frozen = full.cursor
+    mix_voice(mut full, pcm, mut signal, MOTOR, 3u64)
+    assert full.cursor == frozen && full.gain == 0.0f32
+    mix_voice(mut full, pcm, mut signal, MOTOR, 0x0000_FFFF_0000_0001u64)
+    assert full.cursor != frozen && full.gain > 0.0f32
+}
+
+test "one-shots survive short boost taps and a held event never retriggers" {
+    let pcm: [f32; 64] = [0.5f32; 64]
+    let out: [f32; 32] = [0.0f32; 32]
+    let v = Voice {}
+    mix_voice(mut v, pcm, mut out, BOOST, 1u64)
+    assert out[0] == 0.0f32
+    mix_voice(mut v, pcm, mut out, BOOST, 257u64)
+    assert out[0] > 0.0f32 && v.cursor == 16.0f32
+    mix_voice(mut v, pcm, mut out, BOOST, 257u64)
+    assert v.cursor == 32.0f32
+    let tail: [f32; 32] = [0.0f32; 32]
+    mix_voice(mut v, pcm, mut tail, BOOST, 257u64)
+    assert tail[0] == 0.0f32
+    mix_voice(mut v, pcm, mut tail, BOOST, 513u64)
+    assert tail[0] > 0.0f32 && v.cursor == 16.0f32
+    let storm = Voice {}
+    mix_voice(mut storm, pcm, mut tail, THUNDER, 17u64)
+    mix_voice(mut storm, pcm, mut tail, THUNDER, 21u64)
+    assert storm.cursor == 32.0f32
+}

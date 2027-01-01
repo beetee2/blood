@@ -1,0 +1,148 @@
+/// The cartridge resolves the cues. The device pulls a stereo block at its own
+/// cadence, independent of the renderer, and advances each sample cursor once.
+namespace vice_city_host
+
+priv const SCORE: u32 = 0
+priv const MOTOR: u32 = 1
+priv const RAIN: u32 = 2
+priv const SKID: u32 = 3
+priv const THUNDER: u32 = 4
+priv const BOOST: u32 = 5
+// The chorus downbeat in audio/score.wav, in 48 kHz frames.
+priv const DROP_FRAME: u64 = 864000
+
+@repr(C) @derive(Copy)
+priv struct Voice {
+    cursor: f32 = 0.0
+    gain: f32 = 0.0
+    rate: f32 = 0.0
+    previous: u32 = 0
+}
+
+// Signature tag for the Mix callback in audio_linux.c.
+@repr(C) @derive(Copy)
+priv struct MixCallback { priv tag: u8 }
+
+priv extern service Sound {
+    @c_symbol("vc_audio_mix")
+    fn mixer() -> std.ffi.CFn<MixCallback>
+    fn open(cb: std.ffi.CFn<MixCallback>) -> u64 = "vc_audio_open"
+    fn upload(stream: u64, slot: u32, samples: [f32]) -> i32 = "vc_audio_upload"
+    fn start(stream: u64) -> i32 = "vc_audio_start"
+    fn publish(stream: u64, command: u64) = "vc_audio_publish"
+    fn close(stream: u64) = "vc_audio_close"
+}
+
+priv fn load_clip(stream: u64, dir: str, name: str, slot: u32) -> bool needs { std.sys.Fs, Sound } {
+    let data = match try std.sys.Fs.read(std.path.join(dir, name)) {
+        .Ok(bytes) => move bytes
+        .Err(_) => return false
+    }
+    let clip = match try audio.decode_wav(data.view_of()) {
+        .Ok(buf) => move buf
+        .Err(_) => return false
+    }
+    if clip.sample_rate != audio.SR || !clip.all_finite() || clip.frames() > 48000u64 * 120u64 { return false }
+    if slot == SCORE && clip.frames() <= DROP_FRAME { return false }
+    Sound.upload(stream, slot, clip.samples.view_of()) != 0
+}
+
+priv fn open_audio(cartridge: str) -> u64 needs { std.sys.Fs, std.sys.Stdio, Sound } {
+    let dir = std.path.join(cartridge, "audio")
+    let stream = Sound.open(Sound.mixer())
+    if stream == 0u64 {
+        std.sys.Stdio.eprintln("vice-city: audio unavailable (SDL2 or playback device missing), continuing silently")
+        return 0u64
+    }
+    let files = ["score.wav", "engine.wav", "rain.wav", "skid.wav", "thunder.wav", "boost.wav"]
+    for i in 0u64..6u64 {
+        if !load_clip(stream, dir, files[i], i.to_u32()) {
+            std.sys.Stdio.eprintln("vice-city: cannot load 48 kHz audio from ${dir}/${files[i]}, continuing silently")
+            Sound.close(stream)
+            return 0u64
+        }
+    }
+    if Sound.start(stream) == 0 {
+        Sound.close(stream)
+        std.sys.Stdio.eprintln("vice-city: cannot start audio, continuing silently")
+        return 0u64
+    }
+    out_line("vice-city: audio=stereo 48000 Hz")
+    stream
+}
+
+// S_SOUND and S_MIX occupy two adjacent words in the already mapped stats
+// buffer. Only read after the normal render fence, never submit another copy.
+@budget(max_heap_allocs: 0)
+priv fn sound_command(arena: SimArena, epoch: u32) -> u64 needs { gpu.Gpu } fails { gpu.Error } {
+    let bytes: [u8; 8] = [0u8; 8]
+    let _ = gpu.Gpu.read_buffer(arena.stats_u32_buf, 17u64 * 4u64, mut bytes)?
+    let bits = (load_u32_le(bytes, 0u64) & 65535u32) | (epoch << 16u32)
+    bits.to_u64() | (load_u32_le(bytes, 4u64).to_u64() << 32u64)
+}
+
+// One voice per call, mixed additively into the device's zeroed output block.
+// The callback owns all cursor state and never calls into the window or GPU.
+@c_fn("vc_audio_mix")
+@budget(max_heap_allocs: 0)
+priv fn mix_voice(mut voice: Voice, pcm: [f32], mut out: [f32], slot: u32, command: u64) {
+    let n = pcm.len / 2u64
+    let cues = (command & 0xFFFF_FFFFu64).to_u32()
+    if n < 2u64 || (cues & 1u32) == 0u32 { return }
+    let looped = slot < THUNDER
+    let prev = voice.previous
+    if (prev >> 16u32) != (cues >> 16u32) || prev == 0u32 {
+        voice = Voice {}
+        prev = 0u32
+        if !looped { voice.cursor = n.to_f32() }
+    }
+    let mix = (command >> 32u64).to_u32()
+    let pitch = (mix & 255u32).to_f32() / 255.0f32
+    let load = ((mix >> 8u32) & 255u32).to_f32() / 255.0f32
+    let slip = ((mix >> 16u32) & 255u32).to_f32() / 255.0f32
+    let rain = (mix >> 24u32).to_f32() / 255.0f32
+    let rise = (cues ^ prev) & cues
+    let strike = slot == THUNDER && (rise & 16u32) != 0u32
+    let attack = slot == BOOST && ((cues ^ prev) & 0xFF00u32) != 0u32
+    if strike || attack {
+        voice.cursor = 0.0f32
+        voice.gain = 0.0f32
+    }
+    if slot == SCORE && (rise & 8u32) != 0u32 && n > DROP_FRAME {
+        voice.cursor = DROP_FRAME.to_f32()
+        voice.gain = 0.0f32
+    }
+    voice.previous = cues
+    let pause = (cues & 2u32) != 0u32
+    let cut = slot == SCORE && (cues & 4u32) != 0u32
+    let target = if pause || cut { 0.0f32 }
+        else if slot == SCORE { 0.79f32 }
+        else if slot == MOTOR { 0.68f32 * load }
+        else if slot == RAIN { 0.37f32 * rain }
+        else if slot == SKID { 0.81f32 * slip }
+        else if slot == THUNDER { 0.93f32 }
+        else { 0.63f32 }
+    let rate = if slot == MOTOR { 0.58f32 + pitch * 1.15f32 } else { 1.0f32 }
+    if voice.rate == 0.0f32 { voice.rate = rate }
+    // Gain ramps take at most 4 ms. Only the motor changes pitch. Interpolate
+    // its fractional frames and glide to new speeds over a few blocks.
+    let pos = voice.cursor
+    let gain = voice.gain
+    let step = voice.rate
+    for i in 0u64..(out.len / 2u64) {
+        if (target == 0.0f32 && gain == 0.0f32) || pos >= n.to_f32() { break }
+        gain += clamp_f32(target - gain, -0.0055f32, 0.0055f32)
+        step += (rate - step) * 0.0012f32
+        let frame = pos.to_u64()
+        let a = frame * 2u64
+        let b = if frame + 1u64 < n { a + 2u64 } else if looped { 0u64 } else { a }
+        let frac = pos - frame.to_f32()
+        out[2u64 * i] += gain * (pcm[a] + (pcm[b] - pcm[a]) * frac)
+        out[2u64 * i + 1u64] += gain * (pcm[a + 1u64] + (pcm[b + 1u64] - pcm[a + 1u64]) * frac)
+        pos += step
+        if looped && pos >= n.to_f32() { pos -= n.to_f32() }
+    }
+    voice.cursor = pos
+    voice.gain = gain
+    voice.rate = step
+}
