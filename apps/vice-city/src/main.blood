@@ -20,7 +20,8 @@
 ///   Tab                           Toggle GPU Autopilot
 ///   R                             Reset world vehicles (`cs_init`)
 ///   P                             Save PNG snapshot
-///   H                             Print controls
+///   H / Xbox Menu                 Controls
+///   F11 / Xbox RB                 Toggle Wayland fullscreen
 ///   Esc                           Quit
 namespace vice_city_host
 
@@ -55,7 +56,10 @@ priv const IN_LEFT: u32 = 1u32 << 2u32
 priv const IN_RIGHT: u32 = 1u32 << 3u32
 priv const IN_HANDBRAKE: u32 = 1u32 << 4u32
 priv const IN_BOOST: u32 = 1u32 << 5u32
+priv const IN_HELP: u32 = 1u32 << 6u32
+priv const IN_LIVE: u32 = 1u32 << 7u32
 priv const IN_AUTOPILOT: u32 = 1u32 << 8u32
+priv const IN_PAD: u32 = 1u32 << 10u32
 
 // Stats offsets matching `layout.blood`
 priv const S_FAIL_WORLDS: u64 = 0u64
@@ -90,6 +94,7 @@ priv struct CliArgs {
     pub daemon: bool = false
     pub profile_passes: bool = false
     pub autopilot: bool = false
+    pub fullscreen: bool = false
     pub night: bool = false
     pub dev_faults: bool = false
     pub validation: bool = false
@@ -123,7 +128,7 @@ priv fn parse_args() -> Result<CliArgs, str> needs { std.sys.Env } {
     let i: u64 = 0u64
     while std.sys.Env.arg(i) is .Some(arg) {
         if arg == "--help" || arg == "-h" {
-            return .Err("usage: vice-city [--cartridge <dir>] [--live-dir <dir>] [--blood-bin <path>] [--std-store <path>] [--width N] [--height N] [--worlds N] [--ticks N] [--seed N] [--rollout] [--daemon] [--profile-passes] [--shot <png>] [--world N] [--night] [--cam-mode 0|1] [--autopilot] [--dev-faults] [--validation] [--software]")
+            return .Err("usage: vice-city [--cartridge <dir>] [--live-dir <dir>] [--blood-bin <path>] [--std-store <path>] [--width N] [--height N] [--fullscreen] [--worlds N] [--ticks N] [--seed N] [--rollout] [--daemon] [--profile-passes] [--shot <png>] [--world N] [--night] [--cam-mode 0|1] [--autopilot] [--dev-faults] [--validation] [--software]")
         } else if arg == "--cartridge" {
             i += 1u64
             let .Some(v) = std.sys.Env.arg(i) else { return .Err("--cartridge requires a directory") }
@@ -193,6 +198,8 @@ priv fn parse_args() -> Result<CliArgs, str> needs { std.sys.Env } {
             out.profile_passes = true
         } else if arg == "--autopilot" {
             out.autopilot = true
+        } else if arg == "--fullscreen" {
+            out.fullscreen = true
         } else if arg == "--night" {
             out.night = true
         } else if arg == "--dev-faults" {
@@ -628,7 +635,7 @@ priv fn sync_target_dir(args: CliArgs, target: str) -> Result<str, str> needs { 
         return .Ok(d)
     } else if target == "sky" {
         let d = sub_dir(args.live_dir, "m_sky")
-        sync_subset(args.cartridge_dir, d, ["workspace.blood", "package.blood", "layout.blood", "mat_sky_post.blood"])?
+        sync_subset(args.cartridge_dir, d, ["workspace.blood", "package.blood", "layout.blood", "controls.blood", "mat_sky_post.blood"])?
         return .Ok(d)
     } else if target == "sim" || target == "handling" || target == "invariants" {
         let d = sub_dir(args.live_dir, "m_sim")
@@ -1817,8 +1824,30 @@ priv fn print_controls(cartridge_dir: str) needs { std.sys.Stdio } {
     out_line("  Watched cartridge: ${cartridge_dir}  (edit mat_*.blood / sim_handling.blood live!)")
     out_line("  Driving          : WASD / Arrows = drive | Space = handbrake | Shift = boost")
     out_line("  Camera & Mood    : Left-drag = orbit | Wheel = zoom | 1/2 = chase/aerial | N = twilight/night")
-    out_line("  Tools            : Tab = autopilot | R = reset | P = PNG snap | H = help | Esc = quit")
+    out_line("  Tools            : Tab = autopilot | R = reset | P = PNG snap | H = controls | F11 = fullscreen | Esc = quit")
+    out_line("  Xbox             : Menu = controls | View = autopilot | RT / LT = gas / brake | Left stick = steer")
     out_line("----------------------------------------------------------------------")
+}
+
+priv fn request_fullscreen(win: gpu.vulkan.Window, enabled: bool) needs { gpu.vulkan.Control, std.sys.Stdio } {
+    if !gpu.vulkan.Control.request_fullscreen(win, enabled) {
+        out_line("vice-city: Wayland fullscreen unavailable. Use your window manager's fullscreen shortcut.")
+    }
+}
+
+// Pack three 7-bit axes in the existing input word. Keep digital inputs
+// independent so keyboard and pad can be used together.
+@budget(max_heap_allocs: 0)
+priv fn pad_input_bits(pad: PadInput) -> u32 {
+    if !pad.connected { return 0u32 }
+    let lx = (pad.lx * 63.0f32 + 63.5f32).to_u32()
+    let rt = (pad.rt * 127.0f32 + 0.5f32).to_u32()
+    let lt = (pad.lt * 127.0f32 + 0.5f32).to_u32()
+    let bits = IN_PAD | (lx << 11u32) | (rt << 18u32) | (lt << 25u32)
+    if (pad.held & PAD_A) != 0u32 { bits = bits | IN_HANDBRAKE }
+    if (pad.held & PAD_B) != 0u32 { bits = bits | IN_BOOST }
+    if (pad.pressed & PAD_MENU) != 0u32 { bits = bits | IN_HELP }
+    bits
 }
 
 priv fn read_hero_car_json(arena: SimArena) -> str needs { gpu.Gpu } {
@@ -2249,6 +2278,10 @@ priv fn run_vice_city(mut args: CliArgs) -> u8 needs { gpu.Gpu, gpu.vulkan.Contr
         let win = gpu.vulkan.Control.create_window("MINI VICE CITY BLOCK — GPU-Driven Blood Engine", args.width, args.height)?
         defer gpu.vulkan.Control.destroy_window(move win)
         let wsi_kind = gpu.vulkan.Control.window_wsi_kind(win)
+        if args.fullscreen { request_fullscreen(win, true) }
+        let pad = Gamepad {}
+        defer gamepad_close(pad)
+        let present_mode = gpu.vulkan.Control.window_present_mode(win)
 
         let f_init = submit_init_worlds(hot_init, arena, 1u32, args.seed)?
         gpu.Gpu.wait_fence(f_init)?
@@ -2258,7 +2291,7 @@ priv fn run_vice_city(mut args: CliArgs) -> u8 needs { gpu.Gpu, gpu.vulkan.Contr
         let (color_tex, depth_tex) = create_render_targets(cur_w, cur_h)?
 
         print_controls(args.cartridge_dir)
-        out_line("vice-city: device=${dev_name} wsi=${wsi_kind} asphalt_bir=${r_asp.bir_us}us sim_bir=${r_tick.bir_us}us")
+        out_line("vice-city: device=${dev_name} wsi=${wsi_kind} present=${present_mode} asphalt_bir=${r_asp.bir_us}us sim_bir=${r_tick.bir_us}us")
 
         let batch: Vec<watch.Event> = []
         let over: Vec<watch.Overflow> = []
@@ -2281,13 +2314,22 @@ priv fn run_vice_city(mut args: CliArgs) -> u8 needs { gpu.Gpu, gpu.vulkan.Contr
         let loop_res: Result<u8, gpu.Error> = try {
             while gpu.vulkan.Control.poll_window(win) {
                 let t_now = std.sys.Clock.now()
-                let dt_s = clamp_f32((t_now - t_prev).to_f64().to_f32() * 1.0e-9f32, 0.001f32, 0.033f32)
+                let dt_s = (t_now - t_prev).to_f64().to_f32() * 1.0e-9f32
                 t_prev = t_now
                 sim_time += dt_s
 
                 let inp = gpu.vulkan.Control.window_input(win)
-                let rw = if inp.width > 2560u32 { 2560u32 } else { inp.width }
-                let rh = if inp.height > 1440u32 { 1440u32 } else { inp.height }
+                let gp = gamepad_poll(mut pad, t_now)
+                if inp.focused == 0u32 { gp = PadInput {} }
+                if (inp.keys_pressed & gpu.vulkan.WIN_PRESS_F11) != 0u32 || (gp.pressed & PAD_RB) != 0u32 {
+                    request_fullscreen(win, inp.fullscreen == 0u32)
+                }
+                // Fit the render targets to the preallocated capacity without
+                // stretching the view when the swapchain is larger than 1440p.
+                let rw = inp.width
+                let rh = inp.height
+                if rw > 2560u32 { rh = rh * 2560u32 / rw; rw = 2560u32 }
+                if rh > 1440u32 { rw = rw * 1440u32 / rh; rh = 1440u32 }
                 if rw >= 64u32 && rh >= 64u32 && (rw != cur_w || rh != cur_h) {
                     cur_w = rw; cur_h = rh
                     let (nc, nd) = create_render_targets(cur_w, cur_h)?
@@ -2298,6 +2340,13 @@ priv fn run_vice_city(mut args: CliArgs) -> u8 needs { gpu.Gpu, gpu.vulkan.Contr
                     frame_idx = 0u32
                 }
 
+                if gp.rx != 0.0f32 || gp.ry != 0.0f32 {
+                    inp.drag_dx += gp.rx * 400.0f32 * dt_s
+                    inp.drag_dy += gp.ry * 240.0f32 * dt_s
+                    inp.buttons = inp.buttons | gpu.vulkan.WIN_BTN_LEFT
+                }
+                if (gp.held & PAD_UP) != 0u32 { inp.wheel_y += 16.0f32 * dt_s }
+                if (gp.held & PAD_DOWN) != 0u32 { inp.wheel_y -= 16.0f32 * dt_s }
                 if (inp.buttons & gpu.vulkan.WIN_BTN_LEFT) != 0u32 {
                     orbit_yaw -= inp.drag_dx * 0.006f32
                     orbit_pitch = clamp_f32(orbit_pitch + inp.drag_dy * 0.005f32, 0.06f32, 1.05f32)
@@ -2305,24 +2354,24 @@ priv fn run_vice_city(mut args: CliArgs) -> u8 needs { gpu.Gpu, gpu.vulkan.Contr
                 if inp.wheel_y != 0.0f32 {
                     cam_dist = clamp_f32(cam_dist - inp.wheel_y * 0.8f32, 5.0f32, 42.0f32)
                 }
-                if (inp.keys_pressed & gpu.vulkan.WIN_PRESS_TAB) != 0u32 {
+                if (inp.keys_pressed & gpu.vulkan.WIN_PRESS_TAB) != 0u32 || (gp.pressed & PAD_VIEW) != 0u32 {
                     autopilot = !autopilot
                     out_line("vice-city: GPU Autopilot -> ${if autopilot { "ON" } else { "OFF" }}")
                 }
-                if (inp.keys_pressed & gpu.vulkan.WIN_PRESS_N) != 0u32 {
+                if (inp.keys_pressed & gpu.vulkan.WIN_PRESS_N) != 0u32 || (gp.pressed & PAD_LB) != 0u32 {
                     night_live = !night_live
                     out_line("vice-city: Mood -> ${if night_live { "NEON NIGHT" } else { "MIAMI TWILIGHT" }}")
                 }
                 if (inp.keys_pressed & gpu.vulkan.WIN_PRESS_1) != 0u32 { cam_mode_live = 0u32 }
                 if (inp.keys_pressed & gpu.vulkan.WIN_PRESS_2) != 0u32 { cam_mode_live = 1u32 }
-                if (inp.keys_pressed & gpu.vulkan.WIN_PRESS_R) != 0u32 {
+                if (gp.pressed & PAD_X) != 0u32 { cam_mode_live = if cam_mode_live == 0u32 { 1u32 } else { 0u32 } }
+                if (inp.keys_pressed & gpu.vulkan.WIN_PRESS_R) != 0u32 || (gp.pressed & PAD_Y) != 0u32 {
                     let fr = submit_init_worlds(hot_init, arena, 1u32, seed_ctr)?
                     seed_ctr += 1u32
                     gpu.Gpu.wait_fence(fr)?
                     last_fence = fr
                     out_line("vice-city: city traffic reset (seed=${seed_ctr - 1u32})")
                 }
-                if (inp.keys_pressed & gpu.vulkan.WIN_PRESS_H) != 0u32 { print_controls(args.cartridge_dir) }
 
                 // Poll `pkg/watch` for surgical per-shader live hot-reload (preserving all live vehicle positions!)
                 let _ = try { watcher.next_batch(mut batch, 0u64)?; true } catch { std.sys.IoError { .. } => false }
@@ -2337,7 +2386,7 @@ priv fn run_vice_city(mut args: CliArgs) -> u8 needs { gpu.Gpu, gpu.vulkan.Contr
                     if ev.path.ends_with("mat_asphalt.blood") { d_asp = true }
                     if ev.path.ends_with("mat_car_paint.blood") { d_car = true }
                     if ev.path.ends_with("mat_building.blood") { d_bld = true }
-                    if ev.path.ends_with("mat_sky_post.blood") { d_sky = true }
+                    if ev.path.ends_with("mat_sky_post.blood") || ev.path.ends_with("controls.blood") { d_sky = true }
                 }
                 batch.clear()
                 over.clear()
@@ -2351,7 +2400,9 @@ priv fn run_vice_city(mut args: CliArgs) -> u8 needs { gpu.Gpu, gpu.vulkan.Contr
                 let _ = hot_tick.collect_retired()
                 render_pipelines_collect_retired(mut pipes)
 
-                let ibits: u32 = if autopilot { IN_AUTOPILOT } else { 0u32 }
+                let ibits = IN_LIVE | pad_input_bits(gp)
+                if autopilot { ibits = ibits | IN_AUTOPILOT }
+                if (inp.keys_pressed & gpu.vulkan.WIN_PRESS_H) != 0u32 { ibits = ibits | IN_HELP }
                 if (inp.keys_held & (gpu.vulkan.WIN_KEY_W | gpu.vulkan.WIN_KEY_UP)) != 0u32 { ibits = ibits | IN_THROTTLE }
                 if (inp.keys_held & (gpu.vulkan.WIN_KEY_S | gpu.vulkan.WIN_KEY_DOWN)) != 0u32 { ibits = ibits | IN_BRAKE }
                 if (inp.keys_held & (gpu.vulkan.WIN_KEY_A | gpu.vulkan.WIN_KEY_LEFT)) != 0u32 { ibits = ibits | IN_LEFT }
@@ -2367,20 +2418,24 @@ priv fn run_vice_city(mut args: CliArgs) -> u8 needs { gpu.Gpu, gpu.vulkan.Contr
                     if frame_idx == 0u32 { 0u32 } else { 1u32 },
                     cam_mode_live,
                 )?
-                gpu.Gpu.wait_fence(f)?
                 last_fence = f
                 frame_idx += 1u32
                 tick_idx += 1u32
                 frames_win += 1u64
 
-                if (inp.keys_pressed & gpu.vulkan.WIN_PRESS_P) != 0u32 {
+                if (inp.keys_pressed & gpu.vulkan.WIN_PRESS_P) != 0u32 || (gp.pressed & PAD_RIGHT) != 0u32 {
+                    gpu.Gpu.wait_fence(f)?
                     let spath = std.path.join(args.live_dir, "vice-city-snap-${snap_idx}.png")
                     snap_idx += 1u32
                     let saved_opt: Option<()> = try gpu.vulkan.save_texture_png(color_tex, spath)
                     if saved_opt is .Some(()) { out_line("vice-city: saved snapshot -> ${spath}") }
                 }
 
-                gpu.vulkan.Control.present_texture(win, color_tex)?
+                // The present submission already waits on the render timeline.
+                // Queue it while the GPU draws, then retire the render encoder.
+                let presented = try gpu.vulkan.Control.present_texture(win, color_tex)
+                gpu.Gpu.wait_fence(f)?
+                match presented { .Ok(()) => (), .Err(e) => fail e }
 
                 let title_dt = t_now - t_title
                 if title_dt >= 500_000_000u64 && frames_win > 0u64 {
@@ -2424,6 +2479,7 @@ pub fn main() -> u8 {
             enable_mesh_shader: true
             enable_subgroups: true
             enable_ray_query: true
+            uncapped_present: true
         }
         let rc: Result<u8, gpu.Error> = try {
             provide { gpu.vulkan.Sys, gpu.vulkan.Gpu.Vulkan(vk_cfg) } {

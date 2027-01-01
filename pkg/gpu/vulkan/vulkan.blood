@@ -23,6 +23,8 @@ pub struct Config {
     pub enable_mesh_shader: bool = true
     pub enable_subgroups: bool = true
     pub enable_ray_query: bool = true
+    /// Prefer immediate, then mailbox, then FIFO on each live surface. Immediate may tear.
+    pub uncapped_present: bool = false
 }
 
 /// Live and peak Vulkan device-memory allocations tracked across buffers and textures.
@@ -53,6 +55,10 @@ pub struct WindowInput {
     pub buttons: u32 = 0u32
     pub keys_held: u32 = 0u32
     pub keys_pressed: u32 = 0u32
+    /// Keyboard focus on Wayland or XCB.
+    pub focused: u32 = 0u32
+    /// Compositor-confirmed Wayland fullscreen state. Always zero on XCB.
+    pub fullscreen: u32 = 0u32
 }
 
 pub const WIN_BTN_LEFT: u32   = 1u32
@@ -82,6 +88,7 @@ pub const WIN_PRESS_1: u32     = 1u32 << 6u32
 pub const WIN_PRESS_2: u32     = 1u32 << 7u32
 pub const WIN_PRESS_3: u32     = 1u32 << 8u32
 pub const WIN_PRESS_4: u32     = 1u32 << 9u32
+pub const WIN_PRESS_F11: u32   = 1u32 << 10u32
 
 /// Configuration for multi-threaded per-worker `VkCommandPool` secondary command buffer recording.
 @derive(Eq, Show)
@@ -415,11 +422,13 @@ pub shareable extern service Sys {
     priv fn wait_fence(dev: u64, serial: u64) -> i32 = "blood_vk_wait_fence"
     priv fn last_pass_stats(dev: u64, mut out_stats: RawPassStats) -> i32 = "blood_vk_last_pass_stats"
 
-    priv fn window_create(dev: u64, title: [u8], width: u32, height: u32, mut out_win: u64) -> i32 = "blood_vk_window_create"
+    priv fn window_create(dev: u64, title: [u8], width: u32, height: u32, uncapped: u32, mut out_win: u64) -> i32 = "blood_vk_window_create"
     priv fn window_poll(win: u64) -> i32 = "blood_vk_window_poll"
     priv fn window_poll_input(win: u64, mut out_input: WindowInput) -> i32 = "blood_vk_window_poll_input"
+    priv fn window_request_fullscreen(win: u64, enabled: u32) -> i32 = "blood_vk_window_request_fullscreen"
     priv fn window_set_title(win: u64, title: [u8]) = "blood_vk_window_set_title"
     priv fn window_wsi_kind(win: u64) -> i32 = "blood_vk_window_wsi_kind"
+    priv fn window_present_mode(win: u64) -> i32 = "blood_vk_window_present_mode"
     priv fn window_present_texture(dev: u64, win: u64, tex: u64) -> i32 = "blood_vk_window_present_texture"
     priv fn window_destroy(dev: u64, win: u64) = "blood_vk_window_destroy"
 }
@@ -571,6 +580,7 @@ priv fn encode_render_pass_desc(desc: gpu.RenderPassDesc) -> RawRenderPassDesc {
 priv linear struct VkSession {
     priv dev: u64
     priv tok: gpu.DriverToken
+    priv uncapped: u32
 }
 
 priv fn encode_render_pipeline_desc(desc: gpu.RenderPipelineDesc) -> RawRenderPipelineDesc {
@@ -630,11 +640,11 @@ priv fn vk_session_open(config: Config) -> VkSession needs { Sys } fails { gpu.E
     let dev: u64 = 0u64
     vk_check(Sys.create_device(mut raw_cfg, mut dev))?
     let tok = gpu.DriverToken.mint()
-    VkSession { dev, tok }
+    VkSession { dev, tok, uncapped: if config.uncapped_present { 1u32 } else { 0u32 } }
 }
 
 priv fn vk_session_close(move sess: VkSession) needs { Sys } {
-    let VkSession { dev, tok } = move sess
+    let VkSession { dev, tok, .. } = move sess
     Sys.destroy_device(dev)
     gpu.DriverToken.retire(move tok)
 }
@@ -685,8 +695,12 @@ pub service Control {
     fn create_window(title: str, width: u32, height: u32) -> Window fails { gpu.Error }
     fn poll_window(win: Window) -> bool
     fn window_input(win: Window) -> WindowInput
+    /// Queue a Wayland fullscreen request. Check `WindowInput.fullscreen` for the compositor's decision.
+    fn request_fullscreen(win: Window, enabled: bool) -> bool
     fn set_window_title(win: Window, title: str)
     fn window_wsi_kind(win: Window) -> str
+    /// Actual swapchain mode, including any fallback chosen on resize.
+    fn window_present_mode(win: Window) -> str
     fn present_texture(win: Window, tex: gpu.Texture) fails { gpu.Error }
     fn destroy_window(move win: Window)
 
@@ -962,7 +976,7 @@ pub layer Gpu.Vulkan(config: Config): gpu.Gpu, Control needs { Sys } fails { gpu
     fn create_window(title: str, width: u32, height: u32) -> Window fails { gpu.Error } {
         let title_bytes = std.bytes.of_str(title)
         let raw_win: u64 = 0u64
-        vk_check(Sys.window_create(sess.dev, title_bytes.view_of(), width, height, mut raw_win))?
+        vk_check(Sys.window_create(sess.dev, title_bytes.view_of(), width, height, sess.uncapped, mut raw_win))?
         Window { dev: sess.dev, raw: raw_win }
     }
 
@@ -979,6 +993,11 @@ pub layer Gpu.Vulkan(config: Config): gpu.Gpu, Control needs { Sys } fails { gpu
         inp
     }
 
+    fn request_fullscreen(win: Window, enabled: bool) -> bool {
+        if win.dev != sess.dev { return false }
+        Sys.window_request_fullscreen(win.raw, if enabled { 1u32 } else { 0u32 }) != 0i32
+    }
+
     fn set_window_title(win: Window, title: str) {
         if win.dev != sess.dev { return }
         let tb = std.bytes.of_str(title)
@@ -990,6 +1009,16 @@ pub layer Gpu.Vulkan(config: Config): gpu.Gpu, Control needs { Sys } fails { gpu
         match Sys.window_wsi_kind(win.raw) {
             2i32 => "wayland"
             1i32 => "xcb"
+            _ => "none"
+        }
+    }
+
+    fn window_present_mode(win: Window) -> str {
+        if win.dev != sess.dev { return "none" }
+        match Sys.window_present_mode(win.raw) {
+            0i32 => "immediate"
+            1i32 => "mailbox"
+            2i32 => "fifo"
             _ => "none"
         }
     }

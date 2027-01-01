@@ -18,6 +18,7 @@
 #include "vk_linux.h"
 
 #include <dlfcn.h>
+#include <errno.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -35,6 +36,7 @@
 
 // Verify C ABI sizes shared with `vulkan.blood` and `pkg/gpu/tape.blood`.
 static_assert(sizeof(BloodVkConfig) == 24u, "BloodVkConfig size");
+static_assert(sizeof(BloodVkWindowInput) == 48u, "BloodVkWindowInput size");
 static_assert(sizeof(BloodVkCaps) == 64u, "BloodVkCaps size");
 static_assert(sizeof(BloodVkVramStats) == 32u, "BloodVkVramStats size");
 static_assert(sizeof(BloodVkPassStats) == 64u, "BloodVkPassStats size");
@@ -180,6 +182,7 @@ enum {
     BLOOD_XCB_EVENT_MASK_BUTTON_RELEASE = 8u,
     BLOOD_XCB_EVENT_MASK_POINTER_MOTION = 64u,
     BLOOD_XCB_EVENT_MASK_STRUCTURE      = 131072u,
+    BLOOD_XCB_EVENT_MASK_FOCUS_CHANGE   = 2097152u,
     BLOOD_XCB_PROP_MODE_REPLACE         = 0u,
     BLOOD_XCB_ATOM_STRING               = 31u,
     BLOOD_XCB_ATOM_WM_NAME              = 39u,
@@ -189,6 +192,8 @@ enum {
     BLOOD_XCB_BUTTON_PRESS              = 4u,
     BLOOD_XCB_BUTTON_RELEASE            = 5u,
     BLOOD_XCB_MOTION_NOTIFY             = 6u,
+    BLOOD_XCB_FOCUS_IN                  = 9u,
+    BLOOD_XCB_FOCUS_OUT                 = 10u,
     BLOOD_XCB_CONFIGURE_NOTIFY          = 22u,
     BLOOD_XCB_CLIENT_MESSAGE            = 33u,
 };
@@ -346,6 +351,7 @@ typedef struct BloodVkDispatch {
     PFN_vkGetPhysicalDeviceSurfaceSupportKHR      GetPhysicalDeviceSurfaceSupportKHR;
     PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR GetPhysicalDeviceSurfaceCapabilitiesKHR;
     PFN_vkGetPhysicalDeviceSurfaceFormatsKHR      GetPhysicalDeviceSurfaceFormatsKHR;
+    PFN_vkGetPhysicalDeviceSurfacePresentModesKHR GetPhysicalDeviceSurfacePresentModesKHR;
     PFN_blood_vkCreateXcbSurfaceKHR     CreateXcbSurfaceKHR;
     PFN_blood_vkCreateWaylandSurfaceKHR CreateWaylandSurfaceKHR;
     PFN_vkCreateSwapchainKHR            CreateSwapchainKHR;
@@ -1493,6 +1499,8 @@ int32_t blood_vk_create_device(const BloodVkConfig *cfg, uint64_t *out_dev) {
             dev->vk.GetInstanceProcAddr(dev->instance, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
         dev->vk.GetPhysicalDeviceSurfaceFormatsKHR = (PFN_vkGetPhysicalDeviceSurfaceFormatsKHR)
             dev->vk.GetInstanceProcAddr(dev->instance, "vkGetPhysicalDeviceSurfaceFormatsKHR");
+        dev->vk.GetPhysicalDeviceSurfacePresentModesKHR = (PFN_vkGetPhysicalDeviceSurfacePresentModesKHR)
+            dev->vk.GetInstanceProcAddr(dev->instance, "vkGetPhysicalDeviceSurfacePresentModesKHR");
         if (dev->has_xcb_surface_ext) {
             dev->vk.CreateXcbSurfaceKHR = (PFN_blood_vkCreateXcbSurfaceKHR)
                 dev->vk.GetInstanceProcAddr(dev->instance, "vkCreateXcbSurfaceKHR");
@@ -7311,6 +7319,9 @@ enum {
     BLOOD_XDG_TOPLEVEL_DESTROY           = 0u,
     BLOOD_XDG_TOPLEVEL_SET_TITLE         = 2u,
     BLOOD_XDG_TOPLEVEL_SET_APP_ID        = 3u,
+    BLOOD_XDG_TOPLEVEL_SET_FULLSCREEN    = 11u,
+    BLOOD_XDG_TOPLEVEL_UNSET_FULLSCREEN  = 12u,
+    BLOOD_XDG_TOPLEVEL_STATE_FULLSCREEN  = 2u,
     BLOOD_EVDEV_KEY_ESC                  = 1u,
     BLOOD_EVDEV_KEY_1                    = 2u,
     BLOOD_EVDEV_KEY_2                    = 3u,
@@ -7330,6 +7341,7 @@ enum {
     BLOOD_EVDEV_KEY_N                    = 49u,
     BLOOD_EVDEV_KEY_RSHIFT               = 54u,
     BLOOD_EVDEV_KEY_SPACE                = 57u,
+    BLOOD_EVDEV_KEY_F11                  = 87u,
     BLOOD_EVDEV_KEY_UP                   = 103u,
     BLOOD_EVDEV_KEY_LEFT                 = 105u,
     BLOOD_EVDEV_KEY_RIGHT                = 106u,
@@ -7360,6 +7372,7 @@ enum {
     BLOOD_WIN_PRESS_2                    = 1u << 7u,
     BLOOD_WIN_PRESS_3                    = 1u << 8u,
     BLOOD_WIN_PRESS_4                    = 1u << 9u,
+    BLOOD_WIN_PRESS_F11                  = 1u << 10u,
 };
 
 typedef enum BloodVkWsiKind {
@@ -7438,8 +7451,13 @@ typedef struct BloodVkWindow {
     bool               wl_configured;
     uint32_t           wl_cfg_width;
     uint32_t           wl_cfg_height;
+    VkExtent2D         pending_size;
+    VkExtent2D         windowed_size;
+    bool               pending_fullscreen;
 
     bool               open;
+    bool               focused;
+    bool               fullscreen;
     float              mouse_x;
     float              mouse_y;
     float              drag_dx;
@@ -7452,6 +7470,8 @@ typedef struct BloodVkWindow {
 
     VkSurfaceKHR       surface;
     VkSwapchainKHR     swapchain;
+    bool               uncapped;
+    VkPresentModeKHR   present_mode;
     VkFormat           swap_format;
     VkColorSpaceKHR    swap_color_space;
     VkExtent2D         extent;
@@ -7460,6 +7480,7 @@ typedef struct BloodVkWindow {
     VkSemaphore        img_avail;
     VkSemaphore       *render_done_sems;
     VkCommandPool      present_pool;
+    VkCommandBuffer    present_cmd;
 } BloodVkWindow;
 
 // Self-contained `xdg-shell` stable v1..v5 interface tables (populated once with `wl_surface_interface`).
@@ -7530,6 +7551,16 @@ static const struct blood_wl_interface g_blood_xdg_toplevel_iface = {
     4, g_blood_xdg_toplevel_events,
 };
 
+static void blood_window_set_focus(BloodVkWindow *w, bool focused) {
+    if (!w) return;
+    w->focused = focused;
+    if (!focused) {
+        w->keys_held = 0u;
+        w->keys_pressed = 0u;
+        w->buttons = 0u;
+    }
+}
+
 static void blood_window_apply_evdev_key(BloodVkWindow *w, uint32_t key, bool pressed) {
     if (!w) return;
     if (key == BLOOD_EVDEV_KEY_ESC && pressed) {
@@ -7569,6 +7600,7 @@ static void blood_window_apply_evdev_key(BloodVkWindow *w, uint32_t key, bool pr
             case BLOOD_EVDEV_KEY_2:     w->keys_pressed |= BLOOD_WIN_PRESS_2; break;
             case BLOOD_EVDEV_KEY_3:     w->keys_pressed |= BLOOD_WIN_PRESS_3; break;
             case BLOOD_EVDEV_KEY_4:     w->keys_pressed |= BLOOD_WIN_PRESS_4; break;
+            case BLOOD_EVDEV_KEY_F11:   w->keys_pressed |= BLOOD_WIN_PRESS_F11; break;
             default: break;
         }
     }
@@ -7664,12 +7696,12 @@ static void blood_wl_kbd_keymap(void *data, struct wl_keyboard *kbd, uint32_t fm
     if (fd >= 0) close(fd);
 }
 static void blood_wl_kbd_enter(void *data, struct wl_keyboard *kbd, uint32_t serial, struct wl_surface *surf, struct blood_wl_array *keys) {
-    (void)data; (void)kbd; (void)serial; (void)surf; (void)keys;
+    (void)kbd; (void)serial; (void)surf; (void)keys;
+    blood_window_set_focus(data, true);
 }
 static void blood_wl_kbd_leave(void *data, struct wl_keyboard *kbd, uint32_t serial, struct wl_surface *surf) {
     (void)kbd; (void)serial; (void)surf;
-    BloodVkWindow *w = (BloodVkWindow *)data;
-    if (w) w->keys_held = 0u;
+    blood_window_set_focus(data, false);
 }
 static void blood_wl_kbd_key(void *data, struct wl_keyboard *kbd, uint32_t serial, uint32_t time_ms, uint32_t key, uint32_t state) {
     (void)kbd; (void)serial; (void)time_ms;
@@ -7767,6 +7799,16 @@ static void blood_xdg_surface_configure(void *data, struct xdg_surface *xs, uint
     if (!w || !xs) return;
     uint32_t ver = w->wl.proxy_get_version((struct wl_proxy *)xs);
     w->wl.proxy_marshal_flags((struct wl_proxy *)xs, BLOOD_XDG_SURFACE_ACK_CONFIGURE, nullptr, ver, 0u, serial);
+    // Apply size and state together. Zero dimensions leave the choice to the client.
+    if (w->pending_fullscreen && !w->fullscreen) {
+        w->windowed_size = (VkExtent2D){ w->wl_cfg_width, w->wl_cfg_height };
+    } else if (!w->pending_fullscreen && w->fullscreen) {
+        w->wl_cfg_width = w->windowed_size.width;
+        w->wl_cfg_height = w->windowed_size.height;
+    }
+    w->fullscreen = w->pending_fullscreen;
+    if (w->pending_size.width) w->wl_cfg_width = w->pending_size.width;
+    if (w->pending_size.height) w->wl_cfg_height = w->pending_size.height;
     w->wl_configured = true;
 }
 
@@ -7779,11 +7821,18 @@ static const BloodXdgSurfaceListener g_blood_xdg_surface_listener = {
 };
 
 static void blood_xdg_toplevel_configure(void *data, struct xdg_toplevel *tl, int32_t width, int32_t height, struct blood_wl_array *states) {
-    (void)tl; (void)states;
+    (void)tl;
     BloodVkWindow *w = (BloodVkWindow *)data;
     if (!w) return;
-    if (width > 0) w->wl_cfg_width = (uint32_t)width;
-    if (height > 0) w->wl_cfg_height = (uint32_t)height;
+    w->pending_size.width = width > 0 ? (uint32_t)width : 0u;
+    w->pending_size.height = height > 0 ? (uint32_t)height : 0u;
+    w->pending_fullscreen = false;
+    if (states && states->data) {
+        const uint32_t *items = states->data;
+        for (size_t i = 0; i < states->size / sizeof(*items); i++) {
+            if (items[i] == BLOOD_XDG_TOPLEVEL_STATE_FULLSCREEN) w->pending_fullscreen = true;
+        }
+    }
 }
 static void blood_xdg_toplevel_close(void *data, struct xdg_toplevel *tl) {
     (void)tl;
@@ -8125,6 +8174,7 @@ static bool init_xcb_window(
             | BLOOD_XCB_EVENT_MASK_BUTTON_PRESS
             | BLOOD_XCB_EVENT_MASK_BUTTON_RELEASE
             | BLOOD_XCB_EVENT_MASK_POINTER_MOTION
+            | BLOOD_XCB_EVENT_MASK_FOCUS_CHANGE
             | BLOOD_XCB_EVENT_MASK_STRUCTURE,
     };
     w->xcb.create_window(
@@ -8161,6 +8211,29 @@ static bool init_xcb_window(
     w->wl_cfg_height = height;
     w->wsi = BLOOD_WSI_XCB;
     return true;
+}
+
+// Surface support can differ between displays, Wayland and XCB on one device.
+// Enumerate at swapchain creation only. FIFO is the portable fallback.
+static VkPresentModeKHR window_present_mode(BloodVkDevice *dev, const BloodVkWindow *w) {
+    PFN_vkGetPhysicalDeviceSurfacePresentModesKHR query = dev->vk.GetPhysicalDeviceSurfacePresentModesKHR;
+    uint32_t count = 0u;
+    if (!w->uncapped || !query || query(dev->phys_device, w->surface, &count, nullptr) != VK_SUCCESS ||
+        count == 0u) return VK_PRESENT_MODE_FIFO_KHR;
+    VkPresentModeKHR *modes = calloc(count, sizeof(*modes));
+    if (!modes) return VK_PRESENT_MODE_FIFO_KHR;
+    VkPresentModeKHR mode = VK_PRESENT_MODE_FIFO_KHR;
+    if (query(dev->phys_device, w->surface, &count, modes) == VK_SUCCESS) {
+        for (uint32_t i = 0u; i < count; ++i) {
+            if (modes[i] == VK_PRESENT_MODE_IMMEDIATE_KHR) {
+                mode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+                break;
+            }
+            if (modes[i] == VK_PRESENT_MODE_MAILBOX_KHR) mode = VK_PRESENT_MODE_MAILBOX_KHR;
+        }
+    }
+    free(modes);
+    return mode;
 }
 
 static bool recreate_window_swapchain_locked(
@@ -8215,7 +8288,7 @@ static bool recreate_window_swapchain_locked(
         .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
         .preTransform = scaps.currentTransform,
         .compositeAlpha = comp_alpha,
-        .presentMode = VK_PRESENT_MODE_FIFO_KHR,
+        .presentMode = window_present_mode(dev, w),
         .clipped = VK_TRUE,
         .oldSwapchain = old_sw,
     };
@@ -8260,6 +8333,7 @@ static bool recreate_window_swapchain_locked(
     }
 
     w->swapchain = new_sw;
+    w->present_mode = sw_ci.presentMode;
     w->extent = ext;
     w->wl_cfg_width = ext.width;
     w->wl_cfg_height = ext.height;
@@ -8275,6 +8349,7 @@ int32_t blood_vk_window_create(
     size_t title_len,
     uint32_t width,
     uint32_t height,
+    uint32_t uncapped,
     uint64_t *out_win
 ) {
     BloodVkDevice *dev = dev_from_u64(dev_h);
@@ -8299,6 +8374,7 @@ int32_t blood_vk_window_create(
 
     BloodVkWindow *w = (BloodVkWindow *)calloc(1u, sizeof(BloodVkWindow));
     if (!w) return BLOOD_VK_ERR_OUT_OF_MEMORY;
+    w->uncapped = uncapped != 0u;
 
     bool win_ok = false;
     if (prefer_wl && can_wl) {
@@ -8389,7 +8465,21 @@ int32_t blood_vk_window_create(
         .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
         .queueFamilyIndex = dev->gfx_family,
     };
-    dev->vk.CreateCommandPool(dev->device, &cp_ci, nullptr, &w->present_pool);
+    VkResult vr = dev->vk.CreateCommandPool(dev->device, &cp_ci, nullptr, &w->present_pool);
+    if (vr == VK_SUCCESS) {
+        VkCommandBufferAllocateInfo ai = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+            .commandPool = w->present_pool,
+            .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+            .commandBufferCount = 1u,
+        };
+        vr = dev->vk.AllocateCommandBuffers(dev->device, &ai, &w->present_cmd);
+    }
+    if (vr != VK_SUCCESS) {
+        pthread_mutex_unlock(&dev->mu);
+        blood_vk_window_destroy(dev_h, (uint64_t)(uintptr_t)w);
+        return map_vk_result(dev, vr, BLOOD_VK_ERR_OUT_OF_MEMORY);
+    }
 
     pthread_mutex_unlock(&dev->mu);
     *out_win = (uint64_t)(uintptr_t)w;
@@ -8441,6 +8531,8 @@ int32_t blood_vk_window_poll(uint64_t win_h) {
             if (cm->data.data32[0] == w->wm_delete) {
                 w->open = false;
             }
+        } else if (rt == BLOOD_XCB_FOCUS_IN || rt == BLOOD_XCB_FOCUS_OUT) {
+            blood_window_set_focus(w, rt == BLOOD_XCB_FOCUS_IN);
         } else if (rt == BLOOD_XCB_KEY_PRESS || rt == BLOOD_XCB_KEY_RELEASE) {
             const xcb_key_press_event_t *kp = (const xcb_key_press_event_t *)ev;
             if (kp->detail >= 8u) {
@@ -8489,11 +8581,26 @@ int32_t blood_vk_window_poll_input(uint64_t win_h, BloodVkWindowInput *out_input
     out_input->buttons = w->buttons;
     out_input->keys_held = w->keys_held;
     out_input->keys_pressed = w->keys_pressed;
+    out_input->focused = w->focused;
+    out_input->fullscreen = w->fullscreen;
     w->drag_dx = 0.0f;
     w->drag_dy = 0.0f;
     w->wheel_y = 0.0f;
     w->keys_pressed = 0u;
     return BLOOD_VK_OK;
+}
+
+int32_t blood_vk_window_request_fullscreen(uint64_t win_h, uint32_t enabled) {
+    BloodVkWindow *w = (BloodVkWindow *)(uintptr_t)win_h;
+    if (!w || !w->open || w->wsi != BLOOD_WSI_WAYLAND || !w->xdg_toplevel) return 0;
+    struct wl_proxy *tl = (struct wl_proxy *)w->xdg_toplevel;
+    uint32_t ver = w->wl.proxy_get_version(tl);
+    if (enabled) {
+        w->wl.proxy_marshal_flags(tl, BLOOD_XDG_TOPLEVEL_SET_FULLSCREEN, nullptr, ver, 0u, (void *)nullptr);
+    } else {
+        w->wl.proxy_marshal_flags(tl, BLOOD_XDG_TOPLEVEL_UNSET_FULLSCREEN, nullptr, ver, 0u);
+    }
+    return w->wl.display_flush(w->wl_display) >= 0 || errno == EAGAIN;
 }
 
 void blood_vk_window_set_title(uint64_t win_h, const uint8_t *title, size_t title_len) {
@@ -8521,6 +8628,11 @@ int32_t blood_vk_window_wsi_kind(uint64_t win_h) {
     BloodVkWindow *w = (BloodVkWindow *)(uintptr_t)win_h;
     if (!w) return 0;
     return (int32_t)w->wsi;
+}
+
+int32_t blood_vk_window_present_mode(uint64_t win_h) {
+    const BloodVkWindow *w = (const BloodVkWindow *)(uintptr_t)win_h;
+    return w ? (int32_t)w->present_mode : -1;
 }
 
 int32_t blood_vk_window_present_texture(uint64_t dev_h, uint64_t win_h, uint64_t tex_h) {
@@ -8561,19 +8673,18 @@ int32_t blood_vk_window_present_texture(uint64_t dev_h, uint64_t win_h, uint64_t
         return map_vk_result(dev, vr, BLOOD_VK_ERR_SUBMIT_FAILED);
     }
 
-    VkCommandBufferAllocateInfo cb_ai = {
-        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-        .commandPool = w->present_pool,
-        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-        .commandBufferCount = 1u,
-    };
-    VkCommandBuffer cb = VK_NULL_HANDLE;
-    dev->vk.AllocateCommandBuffers(dev->device, &cb_ai, &cb);
+    // The timeline wait at the end of this call retires the previous use.
+    VkCommandBuffer cb = w->present_cmd;
     VkCommandBufferBeginInfo bi = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
     };
-    dev->vk.BeginCommandBuffer(cb, &bi);
+    vr = dev->vk.ResetCommandPool(dev->device, w->present_pool, 0u);
+    if (vr == VK_SUCCESS) vr = dev->vk.BeginCommandBuffer(cb, &bi);
+    if (vr != VK_SUCCESS) {
+        pthread_mutex_unlock(&dev->mu);
+        return map_vk_result(dev, vr, BLOOD_VK_ERR_SUBMIT_FAILED);
+    }
 
     vk_transition_texture(dev, cb, src,
         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -8630,7 +8741,11 @@ int32_t blood_vk_window_present_texture(uint64_t dev_h, uint64_t win_h, uint64_t
         .pImageMemoryBarriers = &to_present,
     };
     dev->vk.CmdPipelineBarrier2(cb, &dep2);
-    dev->vk.EndCommandBuffer(cb);
+    vr = dev->vk.EndCommandBuffer(cb);
+    if (vr != VK_SUCCESS) {
+        pthread_mutex_unlock(&dev->mu);
+        return map_vk_result(dev, vr, BLOOD_VK_ERR_SUBMIT_FAILED);
+    }
 
     uint64_t wait_tl = dev->next_timeline_value;
     uint64_t sig_tl = ++dev->next_timeline_value;
@@ -8692,9 +8807,9 @@ int32_t blood_vk_window_present_texture(uint64_t dev_h, uint64_t win_h, uint64_t
             .pSemaphores = &dev->timeline_sem,
             .pValues = &sig_tl,
         };
-        dev->vk.WaitSemaphores(dev->device, &wi, UINT64_MAX);
+        VkResult waited = dev->vk.WaitSemaphores(dev->device, &wi, UINT64_MAX);
+        if (waited != VK_SUCCESS) vr = waited;
     }
-    dev->vk.FreeCommandBuffers(dev->device, w->present_pool, 1u, &cb);
     if (vr == VK_ERROR_OUT_OF_DATE_KHR || vr == VK_SUBOPTIMAL_KHR) {
         uint32_t rw = (w->wl_cfg_width > 0u) ? w->wl_cfg_width : w->extent.width;
         uint32_t rh = (w->wl_cfg_height > 0u) ? w->wl_cfg_height : w->extent.height;

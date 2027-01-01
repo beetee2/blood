@@ -48,6 +48,8 @@ provide {
 
 ## Headless PNG Capture & Live Windows
 
+Windows use FIFO by default. Set `Config.uncapped_present` to `true` to request immediate presentation, which can tear. If it is unavailable, the runtime prefers mailbox and falls back to FIFO. The runtime checks surface support on swapchain creation and recreation. Read the selected mode with `Control.window_present_mode(win)`.
+
 - **Headless PNG capture:** `gpu.vulkan.encode_texture_png(tex)` encodes an RGBA8/BGRA8 texture (`TEX_COPY_SRC`) via `pkg/image`; `gpu.vulkan.save_texture_png(tex, path)` writes it directly to disk.
 - **Live window presentation:** `Control.create_window(title, width, height)` (auto-selecting native Wayland via `libwayland-client.so.0` + `xdg-shell` when `WAYLAND_DISPLAY` is set, with XCB fallback), `window_wsi_kind(win)` (`"wayland"` or `"xcb"`), `poll_window(win)` (returns `false` on close or `Escape`), `present_texture(win, tex)` (blits onto the swapchain and presents), and `destroy_window(move win)`.
 

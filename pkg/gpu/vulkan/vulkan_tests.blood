@@ -774,9 +774,9 @@ test "Vulkan 1.3 Mesa llvmpipe CommandTape replay, 4-worker MT secondary CBs, an
     }
 }
 
-test "Vulkan 1.3 live Linux WSI presentation (native Wayland default and XCB via BLOOD_GPU_WSI)" {
-    let cfg = Config { enable_validation: true, prefer_software: false, enable_fault_buffer: false }
-    provide { std.sys.Host, Sys, Gpu.Vulkan(cfg) } {
+priv fn check_live_window(uncapped: bool) needs { std.r#test.Asserts, std.sys.Env, Sys } fails { gpu.Error } {
+    let cfg = Config { enable_validation: true, prefer_software: false, enable_fault_buffer: false, uncapped_present: uncapped }
+    provide { Gpu.Vulkan(cfg) } {
         let wl = std.sys.Env.var("WAYLAND_DISPLAY") ?? ""
         let x11 = std.sys.Env.var("DISPLAY") ?? ""
         if wl.is_empty() && x11.is_empty() {
@@ -816,11 +816,22 @@ test "Vulkan 1.3 live Linux WSI presentation (native Wayland default and XCB via
         let fence = gpu.Gpu.submit(move cmd, [])?
         gpu.Gpu.wait_fence(fence)?
 
-        let _ = Control.poll_window(win)
-        Control.present_texture(win, tex)?
-        let _ = Control.poll_window(win)
+        // Exercise command buffer reuse and semaphore recycling after each blit.
+        for _frame in 0u32..8u32 {
+            let _ = Control.poll_window(win)
+            Control.present_texture(win, tex)?
+            let mode = Control.window_present_mode(win)
+            assert mode == "fifo" || (uncapped && (mode == "immediate" || mode == "mailbox"))
+        }
 
         assert Control.validation_errors() == 0u64
         assert Control.validation_warnings() == 0u64
+    }
+}
+
+test "Vulkan 1.3 live Linux WSI presentation (native Wayland default and XCB via BLOOD_GPU_WSI)" {
+    provide { std.sys.Host, Sys } {
+        check_live_window(false)?
+        check_live_window(true)?
     }
 }

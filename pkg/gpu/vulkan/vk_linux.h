@@ -523,6 +523,8 @@ typedef struct BloodVkWindowInput {
     uint32_t buttons;
     uint32_t keys_held;
     uint32_t keys_pressed;
+    uint32_t focused;
+    uint32_t fullscreen;
 } BloodVkWindowInput;
 
 // --- Live Linux Window Presentation (lazy dlopen libxcb.so.1 / libwayland-client.so.0) ---
@@ -532,16 +534,21 @@ int32_t blood_vk_window_create(
     size_t title_len,
     uint32_t width,
     uint32_t height,
+    uint32_t uncapped,
     uint64_t *out_win
 );
 // Returns 1 while open, 0 when closed or Escape pressed.
 int32_t blood_vk_window_poll(uint64_t win);
 // Reads accumulated mouse drag/scroll, held movement keys, edge-triggered hotkeys, and live dimensions.
 int32_t blood_vk_window_poll_input(uint64_t win, BloodVkWindowInput *out_input);
+// Returns 1 when queued on Wayland. The compositor confirms via a subsequent input snapshot.
+int32_t blood_vk_window_request_fullscreen(uint64_t win, uint32_t enabled);
 // Updates the live Wayland or XCB window title string.
 void    blood_vk_window_set_title(uint64_t win, const uint8_t *title, size_t title_len);
 // Returns 2 for native Wayland (`VK_KHR_wayland_surface`), 1 for XCB (`VK_KHR_xcb_surface`), 0 if invalid.
 int32_t blood_vk_window_wsi_kind(uint64_t win);
+// Current VkPresentModeKHR, or -1 for an invalid window.
+int32_t blood_vk_window_present_mode(uint64_t win);
 int32_t blood_vk_window_present_texture(uint64_t dev, uint64_t win, uint64_t tex_handle);
 void    blood_vk_window_destroy(uint64_t dev, uint64_t win);
 
