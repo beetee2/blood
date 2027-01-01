@@ -1572,8 +1572,148 @@ fn qv2_artifacts(
             }
         }
         if prefetched.len() == 0 { prefetched = Map.new() }
-        let .Build { out, dev, emit_ir, emit_header, rt_prefix, .. } = env.cmd else { fail HostRefusal { text: "expected a build request" } }
+        let .Build { out, dev, emit_ir, emit_spirv, emit_header, rt_prefix, .. } = env.cmd else { fail HostRefusal { text: "expected a build request" } }
         product.warnings = []
+        if emit_spirv {
+            prefetched = Map.new()
+            blood.drive_core.advance_span(mut prof, mut phase, .Close)
+            let prog = try { cs.closed_with_link(root.product, link)? } catch {
+                why => fail HostRefusal { text: "${root.name}: ${qv2_query_fault_text(why)}" }
+            }
+            blood.drive_core.advance_span(mut prof, mut phase, .Emit)
+            let entry_id: blood.Hash = match prog.entry {
+                blood.query.BundleEntry.Exports { exports } if exports.len() > 0u64 => {
+                    let ui = prog.unit_by_id.lookup(exports[0].unit_id) ?? fail HostRefusal { text: "missing shader entry unit in closed bundle for `${root.name}`" }
+                    prog.units[ui].unit.id
+                }
+                blood.query.BundleEntry.Main { entry_unit, .. } if entry_unit < prog.units.len() => prog.units[entry_unit].unit.id
+                _ => fail HostRefusal { text: "no shader entry point in closed bundle for `${root.name}`" }
+            }
+            let lus: Vec<blood.link.LinkUnit> = [u.unit.clone() for u in prog.units]
+            // `EntryAbi.Library` requires canonical hash order (`library_canonical`).
+            lus.sort_by(|x: blood.link.LinkUnit, y: blood.link.LinkUnit| -> Ordering {
+                if blood.hash_before(x.id, y.id) { Ordering.Less }
+                else if x.id.eq(y.id) { Ordering.Equal }
+                else { Ordering.Greater }
+            })
+            let consts: Vec<blood.Baked> = [c.baked.clone() for c in prog.consts]
+            let rt: Vec<blood.link.RtBinding> = [blood.link.RtBinding { name: r.name.clone(), id: prog.units[r.unit_index].content } for r in prog.runtime]
+            let linked = try {
+                blood.link.link_bir_named(lus, prog.sigs, consts, [], rt, prog.target, .Library, .Some(entry_id), .AllowWithProof, .Refuse, .Require, prog.nominal_keys)?
+            } catch {
+                compiler.InvalidBir { rule } => fail HostRefusal { text: "failed to link shader BIR for `${root.name}`: invalid BIR rule ${compiler.rule_code(rule)}" }
+                std.Malformed { at } => fail HostRefusal { text: "failed to link shader BIR for `${root.name}`: malformed at ${at}" }
+                compiler.BodyGap { reason } => fail HostRefusal { text: "failed to link shader BIR for `${root.name}`: body gap: ${reason}" }
+                blood.link.RtMissing { names, .. } => fail HostRefusal { text: "failed to link shader BIR for `${root.name}`: missing runtime: ${std.text.join(names, ", ")}" }
+                blood.Unsupported { rule, .. } => fail HostRefusal { text: "failed to link shader BIR for `${root.name}`: unsupported rule ${rule}" }
+            }
+            let spv_stage = match env.shape.shader_stage {
+                Option.Some(blood.ShaderStage.Vertex) => compiler.spirv.Stage.Vertex
+                Option.Some(blood.ShaderStage.Fragment) => compiler.spirv.Stage.Fragment
+                Option.Some(blood.ShaderStage.Compute { x, y, z }) => compiler.spirv.Stage.Compute { x, y, z }
+                Option.Some(blood.ShaderStage.Task { x, y, z }) => compiler.spirv.Stage.Task { x, y, z }
+                Option.Some(blood.ShaderStage.Mesh { x, y, z, max_verts, max_prims }) => compiler.spirv.Stage.Mesh { x, y, z, max_verts, max_prims }
+                Option.None => fail HostRefusal { text: "missing shader stage metadata for `${root.name}`" }
+            }
+            let spec_const_ids = Map.new<u32, u32>()
+            for cdef in linked.wire.module.consts {
+                let d_idx = cdef.def.to_u64()
+                if d_idx >= linked.row_hashes.len() { continue }
+                let ch = linked.row_hashes[d_idx]
+                let .Some(srow) = prog.def_rows.lookup(ch) else { continue }
+                let srow_u = srow.to_u64()
+                if srow_u >= prog.sigs.lineages.len() { continue }
+                if prog.sigs.lineages[srow_u] is blood.DefSubject.Definition { hi, lo } {
+                    let cid = blood_core.DefId { hi, lo }
+                    if shader_const_spec_id(mut cs, cid) is .Some(sid) {
+                        spec_const_ids.insert(cdef.def, sid)
+                    }
+                }
+            }
+            release_session_for_emit(mut cs, mut link)
+            let opts = compiler.spirv.ShaderCompileOptions {
+                entry_name: "main",
+                stage: spv_stage,
+                param_bindings: env.shape.shader_param_bindings.clone(),
+                ret_field_bindings: env.shape.shader_ret_bindings.clone(),
+                instrument_faults: dev,
+                shader_id: 1u32,
+                source_file: env.shape.shader_file.clone(),
+                spec_const_ids,
+            }
+            let trace_spec = blood.drive_core.env_text("BLOOD_SPIRV_TRACE").trim()
+            let trace_json: Option<str> = Option.None
+            let spv_t0 = std.rt.monotonic_ns()
+            let compiled = if trace_spec == "" {
+                match compiler.spirv.compile_shader_from_bir(linked.wire.module, linked.wire.module.entry, opts) {
+                    Result.Ok(c) => c
+                    Result.Err(errs) => fail HostRefusal { text: "SPIR-V compilation failed for `${root.name}`:\n${std.text.join(errs, "\n")}" }
+                }
+            } else {
+                let spv_ir = match compiler.spirv.lower_bir_to_spirv_ssa(linked.wire.module, linked.wire.module.entry, opts) {
+                    Result.Ok(s) => s
+                    Result.Err(errs) => fail HostRefusal { text: "SPIR-V lowering failed for `${root.name}`:\n${std.text.join(errs, "\n")}" }
+                }
+                let coords: Vec<u32> = []
+                let colon_at: Option<u64> = for ci in 0u64..trace_spec.len() {
+                    if trace_spec.byte(ci) == ':' { break Option.Some(ci) }
+                } else { Option.None }
+                let (mode_str, rest_str) = match colon_at {
+                    Option.Some(pos) => (trace_spec[0u64..pos].clone(), trace_spec[pos + 1u64..trace_spec.len()].clone())
+                    Option.None => (trace_spec.clone(), "")
+                }
+                let cur_num: u32 = 0u32
+                let has_dig = false
+                for ri in 0u64..rest_str.len() {
+                    let ch = rest_str.byte(ri)
+                    if ch >= '0' && ch <= '9' {
+                        cur_num = cur_num * 10u32 + (ch - '0').to_u32()
+                        has_dig = true
+                    } else if has_dig {
+                        coords.push(cur_num)
+                        cur_num = 0u32
+                        has_dig = false
+                    }
+                }
+                if has_dig { coords.push(cur_num) }
+                let c0 = if coords.len() > 0u64 { coords[0] } else { 0u32 }
+                let c1 = if coords.len() > 1u64 { coords[1] } else { 0u32 }
+                let c2 = if coords.len() > 2u64 { coords[2] } else { 0u32 }
+                let c3 = if coords.len() > 3u64 { coords[3] } else { 0u32 }
+                if mode_str == "pixel" {
+                    let w = if coords.len() > 2u64 && c2 > 0u32 { c2 } else { 64u32 }
+                    let h = if coords.len() > 3u64 && c3 > 0u32 { c3 } else { 64u32 }
+                    let tr = compiler.spirv.trace_pixel(spv_ir, "main", c0, c1, w, h, []) catch {
+                        compiler.spirv.ShaderError { message } => fail HostRefusal { text: "SPIR-V pixel trace failed for `${root.name}`: ${message}" }
+                    }
+                    trace_json = Option.Some(tr.to_json())
+                } else if mode_str == "workgroup" {
+                    let tr = compiler.spirv.trace_workgroup(spv_ir, "main", c0, c1, c2, [], Map.new<u64, Vec<u8>>()) catch {
+                        compiler.spirv.ShaderError { message } => fail HostRefusal { text: "SPIR-V workgroup trace failed for `${root.name}`: ${message}" }
+                    }
+                    trace_json = Option.Some(tr.to_json())
+                } else {
+                    fail HostRefusal { text: "unknown BLOOD_SPIRV_TRACE mode `${mode_str}` (expected `pixel:X,Y[,W,H]` or `workgroup:X,Y,Z`)" }
+                }
+                match compiler.spirv.compile_spirv_module(spv_ir, opts.instrument_faults, opts.shader_id) {
+                    Result.Ok(c) => c
+                    Result.Err(errs) => fail HostRefusal { text: "SPIR-V encoding failed for `${root.name}`:\n${std.text.join(errs, "\n")}" }
+                }
+            }
+            let spv_us = (std.rt.monotonic_ns() - spv_t0) / 1000u64
+            try {
+                // Most body edits leave both sidecars unchanged. Publish the module last.
+                spirv_restore_file(mut disk, "${out}.access.json", std.bytes.of_str(compiled.access_json))?
+                spirv_restore_file(mut disk, "${out}.faults.json", std.bytes.of_str(compiled.fault_sites_json))?
+                if trace_json is Option.Some(tj) {
+                    spirv_restore_file(mut disk, "${out}.trace.json", std.bytes.of_str(tj))?
+                }
+                spirv_restore_file(mut disk, out, compiled.spv_bytes)?
+            } catch {
+                blood.drive_core.IoFailed { path, code } => fail HostRefusal { text: "cannot write SPIR-V artifact: ${blood.drive_core.io_code_text(path, code)}" }
+            }
+            return .Built { text: "spirv ${out} (${compiled.spv_bytes.len()} bytes, push ${compiled.access_summary.push_size} B, ${compiled.fault_sites.sites.len()} fault sites, bir->spv ${spv_us} us)" }
+        }
         if native_simulation_warning(link, env.request) is .Some(warning) { product.warnings.push(warning) }
         // Bankless IR export writes every shard and its bootstrap files without compiling objects.
         if emit_ir {

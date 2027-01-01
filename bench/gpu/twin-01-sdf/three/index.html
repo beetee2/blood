@@ -1,0 +1,323 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>twin-01-sdf — Three.js WebGPU + TSL Reference Twin</title>
+  <link rel="icon" href="data:,">
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #000;
+    }
+    canvas {
+      display: block;
+      width: 1920px;
+      height: 1080px;
+    }
+  </style>
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "/vendor/three/build/three.webgpu.js",
+      "three/webgpu": "/vendor/three/build/three.webgpu.js",
+      "three/tsl": "/vendor/three/build/three.tsl.js"
+    }
+  }
+  </script>
+</head>
+<body>
+  <script type="module">
+    import * as THREE from 'three/webgpu';
+    import {
+      Fn,
+      If,
+      Loop,
+      Break,
+      float,
+      vec2,
+      vec3,
+      vec4,
+      uniform,
+      screenCoordinate,
+      screenSize,
+      sin,
+      cos,
+      exp,
+      pow,
+      floor,
+      clamp,
+      min,
+      max,
+      mix,
+      dot,
+      cross,
+      length,
+      normalize,
+      select,
+    } from 'three/tsl';
+
+    const WIDTH = 1920;
+    const HEIGHT = 1080;
+
+    const params = new URLSearchParams(window.location.search);
+    const hasTimeParam = params.has('time');
+    const isStaticParam = params.get('static') === '1' || params.get('static') === 'true';
+    const hasStaticGlobal = typeof window.__STATIC_TIME__ === 'number';
+    const fixedTime = hasTimeParam
+      ? Number(params.get('time'))
+      : hasStaticGlobal
+        ? window.__STATIC_TIME__
+        : isStaticParam
+          ? 0.0
+          : null;
+
+    const uTime = uniform(fixedTime !== null ? fixedTime : 0.0);
+
+    // Smooth polynomial minimum matching locked specification
+    const smin = Fn(([a, b, k]) => {
+      const h = clamp(float(0.5).add(b.sub(a).mul(0.5).div(k)), 0.0, 1.0);
+      return mix(b, a, h).sub(k.mul(h).mul(float(1.0).sub(h)));
+    });
+
+    // Returns vec2(d_obj, d_plane)
+    const sdfParts = Fn(([p, t]) => {
+      const ang = t.mul(0.7);
+
+      const c1 = vec3(0.0, float(0.85).add(sin(t.mul(1.4)).mul(0.12)), 0.0);
+      const dSphere1 = length(p.sub(c1)).sub(0.75);
+
+      const c2 = vec3(
+        cos(ang).mul(1.15),
+        float(0.85).add(sin(ang.mul(1.5)).mul(0.25)),
+        sin(ang).mul(1.15)
+      );
+      const dSphere2 = length(p.sub(c2)).sub(0.38);
+
+      const q = p.sub(vec3(0.0, 0.85, 0.0));
+      const ca = float(0.85252452);
+      const sa = float(0.52268723);
+      const qr = vec3(
+        q.x,
+        ca.mul(q.y).sub(sa.mul(q.z)),
+        sa.mul(q.y).add(ca.mul(q.z))
+      );
+      const dTorus = length(vec2(length(vec2(qr.x, qr.z)).sub(1.05), qr.y)).sub(0.18);
+
+      const dObj = smin(smin(dSphere1, dTorus, float(0.35)), dSphere2, float(0.30));
+      const dPlane = p.y;
+      return vec2(dObj, dPlane);
+    });
+
+    const sdfScene = Fn(([p, t]) => {
+      const parts = sdfParts(p, t);
+      return min(parts.x, parts.y);
+    });
+
+    // Tetrahedral gradient normal (eps = 0.0005)
+    const calcNormal = Fn(([p, t]) => {
+      const eps = float(0.0005);
+      const k1 = vec3( 1.0, -1.0, -1.0);
+      const k2 = vec3(-1.0, -1.0,  1.0);
+      const k3 = vec3(-1.0,  1.0, -1.0);
+      const k4 = vec3( 1.0,  1.0,  1.0);
+      const e1 = k1.mul(eps);
+      const e2 = k2.mul(eps);
+      const e3 = k3.mul(eps);
+      const e4 = k4.mul(eps);
+      const grad = e1.mul(sdfScene(p.add(e1), t))
+        .add(e2.mul(sdfScene(p.add(e2), t)))
+        .add(e3.mul(sdfScene(p.add(e3), t)))
+        .add(e4.mul(sdfScene(p.add(e4), t)));
+      return normalize(grad);
+    });
+
+    // Soft shadows: 32 steps from p + n * 0.01 along lightDir
+    const calcSoftShadow = Fn(([origin, lightDir, t]) => {
+      const res = float(1.0).toVar();
+      const ts = float(0.02).toVar();
+      Loop(32, () => {
+        If(ts.greaterThanEqual(12.0), () => {
+          Break();
+        });
+        const d = sdfScene(origin.add(lightDir.mul(ts)), t);
+        res.assign(min(res, clamp(d.mul(10.0).div(ts), 0.0, 1.0)));
+        ts.addAssign(clamp(d, 0.02, 0.35));
+      });
+      return res;
+    });
+
+    // Ambient occlusion: 5 steps i = 1..5
+    const calcAO = Fn(([p, n, t]) => {
+      const occ = float(0.0).toVar();
+      const sca = float(1.0).toVar();
+      Loop({ start: 1, end: 6 }, ({ i }) => {
+        const h = float(i).mul(0.08);
+        const d = sdfScene(p.add(n.mul(h)), t);
+        occ.addAssign(h.sub(d).mul(sca));
+        sca.mulAssign(0.5);
+      });
+      return clamp(float(1.0).sub(occ.mul(0.85)), 0.15, 1.0);
+    });
+
+    // Exact IEC 61966-2-1 sRGB encode per channel
+    const srgbChannel = Fn(([cIn]) => {
+      const c = clamp(cIn, 0.0, 1.0);
+      const low = c.mul(12.92);
+      const high = pow(max(c, float(0.0031308)), float(1.0 / 2.4)).mul(1.055).sub(0.055);
+      return select(c.lessThanEqual(0.0031308), low, high);
+    });
+
+    const renderScene = Fn(() => {
+      // Exact locked pixel coordinates:
+      // u = (2.0 * (px + 0.5) / 1920.0) - 1.0
+      // v = 1.0 - (2.0 * (py + 0.5) / 1080.0)
+      const u = screenCoordinate.x.mul(2.0).div(screenSize.x).sub(1.0);
+      const v = float(1.0).sub(screenCoordinate.y.mul(2.0).div(screenSize.y));
+      const aspect = screenSize.x.div(screenSize.y);
+
+      const ro = vec3(0.0, 1.35, 4.2);
+      const target = vec3(0.0, 0.75, 0.0);
+      const fwd = normalize(target.sub(ro));
+      const right = normalize(cross(fwd, vec3(0.0, 1.0, 0.0)));
+      const up = cross(right, fwd);
+      const focal = float(1.8);
+      const rd = normalize(right.mul(u.mul(aspect)).add(up.mul(v)).add(fwd.mul(focal)));
+
+      const skyCol = mix(
+        vec3(0.32, 0.42, 0.58),
+        vec3(0.06, 0.10, 0.22),
+        clamp(rd.y.mul(0.9).add(0.1), 0.0, 1.0)
+      );
+
+      // Raymarch: 96 steps, t = 0.0, t_max = 30.0, hit_eps = 0.001
+      const t = float(0.0).toVar();
+      const hit = float(0.0).toVar();
+      Loop(96, () => {
+        const p = ro.add(rd.mul(t));
+        const d = sdfScene(p, uTime);
+        If(d.lessThan(0.001), () => {
+          hit.assign(1.0);
+          Break();
+        });
+        t.addAssign(d);
+        If(t.greaterThan(30.0), () => {
+          Break();
+        });
+      });
+
+      const col = skyCol.toVar();
+
+      If(hit.greaterThan(0.5), () => {
+        const p = ro.add(rd.mul(t));
+        const n = calcNormal(p, uTime);
+        const lightDir = normalize(vec3(0.65, 0.80, 0.55));
+        const shadow = calcSoftShadow(p.add(n.mul(0.01)), lightDir, uTime);
+        const ao = calcAO(p, n, uTime);
+
+        const parts = sdfParts(p, uTime);
+        const dObj = parts.x;
+        const dPlane = parts.y;
+
+        // GLSL floored mod(floor(p.x * 1.5) + floor(p.z * 1.5), 2.0)
+        const cellSum = floor(p.x.mul(1.5)).add(floor(p.z.mul(1.5)));
+        const checker = cellSum.sub(floor(cellSum.mul(0.5)).mul(2.0));
+        const groundAlbedo = select(
+          checker.lessThan(0.5),
+          vec3(0.14, 0.16, 0.19),
+          vec3(0.34, 0.37, 0.42)
+        );
+        const objAlbedo = mix(
+          vec3(0.72, 0.32, 0.18),
+          vec3(0.18, 0.48, 0.72),
+          clamp(p.y.mul(0.5), 0.0, 1.0)
+        );
+        const albedo = select(dPlane.lessThan(dObj), groundAlbedo, objAlbedo);
+
+        const ndotl = max(dot(n, lightDir), 0.0);
+        const halfV = normalize(lightDir.sub(rd));
+        const spec = pow(max(dot(n, halfV), 0.0), 48.0).mul(0.35).mul(shadow);
+        const skyAmb = mix(
+          vec3(0.08, 0.09, 0.12),
+          vec3(0.18, 0.24, 0.36),
+          clamp(n.y.mul(0.5).add(0.5), 0.0, 1.0)
+        );
+
+        const lit = albedo.mul(
+          skyAmb.mul(ao).add(vec3(1.15, 1.08, 0.96).mul(ndotl).mul(shadow))
+        ).add(vec3(1.0, 0.96, 0.90).mul(spec));
+
+        const fog = float(1.0).sub(exp(t.mul(t).mul(-0.0045)));
+        col.assign(mix(lit, skyCol, fog));
+      });
+
+      // Reinhard tone map
+      const mapped = col.div(col.add(vec3(1.0, 1.0, 1.0)));
+
+      // Exact IEC 61966-2-1 sRGB encode
+      const srgb = vec3(
+        srgbChannel(mapped.x),
+        srgbChannel(mapped.y),
+        srgbChannel(mapped.z)
+      );
+
+      return vec4(srgb, 1.0);
+    });
+
+    async function init() {
+      const renderer = new THREE.WebGPURenderer({ antialias: false });
+      renderer.setPixelRatio(1);
+      renderer.setSize(WIDTH, HEIGHT, false);
+      renderer.toneMapping = THREE.NoToneMapping;
+      renderer.outputColorSpace = THREE.LinearSRGBColorSpace;
+      document.body.appendChild(renderer.domElement);
+
+      await renderer.init();
+
+      const scene = new THREE.Scene();
+      const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+
+      const material = new THREE.MeshBasicNodeMaterial();
+      material.colorNode = renderScene();
+      material.depthTest = false;
+      material.depthWrite = false;
+
+      const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), material);
+      quad.name = 'FullscreenSDFQuad';
+      quad.frustumCulled = false;
+      scene.add(quad);
+
+      window.renderer = renderer;
+      window.scene = scene;
+      window.camera = camera;
+      window.uTime = uTime;
+      window.__BACKEND__ = renderer.backend?.constructor?.name ?? 'unknown';
+      console.log('twin-01-sdf backend:', window.__BACKEND__, 'isWebGPU:', Boolean(renderer.backend?.isWebGPUBackend));
+
+      const startMs = performance.now();
+
+      function renderFrame(nowMs) {
+        if (fixedTime !== null) {
+          uTime.value = fixedTime;
+        } else {
+          uTime.value = (nowMs - startMs) * 0.001;
+        }
+        renderer.render(scene, camera);
+        if (!window.__READY__) {
+          window.__READY__ = true;
+        }
+        requestAnimationFrame(renderFrame);
+      }
+
+      requestAnimationFrame(renderFrame);
+    }
+
+    init().catch((err) => {
+      console.error('twin-01-sdf init failed:', err);
+      window.__ERROR__ = String(err && err.stack ? err.stack : err);
+    });
+  </script>
+</body>
+</html>

@@ -1,0 +1,2371 @@
+/// Deterministic CPU Shader SSA tracers for single-pixel 2×2 quads (`trace_pixel`) and
+/// barrier-synchronized compute workgroups (`trace_workgroup`).
+///
+/// Steps typed `Module` SSA IR directly (zero duplicate frontend or AST semantics) and emits
+/// deterministic `schema_version: 1` JSON with source-line `DebugLoc` bindings.
+namespace compiler.spirv;
+
+/// Storage kind tagged on a traced SSA pointer value.
+@derive(Eq, Copy)
+pub enum TracePtrKind {
+    Local
+    GlobalInput
+    GlobalOutput
+    PushConstant
+    Workgroup
+    PhysicalStorageBuffer
+}
+
+/// Runtime value held by an SSA binding, local variable, or shared-memory slot during tracing.
+pub enum TraceValue {
+    Void
+    Bool { v: bool }
+    I32 { v: i32 }
+    U32 { v: u32 }
+    I64 { v: i64 }
+    U64 { v: u64 }
+    F32 { v: f32 }
+    Vec { elems: Vec<TraceValue> }
+    Struct { elems: Vec<TraceValue> }
+    Ptr { kind: TracePtrKind, base: u32, path: Vec<u32>, bda_addr: u64, pointee_ty: u32 }
+}
+
+/// One traced SSA instruction step inside a 2×2 pixel quad (`trace_pixel`).
+pub struct PixelTraceStep {
+    pub step: u32
+    pub file: str
+    pub line: u32
+    pub col: u32
+    pub op: str
+    pub id: u32
+    pub value: TraceValue
+    pub quad_lanes: Vec<TraceValue>
+}
+
+/// Result of `trace_pixel`: target pixel, enclosing 2×2 quad origin, 4-lane RGBA outputs, and step log.
+pub struct PixelTrace {
+    pub entry: str
+    pub target_pixel: [u32; 2]
+    pub quad_origin: [u32; 2]
+    pub target_lane: u32
+    pub output_color: [[f32; 4]; 4]
+    pub steps: Vec<PixelTraceStep>
+}
+
+/// One traced SSA binding step inside a single compute workgroup invocation.
+pub struct WorkgroupBindingStep {
+    pub step: u32
+    pub file: str
+    pub line: u32
+    pub col: u32
+    pub op: str
+    pub id: u32
+    pub value: TraceValue
+}
+
+/// Per-invocation binding trace recorded during one `ControlBarrier` epoch.
+pub struct WorkgroupInvocationEpoch {
+    pub local_id: [u32; 3]
+    pub global_id: [u32; 3]
+    pub bindings: Vec<WorkgroupBindingStep>
+}
+
+/// Snapshot of a named `Workgroup` shared-memory variable at the end of an epoch.
+pub struct SharedVarSnapshot {
+    pub name: str
+    pub value: TraceValue
+}
+
+/// One barrier-delimited execution epoch of a traced compute workgroup.
+pub struct WorkgroupEpoch {
+    pub epoch: u32
+    pub barrier_line: u32
+    pub shared_snapshot: Vec<SharedVarSnapshot>
+    pub invocations: Vec<WorkgroupInvocationEpoch>
+}
+
+/// Result of `trace_workgroup`: workgroup coordinates, local size, per-epoch barrier snapshots,
+/// and final BDA storage memory state.
+pub struct WorkgroupTrace {
+    pub entry: str
+    pub workgroup: [u32; 3]
+    pub local_size: [u32; 3]
+    pub epochs: Vec<WorkgroupEpoch>
+    pub final_storage_mem: Map<u64, Vec<u8>>
+}
+
+// ---------------------------------------------------------------------------
+// JSON serialization (`schema_version: 1`)
+// ---------------------------------------------------------------------------
+
+priv fn json_push_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_str(std.json.encode<str>(s))
+}
+
+priv fn json_push_f32(mut b: std.bytes.Bytes, x: f32) {
+    if x.is_nan() {
+        b.push_str("\"NaN\"")
+    } else if x.is_infinite() {
+        b.push_str(if x > 0.0f32 { "\"Infinity\"" } else { "\"-Infinity\"" })
+    } else {
+        b.push_str(std.json.encode<f32>(x))
+    }
+}
+
+priv fn tv_push_json(v: TraceValue, mut b: std.bytes.Bytes) {
+    match v {
+        TraceValue.Void => b.push_str("null")
+        TraceValue.Bool { v: bv } => b.push_str(if bv { "true" } else { "false" })
+        TraceValue.I32 { v: iv } => b.push_i64(iv.to_i64())
+        TraceValue.U32 { v: uv } => b.push_u64(uv.to_u64())
+        TraceValue.I64 { v: iv } => b.push_i64(iv)
+        TraceValue.U64 { v: uv } => b.push_u64(uv)
+        TraceValue.F32 { v: fv } => json_push_f32(mut b, fv)
+        TraceValue.Vec { elems } | TraceValue.Struct { elems } => {
+            b.push_str("[")
+            for i in 0u64..elems.len() {
+                if i > 0u64 { b.push_str(",") }
+                tv_push_json(elems[i], mut b)
+            }
+            b.push_str("]")
+        }
+        TraceValue.Ptr { bda_addr, .. } => {
+            b.push_str("{\"ptr\":")
+            b.push_u64(bda_addr)
+            b.push_str("}")
+        }
+    }
+}
+
+/// Serialize a `PixelTrace` into deterministic `schema_version: 1` JSON.
+pub fn PixelTrace.to_json(t: PixelTrace) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"schema_version\":1,\"mode\":\"pixel_quad\",\"entry\":")
+    json_push_str(mut b, t.entry)
+    b.push_str(",\"target_pixel\":[")
+    b.push_u64(t.target_pixel[0].to_u64())
+    b.push_str(",")
+    b.push_u64(t.target_pixel[1].to_u64())
+    b.push_str("],\"quad_origin\":[")
+    b.push_u64(t.quad_origin[0].to_u64())
+    b.push_str(",")
+    b.push_u64(t.quad_origin[1].to_u64())
+    b.push_str("],\"target_lane\":")
+    b.push_u64(t.target_lane.to_u64())
+    b.push_str(",\"output_color\":[")
+    for lane in 0u64..4u64 {
+        if lane > 0u64 { b.push_str(",") }
+        b.push_str("[")
+        for c in 0u64..4u64 {
+            if c > 0u64 { b.push_str(",") }
+            json_push_f32(mut b, t.output_color[lane][c])
+        }
+        b.push_str("]")
+    }
+    b.push_str("],\"steps\":[")
+    for i in 0u64..t.steps.len() {
+        if i > 0u64 { b.push_str(",") }
+        let s = t.steps[i]
+        b.push_str("{\"step\":")
+        b.push_u64(s.step.to_u64())
+        b.push_str(",\"file\":")
+        json_push_str(mut b, s.file)
+        b.push_str(",\"line\":")
+        b.push_u64(s.line.to_u64())
+        b.push_str(",\"col\":")
+        b.push_u64(s.col.to_u64())
+        b.push_str(",\"op\":")
+        json_push_str(mut b, s.op)
+        b.push_str(",\"id\":")
+        b.push_u64(s.id.to_u64())
+        b.push_str(",\"value\":")
+        tv_push_json(s.value, mut b)
+        b.push_str(",\"quad_lanes\":[")
+        for li in 0u64..s.quad_lanes.len() {
+            if li > 0u64 { b.push_str(",") }
+            tv_push_json(s.quad_lanes[li], mut b)
+        }
+        b.push_str("]}")
+    }
+    b.push_str("]}")
+    try { b.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+/// Serialize a `WorkgroupTrace` into deterministic `schema_version: 1` JSON.
+pub fn WorkgroupTrace.to_json(t: WorkgroupTrace) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"schema_version\":1,\"mode\":\"workgroup\",\"entry\":")
+    json_push_str(mut b, t.entry)
+    b.push_str(",\"workgroup\":[")
+    b.push_u64(t.workgroup[0].to_u64())
+    b.push_str(",")
+    b.push_u64(t.workgroup[1].to_u64())
+    b.push_str(",")
+    b.push_u64(t.workgroup[2].to_u64())
+    b.push_str("],\"local_size\":[")
+    b.push_u64(t.local_size[0].to_u64())
+    b.push_str(",")
+    b.push_u64(t.local_size[1].to_u64())
+    b.push_str(",")
+    b.push_u64(t.local_size[2].to_u64())
+    b.push_str("],\"epochs\":[")
+    for ei in 0u64..t.epochs.len() {
+        if ei > 0u64 { b.push_str(",") }
+        let ep = t.epochs[ei]
+        b.push_str("{\"epoch\":")
+        b.push_u64(ep.epoch.to_u64())
+        b.push_str(",\"barrier_line\":")
+        b.push_u64(ep.barrier_line.to_u64())
+        b.push_str(",\"shared_snapshot\":{")
+        for si in 0u64..ep.shared_snapshot.len() {
+            if si > 0u64 { b.push_str(",") }
+            json_push_str(mut b, ep.shared_snapshot[si].name)
+            b.push_str(":")
+            tv_push_json(ep.shared_snapshot[si].value, mut b)
+        }
+        b.push_str("},\"invocations\":[")
+        for ii in 0u64..ep.invocations.len() {
+            if ii > 0u64 { b.push_str(",") }
+            let inv = ep.invocations[ii]
+            b.push_str("{\"local_id\":[")
+            b.push_u64(inv.local_id[0].to_u64())
+            b.push_str(",")
+            b.push_u64(inv.local_id[1].to_u64())
+            b.push_str(",")
+            b.push_u64(inv.local_id[2].to_u64())
+            b.push_str("],\"global_id\":[")
+            b.push_u64(inv.global_id[0].to_u64())
+            b.push_str(",")
+            b.push_u64(inv.global_id[1].to_u64())
+            b.push_str(",")
+            b.push_u64(inv.global_id[2].to_u64())
+            b.push_str("],\"bindings\":[")
+            for bi in 0u64..inv.bindings.len() {
+                if bi > 0u64 { b.push_str(",") }
+                let bs = inv.bindings[bi]
+                b.push_str("{\"step\":")
+                b.push_u64(bs.step.to_u64())
+                b.push_str(",\"file\":")
+                json_push_str(mut b, bs.file)
+                b.push_str(",\"line\":")
+                b.push_u64(bs.line.to_u64())
+                b.push_str(",\"col\":")
+                b.push_u64(bs.col.to_u64())
+                b.push_str(",\"op\":")
+                json_push_str(mut b, bs.op)
+                b.push_str(",\"id\":")
+                b.push_u64(bs.id.to_u64())
+                b.push_str(",\"value\":")
+                tv_push_json(bs.value, mut b)
+                b.push_str("}")
+            }
+            b.push_str("]}")
+        }
+        b.push_str("]}")
+    }
+    b.push_str("]}")
+    try { b.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+// ---------------------------------------------------------------------------
+// TraceValue constructors, coercions, and byte memory helpers
+// ---------------------------------------------------------------------------
+
+priv fn tv_default(m: Module, ty: u32) -> TraceValue {
+    if ty.to_u64() >= m.types.len() { return TraceValue.Void }
+    match m.types[ty.to_u64()] {
+        Type.Void => TraceValue.Void
+        Type.Bool => TraceValue.Bool { v: false }
+        Type.I32 => TraceValue.I32 { v: 0i32 }
+        Type.U32 => TraceValue.U32 { v: 0u32 }
+        Type.I64 => TraceValue.I64 { v: 0i64 }
+        Type.U64 => TraceValue.U64 { v: 0u64 }
+        Type.F16 | Type.F32 => TraceValue.F32 { v: 0.0f32 }
+        Type.Vec { elem, lanes } => {
+            let elems: Vec<TraceValue> = Vec.with_capacity(lanes.to_u64())
+            for _ in 0u32..lanes { elems.push(tv_default(m, elem)) }
+            TraceValue.Vec { elems }
+        }
+        Type.Mat { col_ty, cols } => {
+            let elems: Vec<TraceValue> = Vec.with_capacity(cols.to_u64())
+            for _ in 0u32..cols { elems.push(tv_default(m, col_ty)) }
+            TraceValue.Vec { elems }
+        }
+        Type.Array { elem, len, .. } => {
+            let elems: Vec<TraceValue> = Vec.with_capacity(len.to_u64())
+            for _ in 0u32..len { elems.push(tv_default(m, elem)) }
+            TraceValue.Vec { elems }
+        }
+        Type.Struct { fields, .. } => {
+            let elems: Vec<TraceValue> = Vec.with_capacity(fields.len())
+            for f in fields { elems.push(tv_default(m, f.ty)) }
+            TraceValue.Struct { elems }
+        }
+        Type.Ptr { storage, pointee } => TraceValue.Ptr {
+            kind: storage_to_ptr_kind(storage), base: 0u32, path: [], bda_addr: 0u64, pointee_ty: pointee,
+        }
+        _ => TraceValue.Void
+    }
+}
+
+priv fn storage_to_ptr_kind(s: StorageClass) -> TracePtrKind {
+    match s {
+        StorageClass.Function | StorageClass.Private => TracePtrKind.Local
+        StorageClass.Input => TracePtrKind.GlobalInput
+        StorageClass.Output => TracePtrKind.GlobalOutput
+        StorageClass.PushConstant => TracePtrKind.PushConstant
+        StorageClass.Workgroup | StorageClass.TaskPayloadWorkgroupEXT => TracePtrKind.Workgroup
+        StorageClass.PhysicalStorageBuffer => TracePtrKind.PhysicalStorageBuffer
+        StorageClass.UniformConstant => TracePtrKind.GlobalInput
+    }
+}
+
+priv fn tv_as_bool(v: TraceValue) -> bool {
+    match v {
+        TraceValue.Bool { v: b } => b
+        TraceValue.U32 { v: u } => u != 0u32
+        TraceValue.I32 { v: i } => i != 0i32
+        TraceValue.U64 { v: u } => u != 0u64
+        TraceValue.I64 { v: i } => i != 0i64
+        TraceValue.F32 { v: f } => f != 0.0f32
+        _ => false
+    }
+}
+
+priv fn tv_as_u32(v: TraceValue) -> u32 {
+    match v {
+        TraceValue.U32 { v: u } => u
+        TraceValue.I32 { v: i } => i.to_u32()
+        TraceValue.U64 { v: u } => u.to_u32()
+        TraceValue.I64 { v: i } => i.to_u32()
+        TraceValue.F32 { v: f } => f.to_u32()
+        TraceValue.Bool { v: b } => if b { 1u32 } else { 0u32 }
+        _ => 0u32
+    }
+}
+
+priv fn tv_as_i32(v: TraceValue) -> i32 {
+    match v {
+        TraceValue.I32 { v: i } => i
+        TraceValue.U32 { v: u } => u.to_i32()
+        TraceValue.I64 { v: i } => i.to_i32()
+        TraceValue.U64 { v: u } => u.to_i32()
+        TraceValue.F32 { v: f } => f.to_i32()
+        TraceValue.Bool { v: b } => if b { 1i32 } else { 0i32 }
+        _ => 0i32
+    }
+}
+
+priv fn tv_as_u64(v: TraceValue) -> u64 {
+    match v {
+        TraceValue.U64 { v: u } => u
+        TraceValue.I64 { v: i } => i.to_u64()
+        TraceValue.U32 { v: u } => u.to_u64()
+        TraceValue.I32 { v: i } => i.to_i64().to_u64()
+        TraceValue.F32 { v: f } => f.to_u64()
+        TraceValue.Bool { v: b } => if b { 1u64 } else { 0u64 }
+        TraceValue.Ptr { bda_addr, .. } => bda_addr
+        _ => 0u64
+    }
+}
+
+priv fn tv_as_i64(v: TraceValue) -> i64 {
+    match v {
+        TraceValue.I64 { v: i } => i
+        TraceValue.U64 { v: u } => u.to_i64()
+        TraceValue.I32 { v: i } => i.to_i64()
+        TraceValue.U32 { v: u } => u.to_i64()
+        TraceValue.F32 { v: f } => f.to_i64()
+        TraceValue.Bool { v: b } => if b { 1i64 } else { 0i64 }
+        _ => 0i64
+    }
+}
+
+priv fn tv_as_f32(v: TraceValue) -> f32 {
+    match v {
+        TraceValue.F32 { v: f } => f
+        TraceValue.I32 { v: i } => i.to_f32()
+        TraceValue.U32 { v: u } => u.to_f32()
+        TraceValue.I64 { v: i } => i.to_f32()
+        TraceValue.U64 { v: u } => u.to_f32()
+        TraceValue.Bool { v: b } => if b { 1.0f32 } else { 0.0f32 }
+        _ => 0.0f32
+    }
+}
+
+priv fn tv_as_vec4_f32(v: TraceValue) -> [f32; 4] {
+    match v {
+        TraceValue.Vec { elems } | TraceValue.Struct { elems } => {
+            let r = if elems.len() > 0u64 { tv_as_f32(elems[0]) } else { 0.0f32 }
+            let g = if elems.len() > 1u64 { tv_as_f32(elems[1]) } else { 0.0f32 }
+            let b = if elems.len() > 2u64 { tv_as_f32(elems[2]) } else { 0.0f32 }
+            let a = if elems.len() > 3u64 { tv_as_f32(elems[3]) } else { 1.0f32 }
+            [r, g, b, a]
+        }
+        TraceValue.F32 { v: f } => [f, f, f, 1.0f32]
+        _ => [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    }
+}
+
+priv fn tv_get_path(root: TraceValue, path: Vec<u32>, depth: u64) -> TraceValue {
+    if depth >= path.len() { return root.clone() }
+    let idx = path[depth].to_u64()
+    match root {
+        TraceValue.Vec { elems } | TraceValue.Struct { elems } => {
+            if idx < elems.len() { tv_get_path(elems[idx], path, depth + 1u64) } else { TraceValue.Void }
+        }
+        _ => root.clone()
+    }
+}
+
+priv fn tv_set_path(root: TraceValue, path: Vec<u32>, depth: u64, val: TraceValue) -> TraceValue {
+    if depth >= path.len() { return val.clone() }
+    let idx = path[depth].to_u64()
+    match root {
+        TraceValue.Vec { elems } => {
+            let next = elems.clone()
+            if idx < next.len() {
+                next[idx] = tv_set_path(next[idx], path, depth + 1u64, val)
+            }
+            TraceValue.Vec { elems: next }
+        }
+        TraceValue.Struct { elems } => {
+            let next = elems.clone()
+            if idx < next.len() {
+                next[idx] = tv_set_path(next[idx], path, depth + 1u64, val)
+            }
+            TraceValue.Struct { elems: next }
+        }
+        _ => val.clone()
+    }
+}
+
+priv fn read_u32_le_slice(buf: [u8], off: u64) -> u32 {
+    if off + 4u64 > buf.len() { return 0u32 }
+    buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8u32)
+        | (buf[off + 2u64].to_u32() << 16u32)
+        | (buf[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn read_u64_le_slice(buf: [u8], off: u64) -> u64 {
+    let lo = read_u32_le_slice(buf, off).to_u64()
+    let hi = read_u32_le_slice(buf, off + 4u64).to_u64()
+    lo | (hi << 32u64)
+}
+
+priv fn read_u32_le_vec(buf: Vec<u8>, off: u64) -> u32 {
+    if off + 4u64 > buf.len() { return 0u32 }
+    buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8u32)
+        | (buf[off + 2u64].to_u32() << 16u32)
+        | (buf[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn read_u64_le_vec(buf: Vec<u8>, off: u64) -> u64 {
+    let lo = read_u32_le_vec(buf, off).to_u64()
+    let hi = read_u32_le_vec(buf, off + 4u64).to_u64()
+    lo | (hi << 32u64)
+}
+
+priv fn write_u32_le_vec(mut buf: Vec<u8>, off: u64, val: u32) {
+    if off + 4u64 > buf.len() { return }
+    buf[off] = (val & 0xFFu32).to_u8()
+    buf[off + 1u64] = ((val >> 8u32) & 0xFFu32).to_u8()
+    buf[off + 2u64] = ((val >> 16u32) & 0xFFu32).to_u8()
+    buf[off + 3u64] = ((val >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn write_u64_le_vec(mut buf: Vec<u8>, off: u64, val: u64) {
+    write_u32_le_vec(mut buf, off, (val & 0xFFFF_FFFFu64).to_u32())
+    write_u32_le_vec(mut buf, off + 4u64, (val >> 32u64).to_u32())
+}
+
+priv fn tv_decode_bytes_slice(m: Module, ty: u32, buf: [u8], off: u64) -> TraceValue {
+    if ty.to_u64() >= m.types.len() { return TraceValue.Void }
+    match m.types[ty.to_u64()] {
+        Type.Void => TraceValue.Void
+        Type.Bool => TraceValue.Bool { v: read_u32_le_slice(buf, off) != 0u32 }
+        Type.I32 => TraceValue.I32 { v: read_u32_le_slice(buf, off).to_i32() }
+        Type.U32 => TraceValue.U32 { v: read_u32_le_slice(buf, off) }
+        Type.I64 => TraceValue.I64 { v: read_u64_le_slice(buf, off).to_i64() }
+        Type.U64 => TraceValue.U64 { v: read_u64_le_slice(buf, off) }
+        Type.F32 | Type.F16 => TraceValue.F32 { v: std.f32.from_bits(read_u32_le_slice(buf, off)) }
+        Type.Vec { elem, lanes } => {
+            let (esz, _) = scalar_type_size_align(m, elem)
+            let elems: Vec<TraceValue> = Vec.with_capacity(lanes.to_u64())
+            for k in 0u32..lanes {
+                elems.push(tv_decode_bytes_slice(m, elem, buf, off + (k * esz).to_u64()))
+            }
+            TraceValue.Vec { elems }
+        }
+        Type.Mat { col_ty, cols } => {
+            let (csz, _) = scalar_type_size_align(m, col_ty)
+            let elems: Vec<TraceValue> = Vec.with_capacity(cols.to_u64())
+            for k in 0u32..cols {
+                elems.push(tv_decode_bytes_slice(m, col_ty, buf, off + (k * csz).to_u64()))
+            }
+            TraceValue.Vec { elems }
+        }
+        Type.Array { elem, len, stride } => {
+            let (esz, eal) = scalar_type_size_align(m, elem)
+            let step = if stride > 0u32 { stride } else { scalar_align_up(esz, eal) }
+            let elems: Vec<TraceValue> = Vec.with_capacity(len.to_u64())
+            for k in 0u32..len {
+                elems.push(tv_decode_bytes_slice(m, elem, buf, off + (k * step).to_u64()))
+            }
+            TraceValue.Vec { elems }
+        }
+        Type.Struct { fields, .. } => {
+            let elems: Vec<TraceValue> = Vec.with_capacity(fields.len())
+            let run_off: u32 = 0u32
+            for fi in 0u64..fields.len() {
+                let f = fields[fi]
+                let (fsz, fal) = scalar_type_size_align(m, f.ty)
+                let foff = if f.offset > 0u32 || fi == 0u64 { f.offset } else { scalar_align_up(run_off, fal) }
+                elems.push(tv_decode_bytes_slice(m, f.ty, buf, off + foff.to_u64()))
+                run_off = foff + fsz
+            }
+            TraceValue.Struct { elems }
+        }
+        _ => TraceValue.Void
+    }
+}
+
+priv fn tv_decode_bytes_vec(m: Module, ty: u32, buf: Vec<u8>, off: u64) -> TraceValue {
+    if ty.to_u64() >= m.types.len() { return TraceValue.Void }
+    match m.types[ty.to_u64()] {
+        Type.Void => TraceValue.Void
+        Type.Bool => TraceValue.Bool { v: read_u32_le_vec(buf, off) != 0u32 }
+        Type.I32 => TraceValue.I32 { v: read_u32_le_vec(buf, off).to_i32() }
+        Type.U32 => TraceValue.U32 { v: read_u32_le_vec(buf, off) }
+        Type.I64 => TraceValue.I64 { v: read_u64_le_vec(buf, off).to_i64() }
+        Type.U64 => TraceValue.U64 { v: read_u64_le_vec(buf, off) }
+        Type.F32 | Type.F16 => TraceValue.F32 { v: std.f32.from_bits(read_u32_le_vec(buf, off)) }
+        Type.Vec { elem, lanes } => {
+            let (esz, _) = scalar_type_size_align(m, elem)
+            let elems: Vec<TraceValue> = Vec.with_capacity(lanes.to_u64())
+            for k in 0u32..lanes {
+                elems.push(tv_decode_bytes_vec(m, elem, buf, off + (k * esz).to_u64()))
+            }
+            TraceValue.Vec { elems }
+        }
+        Type.Mat { col_ty, cols } => {
+            let (csz, _) = scalar_type_size_align(m, col_ty)
+            let elems: Vec<TraceValue> = Vec.with_capacity(cols.to_u64())
+            for k in 0u32..cols {
+                elems.push(tv_decode_bytes_vec(m, col_ty, buf, off + (k * csz).to_u64()))
+            }
+            TraceValue.Vec { elems }
+        }
+        Type.Array { elem, len, stride } => {
+            let (esz, eal) = scalar_type_size_align(m, elem)
+            let step = if stride > 0u32 { stride } else { scalar_align_up(esz, eal) }
+            let elems: Vec<TraceValue> = Vec.with_capacity(len.to_u64())
+            for k in 0u32..len {
+                elems.push(tv_decode_bytes_vec(m, elem, buf, off + (k * step).to_u64()))
+            }
+            TraceValue.Vec { elems }
+        }
+        Type.Struct { fields, .. } => {
+            let elems: Vec<TraceValue> = Vec.with_capacity(fields.len())
+            let run_off: u32 = 0u32
+            for fi in 0u64..fields.len() {
+                let f = fields[fi]
+                let (fsz, fal) = scalar_type_size_align(m, f.ty)
+                let foff = if f.offset > 0u32 || fi == 0u64 { f.offset } else { scalar_align_up(run_off, fal) }
+                elems.push(tv_decode_bytes_vec(m, f.ty, buf, off + foff.to_u64()))
+                run_off = foff + fsz
+            }
+            TraceValue.Struct { elems }
+        }
+        _ => TraceValue.Void
+    }
+}
+
+priv fn tv_encode_bytes_vec(m: Module, ty: u32, val: TraceValue, mut buf: Vec<u8>, off: u64) {
+    if ty.to_u64() >= m.types.len() { return }
+    match m.types[ty.to_u64()] {
+        Type.Bool => write_u32_le_vec(mut buf, off, if tv_as_bool(val) { 1u32 } else { 0u32 })
+        Type.I32 => write_u32_le_vec(mut buf, off, tv_as_i32(val).to_u32())
+        Type.U32 => write_u32_le_vec(mut buf, off, tv_as_u32(val))
+        Type.I64 => write_u64_le_vec(mut buf, off, tv_as_i64(val).to_u64())
+        Type.U64 => write_u64_le_vec(mut buf, off, tv_as_u64(val))
+        Type.F32 | Type.F16 => write_u32_le_vec(mut buf, off, tv_as_f32(val).to_bits())
+        Type.Vec { elem, lanes } => {
+            let (esz, _) = scalar_type_size_align(m, elem)
+            if val is TraceValue.Vec { elems } {
+                for k in 0u32..lanes {
+                    if k.to_u64() < elems.len() {
+                        tv_encode_bytes_vec(m, elem, elems[k.to_u64()], mut buf, off + (k * esz).to_u64())
+                    }
+                }
+            }
+        }
+        Type.Array { elem, len, stride } => {
+            let (esz, eal) = scalar_type_size_align(m, elem)
+            let step = if stride > 0u32 { stride } else { scalar_align_up(esz, eal) }
+            if val is TraceValue.Vec { elems } {
+                for k in 0u32..len {
+                    if k.to_u64() < elems.len() {
+                        tv_encode_bytes_vec(m, elem, elems[k.to_u64()], mut buf, off + (k * step).to_u64())
+                    }
+                }
+            }
+        }
+        Type.Struct { fields, .. } => {
+            if val is TraceValue.Struct { elems } {
+                let run_off: u32 = 0u32
+                for fi in 0u64..fields.len() {
+                    let f = fields[fi]
+                    let (fsz, fal) = scalar_type_size_align(m, f.ty)
+                    let foff = if f.offset > 0u32 || fi == 0u64 { f.offset } else { scalar_align_up(run_off, fal) }
+                    if fi < elems.len() {
+                        tv_encode_bytes_vec(m, f.ty, elems[fi], mut buf, off + foff.to_u64())
+                    }
+                    run_off = foff + fsz
+                }
+            }
+        }
+        _ => ()
+    }
+}
+
+/// Find the base key in `storage_mem` containing `addr` (returns `(base, byte_offset)`).
+priv fn find_storage_buf(storage_mem: Map<u64, Vec<u8>>, addr: u64) -> Option<(u64, u64)> {
+    let keys = storage_mem.keys_view()
+    for ki in 0u64..keys.len() {
+        let base = keys[ki]
+        if addr >= base {
+            if storage_mem.lookup(base) is Option.Some(buf) {
+                let rel = addr - base
+                if rel < buf.len() {
+                    return Option.Some((base, rel))
+                }
+            }
+        }
+    }
+    Option.None
+}
+
+priv fn step_access_chain(m: Module, base_ptr: TraceValue, idxs: Vec<u32>, result_ptr_ty: u32) -> TraceValue {
+    let TraceValue.Ptr { kind, base, path, bda_addr, pointee_ty } = base_ptr else {
+        return TraceValue.Void
+    }
+    let next_path = path.clone()
+    let cur_ty = pointee_ty
+    let cur_off = bda_addr
+    for idx in idxs {
+        next_path.push(idx)
+        if cur_ty.to_u64() < m.types.len() {
+            match m.types[cur_ty.to_u64()] {
+                Type.Struct { fields, .. } => {
+                    if idx.to_u64() < fields.len() {
+                        let f = fields[idx.to_u64()]
+                        let foff = if f.offset > 0u32 || idx == 0u32 {
+                            f.offset
+                        } else {
+                            let acc: u32 = 0u32
+                            for fi in 0u64..idx.to_u64() {
+                                let (sz, al) = scalar_type_size_align(m, fields[fi].ty)
+                                acc = scalar_align_up(acc, al) + sz
+                            }
+                            let (_, fal) = scalar_type_size_align(m, f.ty)
+                            scalar_align_up(acc, fal)
+                        }
+                        cur_off = cur_off.wrapping_add(foff.to_u64())
+                        cur_ty = f.ty
+                    }
+                }
+                Type.Array { elem, stride, .. } => {
+                    let (esz, eal) = scalar_type_size_align(m, elem)
+                    let step = if stride > 0u32 { stride } else { scalar_align_up(esz, eal) }
+                    cur_off = cur_off.wrapping_add(idx.to_u64().wrapping_mul(step.to_u64()))
+                    cur_ty = elem
+                }
+                Type.Vec { elem, .. } => {
+                    let (esz, _) = scalar_type_size_align(m, elem)
+                    cur_off = cur_off.wrapping_add(idx.to_u64().wrapping_mul(esz.to_u64()))
+                    cur_ty = elem
+                }
+                Type.Mat { col_ty, .. } => {
+                    let (csz, _) = scalar_type_size_align(m, col_ty)
+                    cur_off = cur_off.wrapping_add(idx.to_u64().wrapping_mul(csz.to_u64()))
+                    cur_ty = col_ty
+                }
+                _ => ()
+            }
+        }
+    }
+    let out_pointee = if result_ptr_ty.to_u64() < m.types.len() {
+        match m.types[result_ptr_ty.to_u64()] {
+            Type.Ptr { pointee, .. } => pointee
+            _ => cur_ty
+        }
+    } else { cur_ty }
+    TraceValue.Ptr { kind, base, path: next_path, bda_addr: cur_off, pointee_ty: out_pointee }
+}
+
+// ---------------------------------------------------------------------------
+// Componentwise arithmetic & GLSL.std.450 evaluation
+// ---------------------------------------------------------------------------
+
+priv fn tv_fadd(a: TraceValue, b: TraceValue) -> TraceValue {
+    match (a, b) {
+        (TraceValue.Vec { elems: ea }, TraceValue.Vec { elems: eb }) => {
+            TraceValue.Vec { elems: [tv_fadd(ea[i], eb[i]) for i in 0u64..ea.len()] }
+        }
+        _ => TraceValue.F32 { v: tv_as_f32(a) + tv_as_f32(b) }
+    }
+}
+
+priv fn tv_fsub(a: TraceValue, b: TraceValue) -> TraceValue {
+    match (a, b) {
+        (TraceValue.Vec { elems: ea }, TraceValue.Vec { elems: eb }) => {
+            TraceValue.Vec { elems: [tv_fsub(ea[i], eb[i]) for i in 0u64..ea.len()] }
+        }
+        _ => TraceValue.F32 { v: tv_as_f32(a) - tv_as_f32(b) }
+    }
+}
+
+priv fn tv_fmul(a: TraceValue, b: TraceValue) -> TraceValue {
+    match (a, b) {
+        (TraceValue.Vec { elems: ea }, TraceValue.Vec { elems: eb }) => {
+            TraceValue.Vec { elems: [tv_fmul(ea[i], eb[i]) for i in 0u64..ea.len()] }
+        }
+        _ => TraceValue.F32 { v: tv_as_f32(a) * tv_as_f32(b) }
+    }
+}
+
+priv fn tv_fdiv(a: TraceValue, b: TraceValue) -> TraceValue {
+    match (a, b) {
+        (TraceValue.Vec { elems: ea }, TraceValue.Vec { elems: eb }) => {
+            TraceValue.Vec { elems: [tv_fdiv(ea[i], eb[i]) for i in 0u64..ea.len()] }
+        }
+        _ => TraceValue.F32 { v: tv_as_f32(a) / tv_as_f32(b) }
+    }
+}
+
+priv fn tv_frem(a: TraceValue, b: TraceValue) -> TraceValue {
+    match (a, b) {
+        (TraceValue.Vec { elems: ea }, TraceValue.Vec { elems: eb }) => {
+            TraceValue.Vec { elems: [tv_frem(ea[i], eb[i]) for i in 0u64..ea.len()] }
+        }
+        _ => {
+            let x = tv_as_f32(a); let y = tv_as_f32(b)
+            TraceValue.F32 { v: x - (x / y).trunc() * y }
+        }
+    }
+}
+
+priv fn tv_fneg(a: TraceValue) -> TraceValue {
+    match a {
+        TraceValue.Vec { elems } => TraceValue.Vec { elems: [tv_fneg(e) for e in elems] }
+        _ => TraceValue.F32 { v: -tv_as_f32(a) }
+    }
+}
+
+priv fn tv_fabs(a: TraceValue) -> TraceValue {
+    match a {
+        TraceValue.Vec { elems } => TraceValue.Vec { elems: [tv_fabs(e) for e in elems] }
+        _ => TraceValue.F32 { v: tv_as_f32(a).abs() }
+    }
+}
+
+priv fn tv_vec_scale(v: TraceValue, s: f32) -> TraceValue {
+    match v {
+        TraceValue.Vec { elems } => TraceValue.Vec { elems: [tv_vec_scale(e, s) for e in elems] }
+        _ => TraceValue.F32 { v: tv_as_f32(v) * s }
+    }
+}
+
+priv fn tv_dot(a: TraceValue, b: TraceValue) -> f32 {
+    match (a, b) {
+        (TraceValue.Vec { elems: ea }, TraceValue.Vec { elems: eb }) => {
+            let acc: f32 = 0.0f32
+            for i in 0u64..ea.len() {
+                if i < eb.len() { acc = acc + tv_as_f32(ea[i]) * tv_as_f32(eb[i]) }
+            }
+            acc
+        }
+        _ => tv_as_f32(a) * tv_as_f32(b)
+    }
+}
+
+priv fn tv_mat_mul_vec(mat: TraceValue, vec: TraceValue) -> TraceValue {
+    let TraceValue.Vec { elems: cols } = mat else { return vec.clone() }
+    let TraceValue.Vec { elems: ve } = vec else { return vec.clone() }
+    if cols.len() == 0u64 { return vec.clone() }
+    let rows: u64 = match cols[0] { TraceValue.Vec { elems } => elems.len(), _ => 0u64 }
+    let out: Vec<TraceValue> = Vec.with_capacity(rows)
+    for r in 0u64..rows {
+        let acc: f32 = 0.0f32
+        for c in 0u64..cols.len() {
+            if c < ve.len() {
+                let cv = match cols[c] {
+                    TraceValue.Vec { elems } if r < elems.len() => tv_as_f32(elems[r])
+                    _ => 0.0f32
+                }
+                acc = acc + cv * tv_as_f32(ve[c])
+            }
+        }
+        out.push(TraceValue.F32 { v: acc })
+    }
+    TraceValue.Vec { elems: out }
+}
+
+priv fn tv_mat_mul_mat(lhs: TraceValue, rhs: TraceValue) -> TraceValue {
+    let TraceValue.Vec { elems: rcols } = rhs else { return lhs.clone() }
+    let out: Vec<TraceValue> = Vec.with_capacity(rcols.len())
+    for c in rcols { out.push(tv_mat_mul_vec(lhs, c)) }
+    TraceValue.Vec { elems: out }
+}
+
+priv fn eval_int_bin(m: Module, ty: u32, op_tag: u32, a: TraceValue, b: TraceValue) -> TraceValue {
+    match (a, b) {
+        (TraceValue.Vec { elems: ea }, TraceValue.Vec { elems: eb }) => {
+            let ety = match m.types[ty.to_u64()] { Type.Vec { elem, .. } => elem, _ => ty }
+            return TraceValue.Vec { elems: [eval_int_bin(m, ety, op_tag, ea[i], eb[i]) for i in 0u64..ea.len()] }
+        }
+        _ => ()
+    }
+    match m.types[ty.to_u64()] {
+        Type.I32 => {
+            let x = tv_as_i32(a); let y = tv_as_i32(b)
+            let r: i32 = match op_tag {
+                0u32 => x.wrapping_add(y)
+                1u32 => x.wrapping_sub(y)
+                2u32 => x.wrapping_mul(y)
+                3u32 => if y == 0i32 { 0i32 } else { x / y }
+                4u32 => if y == 0i32 { 0i32 } else { x % y }
+                5u32 => (x.to_u32() & y.to_u32()).to_i32()
+                6u32 => (x.to_u32() | y.to_u32()).to_i32()
+                7u32 => (x.to_u32() ^ y.to_u32()).to_i32()
+                8u32 => (x.to_u32() << (y.to_u32() & 31u32)).to_i32()
+                9u32 => (x.to_u32() >> (y.to_u32() & 31u32)).to_i32()
+                _ => x >> (y.to_u32() & 31u32).to_i32()
+            }
+            TraceValue.I32 { v: r }
+        }
+        Type.U64 => {
+            let x = tv_as_u64(a); let y = tv_as_u64(b)
+            let r: u64 = match op_tag {
+                0u32 => x.wrapping_add(y)
+                1u32 => x.wrapping_sub(y)
+                2u32 => x.wrapping_mul(y)
+                3u32 => if y == 0u64 { 0u64 } else { x / y }
+                4u32 => if y == 0u64 { 0u64 } else { x % y }
+                5u32 => x & y
+                6u32 => x | y
+                7u32 => x ^ y
+                8u32 => x << (y & 63u64)
+                _ => x >> (y & 63u64)
+            }
+            TraceValue.U64 { v: r }
+        }
+        Type.I64 => {
+            let x = tv_as_i64(a); let y = tv_as_i64(b)
+            let r: i64 = match op_tag {
+                0u32 => x.wrapping_add(y)
+                1u32 => x.wrapping_sub(y)
+                2u32 => x.wrapping_mul(y)
+                3u32 => if y == 0i64 { 0i64 } else { x / y }
+                4u32 => if y == 0i64 { 0i64 } else { x % y }
+                5u32 => (x.to_u64() & y.to_u64()).to_i64()
+                6u32 => (x.to_u64() | y.to_u64()).to_i64()
+                7u32 => (x.to_u64() ^ y.to_u64()).to_i64()
+                8u32 => (x.to_u64() << (y.to_u64() & 63u64)).to_i64()
+                9u32 => (x.to_u64() >> (y.to_u64() & 63u64)).to_i64()
+                _ => x >> (y.to_u64() & 63u64).to_i64()
+            }
+            TraceValue.I64 { v: r }
+        }
+        _ => {
+            let x = tv_as_u32(a); let y = tv_as_u32(b)
+            let r: u32 = match op_tag {
+                0u32 => x.wrapping_add(y)
+                1u32 => x.wrapping_sub(y)
+                2u32 => x.wrapping_mul(y)
+                3u32 => if y == 0u32 { 0u32 } else { x / y }
+                4u32 => if y == 0u32 { 0u32 } else { x % y }
+                5u32 => x & y
+                6u32 => x | y
+                7u32 => x ^ y
+                8u32 => x << (y & 31u32)
+                _ => x >> (y & 31u32)
+            }
+            TraceValue.U32 { v: r }
+        }
+    }
+}
+
+priv fn eval_glsl_unary(op: GlslOp, x: f32) -> f32 {
+    match op {
+        GlslOp.Sqrt => x.sqrt()
+        GlslOp.InverseSqrt => 1.0f32 / x.sqrt()
+        GlslOp.Sin => x.sin()
+        GlslOp.Cos => x.cos()
+        GlslOp.Tan => x.tan()
+        GlslOp.Exp => x.exp()
+        GlslOp.Log => x.ln()
+        GlslOp.Exp2 => x.exp2()
+        GlslOp.Log2 => x.log2()
+        GlslOp.FAbs => x.abs()
+        GlslOp.FSign => if x > 0.0f32 { 1.0f32 } else if x < 0.0f32 { -1.0f32 } else { 0.0f32 }
+        GlslOp.Floor => x.floor()
+        GlslOp.Ceil => x.ceil()
+        GlslOp.Fract => x.fract()
+        GlslOp.Trunc => x.trunc()
+        GlslOp.RoundEven => x.round_ties_even()
+        _ => x
+    }
+}
+
+priv fn tv_map_f1(v: TraceValue, op: GlslOp) -> TraceValue {
+    match v {
+        TraceValue.Vec { elems } => TraceValue.Vec { elems: [tv_map_f1(e, op) for e in elems] }
+        _ => TraceValue.F32 { v: eval_glsl_unary(op, tv_as_f32(v)) }
+    }
+}
+
+priv fn eval_glsl_bin(op: GlslOp, a: f32, b: f32) -> f32 {
+    match op {
+        GlslOp.Pow => a.pow(b)
+        GlslOp.FMin => a.min(b)
+        GlslOp.FMax => a.max(b)
+        GlslOp.Step => if b < a { 0.0f32 } else { 1.0f32 }
+        _ => a
+    }
+}
+
+priv fn tv_map_f2(a: TraceValue, b: TraceValue, op: GlslOp) -> TraceValue {
+    match (a, b) {
+        (TraceValue.Vec { elems: ea }, TraceValue.Vec { elems: eb }) => {
+            TraceValue.Vec { elems: [tv_map_f2(ea[i], eb[i], op) for i in 0u64..ea.len()] }
+        }
+        _ => TraceValue.F32 { v: eval_glsl_bin(op, tv_as_f32(a), tv_as_f32(b)) }
+    }
+}
+
+priv fn eval_glsl_tri(op: GlslOp, a: f32, b: f32, c: f32) -> f32 {
+    match op {
+        GlslOp.Clamp => if a < b { b } else if a > c { c } else { a }
+        GlslOp.Mix => a * (1.0f32 - c) + b * c
+        GlslOp.SmoothStep => {
+            let t0 = (c - a) / (b - a)
+            let t = if t0 < 0.0f32 { 0.0f32 } else if t0 > 1.0f32 { 1.0f32 } else { t0 }
+            t * t * (3.0f32 - 2.0f32 * t)
+        }
+        GlslOp.Fma => a * b + c
+        _ => a
+    }
+}
+
+priv fn tv_map_f3(a: TraceValue, b: TraceValue, c: TraceValue, op: GlslOp) -> TraceValue {
+    match (a, b, c) {
+        (TraceValue.Vec { elems: ea }, TraceValue.Vec { elems: eb }, TraceValue.Vec { elems: ec }) => {
+            TraceValue.Vec { elems: [tv_map_f3(ea[i], eb[i], ec[i], op) for i in 0u64..ea.len()] }
+        }
+        _ => TraceValue.F32 { v: eval_glsl_tri(op, tv_as_f32(a), tv_as_f32(b), tv_as_f32(c)) }
+    }
+}
+
+priv fn eval_glsl_ext(op: GlslOp, args: Vec<TraceValue>) -> TraceValue {
+    match op {
+        GlslOp.Length => {
+            let d = tv_dot(args[0], args[0])
+            TraceValue.F32 { v: d.sqrt() }
+        }
+        GlslOp.Distance => {
+            let diff = tv_fsub(args[0], args[1])
+            TraceValue.F32 { v: tv_dot(diff, diff).sqrt() }
+        }
+        GlslOp.Normalize => {
+            let len = tv_dot(args[0], args[0]).sqrt()
+            let inv = 1.0f32 / len
+            tv_vec_scale(args[0], inv)
+        }
+        GlslOp.Cross => {
+            let (ax, ay, az) = match args[0] {
+                TraceValue.Vec { elems } if elems.len() >= 3u64 => (tv_as_f32(elems[0]), tv_as_f32(elems[1]), tv_as_f32(elems[2]))
+                _ => (0.0f32, 0.0f32, 0.0f32)
+            }
+            let (bx, by, bz) = match args[1] {
+                TraceValue.Vec { elems } if elems.len() >= 3u64 => (tv_as_f32(elems[0]), tv_as_f32(elems[1]), tv_as_f32(elems[2]))
+                _ => (0.0f32, 0.0f32, 0.0f32)
+            }
+            TraceValue.Vec { elems: [
+                TraceValue.F32 { v: ay * bz - az * by },
+                TraceValue.F32 { v: az * bx - ax * bz },
+                TraceValue.F32 { v: ax * by - ay * bx },
+            ] }
+        }
+        GlslOp.Reflect => {
+            let d = tv_dot(args[1], args[0])
+            tv_fsub(args[0], tv_vec_scale(args[1], 2.0f32 * d))
+        }
+        GlslOp.Pow | GlslOp.FMin | GlslOp.FMax | GlslOp.Step => tv_map_f2(args[0], args[1], op)
+        GlslOp.Clamp | GlslOp.Mix | GlslOp.SmoothStep | GlslOp.Fma => tv_map_f3(args[0], args[1], args[2], op)
+        _ => tv_map_f1(args[0], op)
+    }
+}
+
+priv fn inst_op_name(kind: InstKind) -> str {
+    match kind {
+        InstKind.ConstBool { .. } => "ConstBool"
+        InstKind.ConstI32 { .. } => "ConstI32"
+        InstKind.ConstU32 { .. } => "ConstU32"
+        InstKind.ConstI64 { .. } => "ConstI64"
+        InstKind.ConstU64 { .. } => "ConstU64"
+        InstKind.ConstF16 { .. } => "ConstF16"
+        InstKind.ConstF32 { .. } => "ConstF32"
+        InstKind.ConstComposite { .. } => "ConstComposite"
+        InstKind.SpecConstBool { .. } => "SpecConstBool"
+        InstKind.SpecConstI32 { .. } => "SpecConstI32"
+        InstKind.SpecConstU32 { .. } => "SpecConstU32"
+        InstKind.SpecConstI64 { .. } => "SpecConstI64"
+        InstKind.SpecConstU64 { .. } => "SpecConstU64"
+        InstKind.SpecConstF16 { .. } => "SpecConstF16"
+        InstKind.SpecConstF32 { .. } => "SpecConstF32"
+        InstKind.IAdd { .. } => "IAdd"
+        InstKind.ISub { .. } => "ISub"
+        InstKind.IMul { .. } => "IMul"
+        InstKind.SDiv { .. } => "SDiv"
+        InstKind.UDiv { .. } => "UDiv"
+        InstKind.SMod { .. } => "SMod"
+        InstKind.UMod { .. } => "UMod"
+        InstKind.SNeg { .. } => "SNeg"
+        InstKind.FAdd { .. } => "FAdd"
+        InstKind.FSub { .. } => "FSub"
+        InstKind.FMul { .. } => "FMul"
+        InstKind.FDiv { .. } => "FDiv"
+        InstKind.FRem { .. } => "FRem"
+        InstKind.FNeg { .. } => "FNeg"
+        InstKind.VectorTimesScalar { .. } => "VectorTimesScalar"
+        InstKind.MatrixTimesVector { .. } => "MatrixTimesVector"
+        InstKind.MatrixTimesMatrix { .. } => "MatrixTimesMatrix"
+        InstKind.Dot { .. } => "Dot"
+        InstKind.BitAnd { .. } => "BitAnd"
+        InstKind.BitOr { .. } => "BitOr"
+        InstKind.BitXor { .. } => "BitXor"
+        InstKind.BitNot { .. } => "BitNot"
+        InstKind.Shl { .. } => "Shl"
+        InstKind.ShrLogical { .. } => "ShrLogical"
+        InstKind.ShrArith { .. } => "ShrArith"
+        InstKind.IEqual { .. } => "IEqual"
+        InstKind.INotEqual { .. } => "INotEqual"
+        InstKind.SLessThan { .. } => "SLessThan"
+        InstKind.SLessThanEqual { .. } => "SLessThanEqual"
+        InstKind.SGreaterThan { .. } => "SGreaterThan"
+        InstKind.SGreaterThanEqual { .. } => "SGreaterThanEqual"
+        InstKind.ULessThan { .. } => "ULessThan"
+        InstKind.ULessThanEqual { .. } => "ULessThanEqual"
+        InstKind.UGreaterThan { .. } => "UGreaterThan"
+        InstKind.UGreaterThanEqual { .. } => "UGreaterThanEqual"
+        InstKind.FOrdEqual { .. } => "FOrdEqual"
+        InstKind.FOrdNotEqual { .. } => "FOrdNotEqual"
+        InstKind.FOrdLessThan { .. } => "FOrdLessThan"
+        InstKind.FOrdLessThanEqual { .. } => "FOrdLessThanEqual"
+        InstKind.FOrdGreaterThan { .. } => "FOrdGreaterThan"
+        InstKind.FOrdGreaterThanEqual { .. } => "FOrdGreaterThanEqual"
+        InstKind.LogicalAnd { .. } => "LogicalAnd"
+        InstKind.LogicalOr { .. } => "LogicalOr"
+        InstKind.LogicalNot { .. } => "LogicalNot"
+        InstKind.IsNan { .. } => "IsNan"
+        InstKind.IsInf { .. } => "IsInf"
+        InstKind.Select { .. } => "Select"
+        InstKind.ConvertFToS { .. } => "ConvertFToS"
+        InstKind.ConvertFToU { .. } => "ConvertFToU"
+        InstKind.ConvertSToF { .. } => "ConvertSToF"
+        InstKind.ConvertUToF { .. } => "ConvertUToF"
+        InstKind.SConvert { .. } => "SConvert"
+        InstKind.UConvert { .. } => "UConvert"
+        InstKind.FConvert { .. } => "FConvert"
+        InstKind.Bitcast { .. } => "Bitcast"
+        InstKind.ConvertUToPtr { .. } => "ConvertUToPtr"
+        InstKind.ConvertPtrToU { .. } => "ConvertPtrToU"
+        InstKind.CompositeConstruct { .. } => "CompositeConstruct"
+        InstKind.CompositeExtract { .. } => "CompositeExtract"
+        InstKind.CompositeInsert { .. } => "CompositeInsert"
+        InstKind.VectorShuffle { .. } => "VectorShuffle"
+        InstKind.GlslExt { op, .. } => match op {
+            GlslOp.Sqrt => "Glsl.Sqrt"
+            GlslOp.InverseSqrt => "Glsl.InverseSqrt"
+            GlslOp.Sin => "Glsl.Sin"
+            GlslOp.Cos => "Glsl.Cos"
+            GlslOp.Tan => "Glsl.Tan"
+            GlslOp.Pow => "Glsl.Pow"
+            GlslOp.Exp => "Glsl.Exp"
+            GlslOp.Log => "Glsl.Log"
+            GlslOp.Exp2 => "Glsl.Exp2"
+            GlslOp.Log2 => "Glsl.Log2"
+            GlslOp.FMin => "Glsl.FMin"
+            GlslOp.FMax => "Glsl.FMax"
+            GlslOp.FAbs => "Glsl.FAbs"
+            GlslOp.FSign => "Glsl.FSign"
+            GlslOp.Floor => "Glsl.Floor"
+            GlslOp.Ceil => "Glsl.Ceil"
+            GlslOp.Fract => "Glsl.Fract"
+            GlslOp.Trunc => "Glsl.Trunc"
+            GlslOp.RoundEven => "Glsl.RoundEven"
+            GlslOp.Clamp => "Glsl.Clamp"
+            GlslOp.Mix => "Glsl.Mix"
+            GlslOp.Length => "Glsl.Length"
+            GlslOp.Distance => "Glsl.Distance"
+            GlslOp.Cross => "Glsl.Cross"
+            GlslOp.Normalize => "Glsl.Normalize"
+            GlslOp.Reflect => "Glsl.Reflect"
+            GlslOp.SmoothStep => "Glsl.SmoothStep"
+            GlslOp.Step => "Glsl.Step"
+            GlslOp.Fma => "Glsl.Fma"
+        }
+        InstKind.Variable { .. } => "Variable"
+        InstKind.AccessChain { .. } => "AccessChain"
+        InstKind.Load { .. } => "Load"
+        InstKind.Store { .. } => "Store"
+        InstKind.CopyObject { .. } => "CopyObject"
+        InstKind.SampledImage { .. } => "SampledImage"
+        InstKind.ImageSampleImplicitLod { .. } => "ImageSampleImplicitLod"
+        InstKind.ImageSampleExplicitLod { .. } => "ImageSampleExplicitLod"
+        InstKind.ImageRead { .. } => "ImageRead"
+        InstKind.ImageWrite { .. } => "ImageWrite"
+        InstKind.AtomicIAdd { .. } => "AtomicIAdd"
+        InstKind.AtomicUMin { .. } => "AtomicUMin"
+        InstKind.AtomicUMax { .. } => "AtomicUMax"
+        InstKind.AtomicExchange { .. } => "AtomicExchange"
+        InstKind.AtomicCompareExchange { .. } => "AtomicCompareExchange"
+        InstKind.AtomicAnd { .. } => "AtomicAnd"
+        InstKind.AtomicOr { .. } => "AtomicOr"
+        InstKind.AtomicLoad { .. } => "AtomicLoad"
+        InstKind.AtomicStore { .. } => "AtomicStore"
+        InstKind.Phi { .. } => "Phi"
+        InstKind.FunctionCall { .. } => "FunctionCall"
+        InstKind.SliceBoundsCheck { .. } => "SliceBoundsCheck"
+        InstKind.DPdx { .. } => "DPdx"
+        InstKind.DPdy { .. } => "DPdy"
+        InstKind.Fwidth { .. } => "Fwidth"
+        InstKind.ControlBarrier { .. } => "ControlBarrier"
+        InstKind.GroupNonUniformFAdd { .. } => "GroupNonUniformFAdd"
+        InstKind.GroupNonUniformIAdd { .. } => "GroupNonUniformIAdd"
+        InstKind.GroupNonUniformElect => "GroupNonUniformElect"
+        InstKind.SetMeshOutputsEXT { .. } => "SetMeshOutputsEXT"
+        InstKind.RayQueryInitialize { .. } => "RayQueryInitialize"
+        InstKind.RayQueryTerminate { .. } => "RayQueryTerminate"
+        InstKind.RayQueryProceed { .. } => "RayQueryProceed"
+        InstKind.RayQueryGetIntersectionType { .. } => "RayQueryGetIntersectionType"
+        InstKind.RayQueryGetIntersectionT { .. } => "RayQueryGetIntersectionT"
+        InstKind.RayQueryGetIntersectionInstanceId { .. } => "RayQueryGetIntersectionInstanceId"
+        InstKind.RayQueryGetIntersectionPrimitiveIndex { .. } => "RayQueryGetIntersectionPrimitiveIndex"
+        InstKind.RayQueryGetIntersectionBarycentrics { .. } => "RayQueryGetIntersectionBarycentrics"
+    }
+}
+
+priv fn loc_parts(loc: Option<DebugLoc>) -> (str, u32, u32) {
+    match loc {
+        Option.Some(l) => (l.file.clone(), l.line, l.col)
+        Option.None => ("<shader>", 0u32, 0u32)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Single-lane instruction evaluator (shared by pixel quad & workgroup tracers)
+// ---------------------------------------------------------------------------
+
+priv struct LaneMem {
+    priv vals: Map<u32, TraceValue>
+    priv locals: Map<u32, TraceValue>
+    priv inputs: Map<u32, TraceValue>
+    priv outputs: Map<u32, TraceValue>
+}
+
+priv fn lane_get(lm: LaneMem, id: u32) -> TraceValue {
+    lm.vals.lookup(id) ?? TraceValue.Void
+}
+
+priv fn eval_cmp_f32(a: TraceValue, b: TraceValue, cmp_tag: u32) -> TraceValue {
+    match (a, b) {
+        (TraceValue.Vec { elems: ea }, TraceValue.Vec { elems: eb }) => {
+            TraceValue.Vec { elems: [eval_cmp_f32(ea[i], eb[i], cmp_tag) for i in 0u64..ea.len()] }
+        }
+        _ => {
+            let x = tv_as_f32(a); let y = tv_as_f32(b)
+            let ok = match cmp_tag {
+                0u32 => x == y
+                1u32 => !x.is_nan() && !y.is_nan() && x != y
+                2u32 => x < y
+                3u32 => x <= y
+                4u32 => x > y
+                _ => x >= y
+            }
+            TraceValue.Bool { v: ok }
+        }
+    }
+}
+
+priv fn eval_cmp_int(a: TraceValue, b: TraceValue, cmp_tag: u32, signed: bool) -> TraceValue {
+    match (a, b) {
+        (TraceValue.Vec { elems: ea }, TraceValue.Vec { elems: eb }) => {
+            TraceValue.Vec { elems: [eval_cmp_int(ea[i], eb[i], cmp_tag, signed) for i in 0u64..ea.len()] }
+        }
+        _ => {
+            let ok = if signed {
+                let x = tv_as_i64(a); let y = tv_as_i64(b)
+                match cmp_tag {
+                    0u32 => x == y
+                    1u32 => x != y
+                    2u32 => x < y
+                    3u32 => x <= y
+                    4u32 => x > y
+                    _ => x >= y
+                }
+            } else {
+                let x = tv_as_u64(a); let y = tv_as_u64(b)
+                match cmp_tag {
+                    0u32 => x == y
+                    1u32 => x != y
+                    2u32 => x < y
+                    3u32 => x <= y
+                    4u32 => x > y
+                    _ => x >= y
+                }
+            }
+            TraceValue.Bool { v: ok }
+        }
+    }
+}
+
+priv fn eval_select(c: TraceValue, t: TraceValue, f: TraceValue) -> TraceValue {
+    match (c, t, f) {
+        (TraceValue.Vec { elems: ec }, TraceValue.Vec { elems: et }, TraceValue.Vec { elems: ef }) => {
+            TraceValue.Vec { elems: [if tv_as_bool(ec[i]) { et[i].clone() } else { ef[i].clone() } for i in 0u64..et.len()] }
+        }
+        _ => if tv_as_bool(c) { t.clone() } else { f.clone() }
+    }
+}
+
+priv fn eval_load_ptr(
+    m: Module,
+    ptr: TraceValue,
+    lm: LaneMem,
+    push_bytes: [u8],
+    wg_mem: Map<u32, TraceValue>,
+    storage_mem: Map<u64, Vec<u8>>,
+) -> TraceValue {
+    let TraceValue.Ptr { kind, base, path, bda_addr, pointee_ty } = ptr else { return TraceValue.Void }
+    match kind {
+        TracePtrKind.Local => {
+            let root = lm.locals.lookup(base) ?? tv_default(m, pointee_ty)
+            tv_get_path(root, path, 0u64)
+        }
+        TracePtrKind.GlobalInput => {
+            let root = lm.inputs.lookup(base) ?? tv_default(m, pointee_ty)
+            tv_get_path(root, path, 0u64)
+        }
+        TracePtrKind.GlobalOutput => {
+            let root = lm.outputs.lookup(base) ?? tv_default(m, pointee_ty)
+            tv_get_path(root, path, 0u64)
+        }
+        TracePtrKind.PushConstant => tv_decode_bytes_slice(m, pointee_ty, push_bytes, bda_addr)
+        TracePtrKind.Workgroup => {
+            let root = wg_mem.lookup(base) ?? tv_default(m, pointee_ty)
+            tv_get_path(root, path, 0u64)
+        }
+        TracePtrKind.PhysicalStorageBuffer => {
+            match find_storage_buf(storage_mem, bda_addr) {
+                Option.Some((bkey, rel)) => {
+                    if storage_mem.lookup(bkey) is Option.Some(buf) {
+                        tv_decode_bytes_vec(m, pointee_ty, buf, rel)
+                    } else { tv_default(m, pointee_ty) }
+                }
+                Option.None => tv_default(m, pointee_ty)
+            }
+        }
+    }
+}
+
+priv fn eval_store_ptr(
+    m: Module,
+    ptr: TraceValue,
+    val: TraceValue,
+    mut lm: LaneMem,
+    mut wg_mem: Map<u32, TraceValue>,
+    mut storage_mem: Map<u64, Vec<u8>>,
+) {
+    let TraceValue.Ptr { kind, base, path, bda_addr, pointee_ty } = ptr else { return }
+    match kind {
+        TracePtrKind.Local => {
+            let root = lm.locals.lookup(base) ?? tv_default(m, pointee_ty)
+            lm.locals.insert(base, tv_set_path(root, path, 0u64, val))
+        }
+        TracePtrKind.GlobalOutput => {
+            let root = lm.outputs.lookup(base) ?? tv_default(m, pointee_ty)
+            lm.outputs.insert(base, tv_set_path(root, path, 0u64, val))
+        }
+        TracePtrKind.Workgroup => {
+            let root = wg_mem.lookup(base) ?? tv_default(m, pointee_ty)
+            wg_mem.insert(base, tv_set_path(root, path, 0u64, val))
+        }
+        TracePtrKind.PhysicalStorageBuffer => {
+            if find_storage_buf(storage_mem, bda_addr) is Option.Some((bkey, rel)) {
+                if storage_mem.lookup(bkey) is Option.Some(buf) {
+                    let nb = buf.clone()
+                    tv_encode_bytes_vec(m, pointee_ty, val, mut nb, rel)
+                    storage_mem.insert(bkey, nb)
+                }
+            }
+        }
+        _ => ()
+    }
+}
+
+/// Evaluate one non-collective, non-derivative, non-call SSA instruction on a single lane.
+priv fn eval_lane_inst(
+    m: Module,
+    inst: Inst,
+    prev_bb: u32,
+    mut lm: LaneMem,
+    push_bytes: [u8],
+    mut wg_mem: Map<u32, TraceValue>,
+    mut storage_mem: Map<u64, Vec<u8>>,
+) -> TraceValue {
+    let res: TraceValue = match inst.kind {
+        InstKind.ConstBool { value } => TraceValue.Bool { v: value }
+        InstKind.ConstI32 { value } => TraceValue.I32 { v: value }
+        InstKind.ConstU32 { value } => TraceValue.U32 { v: value }
+        InstKind.ConstI64 { value } => TraceValue.I64 { v: value }
+        InstKind.ConstU64 { value } => TraceValue.U64 { v: value }
+        InstKind.ConstF16 { bits } => TraceValue.F32 { v: std.f32.from_bits(bits) }
+        InstKind.ConstF32 { bits } => TraceValue.F32 { v: std.f32.from_bits(bits) }
+        InstKind.ConstComposite { elems } => TraceValue.Vec { elems: [lane_get(lm, e) for e in elems] }
+        InstKind.SpecConstBool { value, .. } => TraceValue.Bool { v: value }
+        InstKind.SpecConstI32 { value, .. } => TraceValue.I32 { v: value }
+        InstKind.SpecConstU32 { value, .. } => TraceValue.U32 { v: value }
+        InstKind.SpecConstI64 { value, .. } => TraceValue.I64 { v: value }
+        InstKind.SpecConstU64 { value, .. } => TraceValue.U64 { v: value }
+        InstKind.SpecConstF16 { bits, .. } => TraceValue.F32 { v: std.f32.from_bits(bits) }
+        InstKind.SpecConstF32 { bits, .. } => TraceValue.F32 { v: std.f32.from_bits(bits) }
+        InstKind.IAdd { lhs, rhs } => eval_int_bin(m, inst.ty, 0u32, lane_get(lm, lhs), lane_get(lm, rhs))
+        InstKind.ISub { lhs, rhs } => eval_int_bin(m, inst.ty, 1u32, lane_get(lm, lhs), lane_get(lm, rhs))
+        InstKind.IMul { lhs, rhs } => eval_int_bin(m, inst.ty, 2u32, lane_get(lm, lhs), lane_get(lm, rhs))
+        InstKind.SDiv { lhs, rhs } | InstKind.UDiv { lhs, rhs } => eval_int_bin(m, inst.ty, 3u32, lane_get(lm, lhs), lane_get(lm, rhs))
+        InstKind.SMod { lhs, rhs } | InstKind.UMod { lhs, rhs } => eval_int_bin(m, inst.ty, 4u32, lane_get(lm, lhs), lane_get(lm, rhs))
+        InstKind.SNeg { src } => {
+            let s = lane_get(lm, src)
+            match m.types[inst.ty.to_u64()] {
+                Type.I64 => TraceValue.I64 { v: tv_as_i64(s).wrapping_neg() }
+                _ => TraceValue.I32 { v: tv_as_i32(s).wrapping_neg() }
+            }
+        }
+        InstKind.FAdd { lhs, rhs } => tv_fadd(lane_get(lm, lhs), lane_get(lm, rhs))
+        InstKind.FSub { lhs, rhs } => tv_fsub(lane_get(lm, lhs), lane_get(lm, rhs))
+        InstKind.FMul { lhs, rhs } => tv_fmul(lane_get(lm, lhs), lane_get(lm, rhs))
+        InstKind.FDiv { lhs, rhs } => tv_fdiv(lane_get(lm, lhs), lane_get(lm, rhs))
+        InstKind.FRem { lhs, rhs } => tv_frem(lane_get(lm, lhs), lane_get(lm, rhs))
+        InstKind.FNeg { src } => tv_fneg(lane_get(lm, src))
+        InstKind.VectorTimesScalar { vec, scalar } => tv_vec_scale(lane_get(lm, vec), tv_as_f32(lane_get(lm, scalar)))
+        InstKind.MatrixTimesVector { mat, vec } => tv_mat_mul_vec(lane_get(lm, mat), lane_get(lm, vec))
+        InstKind.MatrixTimesMatrix { lhs, rhs } => tv_mat_mul_mat(lane_get(lm, lhs), lane_get(lm, rhs))
+        InstKind.Dot { lhs, rhs } => TraceValue.F32 { v: tv_dot(lane_get(lm, lhs), lane_get(lm, rhs)) }
+        InstKind.BitAnd { lhs, rhs } => eval_int_bin(m, inst.ty, 5u32, lane_get(lm, lhs), lane_get(lm, rhs))
+        InstKind.BitOr { lhs, rhs } => eval_int_bin(m, inst.ty, 6u32, lane_get(lm, lhs), lane_get(lm, rhs))
+        InstKind.BitXor { lhs, rhs } => eval_int_bin(m, inst.ty, 7u32, lane_get(lm, lhs), lane_get(lm, rhs))
+        InstKind.BitNot { src } => {
+            let s = lane_get(lm, src)
+            match m.types[inst.ty.to_u64()] {
+                Type.I32 => TraceValue.I32 { v: (tv_as_u32(s) ^ 0xFFFF_FFFFu32).to_i32() }
+                Type.U64 => TraceValue.U64 { v: tv_as_u64(s) ^ 0xFFFF_FFFF_FFFF_FFFFu64 }
+                Type.I64 => TraceValue.I64 { v: (tv_as_u64(s) ^ 0xFFFF_FFFF_FFFF_FFFFu64).to_i64() }
+                _ => TraceValue.U32 { v: tv_as_u32(s) ^ 0xFFFF_FFFFu32 }
+            }
+        }
+        InstKind.Shl { lhs, rhs } => eval_int_bin(m, inst.ty, 8u32, lane_get(lm, lhs), lane_get(lm, rhs))
+        InstKind.ShrLogical { lhs, rhs } => eval_int_bin(m, inst.ty, 9u32, lane_get(lm, lhs), lane_get(lm, rhs))
+        InstKind.ShrArith { lhs, rhs } => eval_int_bin(m, inst.ty, 10u32, lane_get(lm, lhs), lane_get(lm, rhs))
+        InstKind.IEqual { lhs, rhs } => eval_cmp_int(lane_get(lm, lhs), lane_get(lm, rhs), 0u32, false)
+        InstKind.INotEqual { lhs, rhs } => eval_cmp_int(lane_get(lm, lhs), lane_get(lm, rhs), 1u32, false)
+        InstKind.SLessThan { lhs, rhs } => eval_cmp_int(lane_get(lm, lhs), lane_get(lm, rhs), 2u32, true)
+        InstKind.SLessThanEqual { lhs, rhs } => eval_cmp_int(lane_get(lm, lhs), lane_get(lm, rhs), 3u32, true)
+        InstKind.SGreaterThan { lhs, rhs } => eval_cmp_int(lane_get(lm, lhs), lane_get(lm, rhs), 4u32, true)
+        InstKind.SGreaterThanEqual { lhs, rhs } => eval_cmp_int(lane_get(lm, lhs), lane_get(lm, rhs), 5u32, true)
+        InstKind.ULessThan { lhs, rhs } => eval_cmp_int(lane_get(lm, lhs), lane_get(lm, rhs), 2u32, false)
+        InstKind.ULessThanEqual { lhs, rhs } => eval_cmp_int(lane_get(lm, lhs), lane_get(lm, rhs), 3u32, false)
+        InstKind.UGreaterThan { lhs, rhs } => eval_cmp_int(lane_get(lm, lhs), lane_get(lm, rhs), 4u32, false)
+        InstKind.UGreaterThanEqual { lhs, rhs } => eval_cmp_int(lane_get(lm, lhs), lane_get(lm, rhs), 5u32, false)
+        InstKind.FOrdEqual { lhs, rhs } => eval_cmp_f32(lane_get(lm, lhs), lane_get(lm, rhs), 0u32)
+        InstKind.FOrdNotEqual { lhs, rhs } => eval_cmp_f32(lane_get(lm, lhs), lane_get(lm, rhs), 1u32)
+        InstKind.FOrdLessThan { lhs, rhs } => eval_cmp_f32(lane_get(lm, lhs), lane_get(lm, rhs), 2u32)
+        InstKind.FOrdLessThanEqual { lhs, rhs } => eval_cmp_f32(lane_get(lm, lhs), lane_get(lm, rhs), 3u32)
+        InstKind.FOrdGreaterThan { lhs, rhs } => eval_cmp_f32(lane_get(lm, lhs), lane_get(lm, rhs), 4u32)
+        InstKind.FOrdGreaterThanEqual { lhs, rhs } => eval_cmp_f32(lane_get(lm, lhs), lane_get(lm, rhs), 5u32)
+        InstKind.LogicalAnd { lhs, rhs } => TraceValue.Bool { v: tv_as_bool(lane_get(lm, lhs)) && tv_as_bool(lane_get(lm, rhs)) }
+        InstKind.LogicalOr { lhs, rhs } => TraceValue.Bool { v: tv_as_bool(lane_get(lm, lhs)) || tv_as_bool(lane_get(lm, rhs)) }
+        InstKind.LogicalNot { src } => TraceValue.Bool { v: !tv_as_bool(lane_get(lm, src)) }
+        InstKind.IsNan { src } => TraceValue.Bool { v: tv_as_f32(lane_get(lm, src)).is_nan() }
+        InstKind.IsInf { src } => TraceValue.Bool { v: tv_as_f32(lane_get(lm, src)).is_infinite() }
+        InstKind.Select { cond, true_val, false_val } => eval_select(lane_get(lm, cond), lane_get(lm, true_val), lane_get(lm, false_val))
+        InstKind.ConvertFToS { src } => match m.types[inst.ty.to_u64()] {
+            Type.I64 => TraceValue.I64 { v: tv_as_f32(lane_get(lm, src)).to_i64() }
+            _ => TraceValue.I32 { v: tv_as_f32(lane_get(lm, src)).to_i32() }
+        }
+        InstKind.ConvertFToU { src } => match m.types[inst.ty.to_u64()] {
+            Type.U64 => TraceValue.U64 { v: tv_as_f32(lane_get(lm, src)).to_u64() }
+            _ => TraceValue.U32 { v: tv_as_f32(lane_get(lm, src)).to_u32() }
+        }
+        InstKind.ConvertSToF { src } => TraceValue.F32 { v: tv_as_i64(lane_get(lm, src)).to_f32() }
+        InstKind.ConvertUToF { src } => TraceValue.F32 { v: tv_as_u64(lane_get(lm, src)).to_f32() }
+        InstKind.SConvert { src } => match m.types[inst.ty.to_u64()] {
+            Type.I64 => TraceValue.I64 { v: tv_as_i64(lane_get(lm, src)) }
+            Type.U64 => TraceValue.U64 { v: tv_as_i64(lane_get(lm, src)).to_u64() }
+            Type.U32 => TraceValue.U32 { v: tv_as_i32(lane_get(lm, src)).to_u32() }
+            _ => TraceValue.I32 { v: tv_as_i32(lane_get(lm, src)) }
+        }
+        InstKind.UConvert { src } => match m.types[inst.ty.to_u64()] {
+            Type.U64 => TraceValue.U64 { v: tv_as_u64(lane_get(lm, src)) }
+            Type.I64 => TraceValue.I64 { v: tv_as_u64(lane_get(lm, src)).to_i64() }
+            Type.I32 => TraceValue.I32 { v: tv_as_u32(lane_get(lm, src)).to_i32() }
+            _ => TraceValue.U32 { v: tv_as_u32(lane_get(lm, src)) }
+        }
+        InstKind.FConvert { src } => TraceValue.F32 { v: tv_as_f32(lane_get(lm, src)) }
+        InstKind.Bitcast { src } => {
+            let sv = lane_get(lm, src)
+            let bits32: u32 = match sv {
+                TraceValue.F32 { v } => v.to_bits()
+                TraceValue.U32 { v } => v
+                TraceValue.I32 { v } => v.to_u32()
+                _ => tv_as_u32(sv)
+            }
+            match m.types[inst.ty.to_u64()] {
+                Type.F32 => TraceValue.F32 { v: std.f32.from_bits(bits32) }
+                Type.I32 => TraceValue.I32 { v: bits32.to_i32() }
+                Type.U32 => TraceValue.U32 { v: bits32 }
+                Type.U64 => TraceValue.U64 { v: tv_as_u64(sv) }
+                Type.I64 => TraceValue.I64 { v: tv_as_u64(sv).to_i64() }
+                _ => sv
+            }
+        }
+        InstKind.ConvertUToPtr { addr } => {
+            let pointee = match m.types[inst.ty.to_u64()] { Type.Ptr { pointee, .. } => pointee, _ => 0u32 }
+            TraceValue.Ptr { kind: TracePtrKind.PhysicalStorageBuffer, base: 0u32, path: [], bda_addr: tv_as_u64(lane_get(lm, addr)), pointee_ty: pointee }
+        }
+        InstKind.ConvertPtrToU { ptr } => TraceValue.U64 { v: tv_as_u64(lane_get(lm, ptr)) }
+        InstKind.CompositeConstruct { elems } => {
+            let vals: Vec<TraceValue> = [lane_get(lm, e) for e in elems]
+            if inst.ty.to_u64() < m.types.len() && (m.types[inst.ty.to_u64()] is Type.Struct) {
+                TraceValue.Struct { elems: vals }
+            } else {
+                TraceValue.Vec { elems: vals }
+            }
+        }
+        InstKind.CompositeExtract { composite, index } => {
+            let cv = lane_get(lm, composite)
+            match cv {
+                TraceValue.Vec { elems } | TraceValue.Struct { elems } => {
+                    if index.to_u64() < elems.len() { elems[index.to_u64()].clone() } else { TraceValue.Void }
+                }
+                _ => cv
+            }
+        }
+        InstKind.CompositeInsert { elem, composite, index } => {
+            let ev = lane_get(lm, elem)
+            let cv = lane_get(lm, composite)
+            tv_set_path(cv, [index], 0u64, ev)
+        }
+        InstKind.VectorShuffle { v1, v2, components } => {
+            let e1: Vec<TraceValue> = match lane_get(lm, v1) { TraceValue.Vec { elems } => elems, other => [other] }
+            let e2: Vec<TraceValue> = match lane_get(lm, v2) { TraceValue.Vec { elems } => elems, other => [other] }
+            let n1 = e1.len()
+            let out: Vec<TraceValue> = Vec.with_capacity(components.len())
+            for c in components {
+                let ci = c.to_u64()
+                if ci < n1 { out.push(e1[ci].clone()) }
+                else if ci - n1 < e2.len() { out.push(e2[ci - n1].clone()) }
+                else { out.push(TraceValue.F32 { v: 0.0f32 }) }
+            }
+            TraceValue.Vec { elems: out }
+        }
+        InstKind.GlslExt { op, args } => {
+            let avs: Vec<TraceValue> = [lane_get(lm, a) for a in args]
+            eval_glsl_ext(op, avs)
+        }
+        InstKind.Variable { storage } => {
+            let pointee = match m.types[inst.ty.to_u64()] { Type.Ptr { pointee, .. } => pointee, _ => 0u32 }
+            let def_v = tv_default(m, pointee)
+            lm.locals.insert(inst.id, def_v)
+            TraceValue.Ptr { kind: storage_to_ptr_kind(storage), base: inst.id, path: [], bda_addr: 0u64, pointee_ty: pointee }
+        }
+        InstKind.AccessChain { base, indices } => {
+            let bptr = lane_get(lm, base)
+            let idxs: Vec<u32> = [tv_as_u32(lane_get(lm, i)) for i in indices]
+            step_access_chain(m, bptr, idxs, inst.ty)
+        }
+        InstKind.Load { ptr, .. } => {
+            eval_load_ptr(m, lane_get(lm, ptr), lm, push_bytes, wg_mem, storage_mem)
+        }
+        InstKind.Store { ptr, val, .. } => {
+            let sv = lane_get(lm, val)
+            eval_store_ptr(m, lane_get(lm, ptr), sv, mut lm, mut wg_mem, mut storage_mem)
+            sv
+        }
+        InstKind.CopyObject { src, .. } => lane_get(lm, src)
+        InstKind.AtomicLoad { ptr } => {
+            eval_load_ptr(m, lane_get(lm, ptr), lm, push_bytes, wg_mem, storage_mem)
+        }
+        InstKind.AtomicStore { ptr, val } => {
+            let sv = lane_get(lm, val)
+            eval_store_ptr(m, lane_get(lm, ptr), sv, mut lm, mut wg_mem, mut storage_mem)
+            sv
+        }
+        InstKind.AtomicIAdd { ptr, val } => {
+            let pv = lane_get(lm, ptr)
+            let cur = eval_load_ptr(m, pv, lm, push_bytes, wg_mem, storage_mem)
+            let dv = lane_get(lm, val)
+            let next = eval_int_bin(m, inst.ty, 0u32, cur, dv)
+            eval_store_ptr(m, pv, next, mut lm, mut wg_mem, mut storage_mem)
+            cur
+        }
+        InstKind.AtomicUMin { ptr, val } => {
+            let pv = lane_get(lm, ptr)
+            let cur = eval_load_ptr(m, pv, lm, push_bytes, wg_mem, storage_mem)
+            let dv = lane_get(lm, val)
+            let next = if tv_as_u64(dv) < tv_as_u64(cur) { dv } else { cur.clone() }
+            eval_store_ptr(m, pv, next, mut lm, mut wg_mem, mut storage_mem)
+            cur
+        }
+        InstKind.AtomicUMax { ptr, val } => {
+            let pv = lane_get(lm, ptr)
+            let cur = eval_load_ptr(m, pv, lm, push_bytes, wg_mem, storage_mem)
+            let dv = lane_get(lm, val)
+            let next = if tv_as_u64(dv) > tv_as_u64(cur) { dv } else { cur.clone() }
+            eval_store_ptr(m, pv, next, mut lm, mut wg_mem, mut storage_mem)
+            cur
+        }
+        InstKind.AtomicExchange { ptr, val } => {
+            let pv = lane_get(lm, ptr)
+            let cur = eval_load_ptr(m, pv, lm, push_bytes, wg_mem, storage_mem)
+            let dv = lane_get(lm, val)
+            eval_store_ptr(m, pv, dv, mut lm, mut wg_mem, mut storage_mem)
+            cur
+        }
+        InstKind.AtomicCompareExchange { ptr, expected, desired } => {
+            let pv = lane_get(lm, ptr)
+            let cur = eval_load_ptr(m, pv, lm, push_bytes, wg_mem, storage_mem)
+            if tv_as_u64(cur) == tv_as_u64(lane_get(lm, expected)) {
+                eval_store_ptr(m, pv, lane_get(lm, desired), mut lm, mut wg_mem, mut storage_mem)
+            }
+            cur
+        }
+        InstKind.AtomicAnd { ptr, val } => {
+            let pv = lane_get(lm, ptr)
+            let cur = eval_load_ptr(m, pv, lm, push_bytes, wg_mem, storage_mem)
+            let next = eval_int_bin(m, inst.ty, 5u32, cur, lane_get(lm, val))
+            eval_store_ptr(m, pv, next, mut lm, mut wg_mem, mut storage_mem)
+            cur
+        }
+        InstKind.AtomicOr { ptr, val } => {
+            let pv = lane_get(lm, ptr)
+            let cur = eval_load_ptr(m, pv, lm, push_bytes, wg_mem, storage_mem)
+            let next = eval_int_bin(m, inst.ty, 6u32, cur, lane_get(lm, val))
+            eval_store_ptr(m, pv, next, mut lm, mut wg_mem, mut storage_mem)
+            cur
+        }
+        InstKind.Phi { incoming } => {
+            let chosen = TraceValue.Void
+            for (vid, pred) in incoming {
+                if pred == prev_bb { chosen = lane_get(lm, vid); break }
+            }
+            chosen
+        }
+        InstKind.SliceBoundsCheck { .. } | InstKind.ControlBarrier { .. } => TraceValue.Void
+        _ => TraceValue.Void
+    }
+    if inst.id != 0u32 {
+        lm.vals.insert(inst.id, res.clone())
+    }
+    res
+}
+
+/// Register every global variable pointer into `lm.vals` and pre-hoist all function-local constants.
+priv fn seed_globals_and_consts(m: Module, func: Func, mut lm: LaneMem) {
+    for g in m.globals {
+        let pointee = if g.ptr_ty.to_u64() < m.types.len() {
+            match m.types[g.ptr_ty.to_u64()] { Type.Ptr { pointee, .. } => pointee, _ => 0u32 }
+        } else { 0u32 }
+        lm.vals.insert(g.id, TraceValue.Ptr {
+            kind: storage_to_ptr_kind(g.storage),
+            base: g.id,
+            path: [],
+            bda_addr: 0u64,
+            pointee_ty: pointee,
+        })
+    }
+    // Pre-seed global constants hoisted across all functions (since SPIR-V hoists OpConstant globally).
+    for f in m.funcs {
+        for blk in f.blocks {
+            for inst in blk.insts {
+                match inst.kind {
+                    InstKind.ConstBool { value } => lm.vals.insert(inst.id, TraceValue.Bool { v: value })
+                    InstKind.ConstI32 { value } => lm.vals.insert(inst.id, TraceValue.I32 { v: value })
+                    InstKind.ConstU32 { value } => lm.vals.insert(inst.id, TraceValue.U32 { v: value })
+                    InstKind.ConstI64 { value } => lm.vals.insert(inst.id, TraceValue.I64 { v: value })
+                    InstKind.ConstU64 { value } => lm.vals.insert(inst.id, TraceValue.U64 { v: value })
+                    InstKind.ConstF16 { bits } => lm.vals.insert(inst.id, TraceValue.F32 { v: std.f32.from_bits(bits) })
+                    InstKind.ConstF32 { bits } => lm.vals.insert(inst.id, TraceValue.F32 { v: std.f32.from_bits(bits) })
+                    InstKind.SpecConstBool { value, .. } => lm.vals.insert(inst.id, TraceValue.Bool { v: value })
+                    InstKind.SpecConstI32 { value, .. } => lm.vals.insert(inst.id, TraceValue.I32 { v: value })
+                    InstKind.SpecConstU32 { value, .. } => lm.vals.insert(inst.id, TraceValue.U32 { v: value })
+                    InstKind.SpecConstI64 { value, .. } => lm.vals.insert(inst.id, TraceValue.I64 { v: value })
+                    InstKind.SpecConstU64 { value, .. } => lm.vals.insert(inst.id, TraceValue.U64 { v: value })
+                    InstKind.SpecConstF16 { bits, .. } => lm.vals.insert(inst.id, TraceValue.F32 { v: std.f32.from_bits(bits) })
+                    InstKind.SpecConstF32 { bits, .. } => lm.vals.insert(inst.id, TraceValue.F32 { v: std.f32.from_bits(bits) })
+                    _ => ()
+                }
+            }
+        }
+    }
+    for f in m.funcs {
+        for blk in f.blocks {
+            for inst in blk.insts {
+                if inst.kind is InstKind.ConstComposite { elems } {
+                    lm.vals.insert(inst.id, TraceValue.Vec { elems: [lane_get(lm, e) for e in elems] })
+                }
+            }
+        }
+    }
+    // Pre-allocate Function-scope variables across all blocks (SPIR-V §2.16.1 hoists them to entry).
+    for blk in func.blocks {
+        for inst in blk.insts {
+            if inst.kind is InstKind.Variable { storage } {
+                let pointee = match m.types[inst.ty.to_u64()] { Type.Ptr { pointee, .. } => pointee, _ => 0u32 }
+                lm.locals.insert(inst.id, tv_default(m, pointee))
+                lm.vals.insert(inst.id, TraceValue.Ptr {
+                    kind: storage_to_ptr_kind(storage), base: inst.id, path: [], bda_addr: 0u64, pointee_ty: pointee,
+                })
+            }
+        }
+    }
+}
+
+priv fn find_block_idx(func: Func, bb_id: u32) -> Option<u64> {
+    for i in 0u64..func.blocks.len() {
+        if func.blocks[i].id == bb_id { return Option.Some(i) }
+    }
+    Option.None
+}
+
+/// Evaluate a pure/memory helper function synchronously on one lane (used by `FunctionCall`).
+priv fn eval_helper_single(
+    m: Module,
+    callee_id: u32,
+    args: Vec<TraceValue>,
+    push_bytes: [u8],
+    mut wg_mem: Map<u32, TraceValue>,
+    mut storage_mem: Map<u64, Vec<u8>>,
+    depth: u32,
+) -> TraceValue {
+    if depth > 16u32 { return TraceValue.Void }
+    let Option.Some(fi) = spirv_find_func(m, callee_id) else { return TraceValue.Void }
+    let func = m.funcs[fi]
+    if func.blocks.len() == 0u64 { return TraceValue.Void }
+    let lm = LaneMem {
+        vals: Map.new<u32, TraceValue>(),
+        locals: Map.new<u32, TraceValue>(),
+        inputs: Map.new<u32, TraceValue>(),
+        outputs: Map.new<u32, TraceValue>(),
+    }
+    seed_globals_and_consts(m, func, mut lm)
+    for pi in 0u64..func.params.len() {
+        if pi < args.len() { lm.vals.insert(func.params[pi].0, args[pi].clone()) }
+    }
+    let cur_bb = func.blocks[0].id
+    let prev_bb: u32 = 0u32
+    let guard: u32 = 0u32
+    while guard < 10000u32 {
+        guard += 1u32
+        let Option.Some(bi) = find_block_idx(func, cur_bb) else { break }
+        let blk = func.blocks[bi]
+        for inst in blk.insts {
+            if inst.kind is InstKind.Variable { continue }
+            if inst.kind is InstKind.FunctionCall { callee, args: cargs } {
+                let cavs: Vec<TraceValue> = [lane_get(lm, a) for a in cargs]
+                let rv = eval_helper_single(m, callee, cavs, push_bytes, mut wg_mem, mut storage_mem, depth + 1u32)
+                if inst.id != 0u32 { lm.vals.insert(inst.id, rv) }
+            } else {
+                let _ = eval_lane_inst(m, inst, prev_bb, mut lm, push_bytes, mut wg_mem, mut storage_mem)
+            }
+        }
+        prev_bb = cur_bb
+        match blk.term {
+            Term.Branch { target } => { cur_bb = target }
+            Term.BranchConditional { cond, true_bb, false_bb }
+            | Term.SelectionMergeBranch { cond, true_bb, false_bb, .. }
+            | Term.LoopMergeCond { cond, true_bb, false_bb, .. } => {
+                cur_bb = if tv_as_bool(lane_get(lm, cond)) { true_bb } else { false_bb }
+            }
+            Term.LoopMergeBranch { body_bb, .. } => { cur_bb = body_bb }
+            Term.ReturnValue { val } => return lane_get(lm, val)
+            Term.Return | Term.EmitMeshTasksEXT { .. } | Term.Unreachable => return TraceValue.Void
+        }
+    }
+    TraceValue.Void
+}
+
+// ---------------------------------------------------------------------------
+// 1. 2×2 Pixel Quad Fragment Tracer (`trace_pixel`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct QuadMergeFrame {
+    priv merge_bb: u32
+    priv saved_active: [bool; 4]
+    priv pending_bb: Option<u32>
+    priv pending_mask: [bool; 4]
+}
+
+priv fn mask_any(m: [bool; 4]) -> bool { m[0] || m[1] || m[2] || m[3] }
+
+/// Trace a single fragment pixel `(x, y)` by stepping all 4 lanes of its enclosing 2×2 pixel quad
+/// `[(qx, qy), (qx+1, qy), (qx, qy+1), (qx+1, qy+1)]` in lockstep for exact `DPdx`/`DPdy`/`Fwidth`.
+pub fn trace_pixel(
+    m: Module,
+    entry_name: str,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    push_bytes: [u8],
+) -> PixelTrace fails { ShaderError } {
+    let ep_idx: Option<u64> = for i in 0u64..m.entry_points.len() {
+        if entry_name == "" || m.entry_points[i].name == entry_name { break Option.Some(i) }
+    } else { Option.None }
+    let Option.Some(ei) = ep_idx else { fail ShaderError { message: "entry point `${entry_name}` not found in SpirvModule" } }
+    let ep = m.entry_points[ei]
+    if !(ep.stage is Stage.Fragment) {
+        fail ShaderError { message: "trace_pixel requires a Fragment entry point (got non-Fragment `${ep.name}`)" }
+    }
+    let Option.Some(fi) = spirv_find_func(m, ep.func_id) else {
+        fail ShaderError { message: "entry function ID ${ep.func_id} not found" }
+    }
+    let func = m.funcs[fi]
+    if func.blocks.len() == 0u64 { fail ShaderError { message: "fragment entry `${ep.name}` has no blocks" } }
+
+    let qx = x & 0xFFFF_FFFEu32
+    let qy = y & 0xFFFF_FFFEu32
+    let target_lane = ((y & 1u32) << 1u32) | (x & 1u32)
+    let lane_coords: [[u32; 2]; 4] = [
+        [qx, qy],
+        [qx + 1u32, qy],
+        [qx, qy + 1u32],
+        [qx + 1u32, qy + 1u32],
+    ]
+    let wf = if width > 0u32 { width.to_f32() } else { 1.0f32 }
+    let hf = if height > 0u32 { height.to_f32() } else { 1.0f32 }
+
+    let lanes: Vec<LaneMem> = Vec.with_capacity(4u64)
+    let primary_out_var: Option<u32> = Option.None
+    for g in m.globals {
+        if g.storage is StorageClass.Output {
+            if g.location is Option.Some(0u32) || primary_out_var is Option.None {
+                primary_out_var = Option.Some(g.id)
+            }
+        }
+    }
+
+    for li in 0u64..4u64 {
+        let lm = LaneMem {
+            vals: Map.new<u32, TraceValue>(),
+            locals: Map.new<u32, TraceValue>(),
+            inputs: Map.new<u32, TraceValue>(),
+            outputs: Map.new<u32, TraceValue>(),
+        }
+        seed_globals_and_consts(m, func, mut lm)
+        let lx = lane_coords[li][0].to_f32() + 0.5f32
+        let ly = lane_coords[li][1].to_f32() + 0.5f32
+        for g in m.globals {
+            let pointee = if g.ptr_ty.to_u64() < m.types.len() {
+                match m.types[g.ptr_ty.to_u64()] { Type.Ptr { pointee, .. } => pointee, _ => 0u32 }
+            } else { 0u32 }
+            if g.storage is StorageClass.Input {
+                let init_v: TraceValue = match g.builtin {
+                    Option.Some(Builtin.FragCoord) => TraceValue.Vec { elems: [
+                        TraceValue.F32 { v: lx }, TraceValue.F32 { v: ly },
+                        TraceValue.F32 { v: 0.0f32 }, TraceValue.F32 { v: 1.0f32 },
+                    ] }
+                    _ => {
+                        if g.location is Option.Some(0u32) && pointee.to_u64() < m.types.len() {
+                            match m.types[pointee.to_u64()] {
+                                Type.Vec { lanes: 2u32, .. } => TraceValue.Vec { elems: [
+                                    TraceValue.F32 { v: lx / wf }, TraceValue.F32 { v: ly / hf },
+                                ] }
+                                _ => tv_default(m, pointee)
+                            }
+                        } else {
+                            tv_default(m, pointee)
+                        }
+                    }
+                }
+                lm.inputs.insert(g.id, init_v)
+            } else if g.storage is StorageClass.Output {
+                lm.outputs.insert(g.id, tv_default(m, pointee))
+            }
+        }
+        lanes.push(lm)
+    }
+
+    let wg_mem = Map.new<u32, TraceValue>()
+    let storage_mem = Map.new<u64, Vec<u8>>()
+    let steps: Vec<PixelTraceStep> = []
+    let step_no: u32 = 0u32
+
+    let cur_bb = func.blocks[0].id
+    let prev_bb: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+    let active: [bool; 4] = [true, true, true, true]
+    let merge_stack: Vec<QuadMergeFrame> = []
+    let guard: u32 = 0u32
+
+    while guard < 10000u32 && mask_any(active) {
+        guard += 1u32
+        // Check if we reached the top-of-stack selection reconvergence block.
+        let popped_pending = false
+        while merge_stack.len() > 0u64 {
+            let top_idx = merge_stack.len() - 1u64
+            if merge_stack[top_idx].merge_bb != cur_bb { break }
+            match merge_stack[top_idx].pending_bb {
+                Option.Some(pbb) => {
+                    let pmask = merge_stack[top_idx].pending_mask
+                    merge_stack[top_idx].pending_bb = Option.None
+                    cur_bb = pbb
+                    active = pmask
+                    popped_pending = true
+                    break
+                }
+                Option.None => {
+                    let frame = merge_stack.pop() ?? QuadMergeFrame { merge_bb: 0u32, saved_active: [false, false, false, false], pending_bb: Option.None, pending_mask: [false, false, false, false] }
+                    active = frame.saved_active
+                }
+            }
+        }
+        if popped_pending { continue }
+
+        let Option.Some(bi) = find_block_idx(func, cur_bb) else { break }
+        let blk = func.blocks[bi]
+        for inst in blk.insts {
+            if inst.kind is InstKind.Variable { continue }
+            let quad_vals: Vec<TraceValue> = Vec.with_capacity(4u64)
+            match inst.kind {
+                InstKind.DPdx { src } => {
+                    let v0 = lane_get(lanes[0], src)
+                    let v1 = lane_get(lanes[1], src)
+                    let v2 = lane_get(lanes[2], src)
+                    let v3 = lane_get(lanes[3], src)
+                    let dx_top = tv_fsub(v1, v0)
+                    let dx_bot = tv_fsub(v3, v2)
+                    let res4: Vec<TraceValue> = [dx_top.clone(), dx_top, dx_bot.clone(), dx_bot]
+                    for li in 0u64..4u64 {
+                        if active[li] && inst.id != 0u32 {
+                            let l = lanes[li].clone()
+                            l.vals.insert(inst.id, res4[li].clone())
+                            lanes[li] = l
+                        }
+                        quad_vals.push(res4[li].clone())
+                    }
+                }
+                InstKind.DPdy { src } => {
+                    let v0 = lane_get(lanes[0], src)
+                    let v1 = lane_get(lanes[1], src)
+                    let v2 = lane_get(lanes[2], src)
+                    let v3 = lane_get(lanes[3], src)
+                    let dy_left = tv_fsub(v2, v0)
+                    let dy_right = tv_fsub(v3, v1)
+                    let res4: Vec<TraceValue> = [dy_left.clone(), dy_right.clone(), dy_left, dy_right]
+                    for li in 0u64..4u64 {
+                        if active[li] && inst.id != 0u32 {
+                            let l = lanes[li].clone()
+                            l.vals.insert(inst.id, res4[li].clone())
+                            lanes[li] = l
+                        }
+                        quad_vals.push(res4[li].clone())
+                    }
+                }
+                InstKind.Fwidth { src } => {
+                    let v0 = lane_get(lanes[0], src)
+                    let v1 = lane_get(lanes[1], src)
+                    let v2 = lane_get(lanes[2], src)
+                    let v3 = lane_get(lanes[3], src)
+                    let dx_top = tv_fabs(tv_fsub(v1, v0))
+                    let dx_bot = tv_fabs(tv_fsub(v3, v2))
+                    let dy_left = tv_fabs(tv_fsub(v2, v0))
+                    let dy_right = tv_fabs(tv_fsub(v3, v1))
+                    let res4: Vec<TraceValue> = [
+                        tv_fadd(dx_top, dy_left),
+                        tv_fadd(dx_top, dy_right),
+                        tv_fadd(dx_bot, dy_left),
+                        tv_fadd(dx_bot, dy_right),
+                    ]
+                    for li in 0u64..4u64 {
+                        if active[li] && inst.id != 0u32 {
+                            let l = lanes[li].clone()
+                            l.vals.insert(inst.id, res4[li].clone())
+                            lanes[li] = l
+                        }
+                        quad_vals.push(res4[li].clone())
+                    }
+                }
+                InstKind.FunctionCall { callee, args } => {
+                    for li in 0u64..4u64 {
+                        if active[li] {
+                            let cavs: Vec<TraceValue> = [lane_get(lanes[li], a) for a in args]
+                            let rv = eval_helper_single(m, callee, cavs, push_bytes, mut wg_mem, mut storage_mem, 0u32)
+                            if inst.id != 0u32 {
+                                let l = lanes[li].clone()
+                                l.vals.insert(inst.id, rv.clone())
+                                lanes[li] = l
+                            }
+                            quad_vals.push(rv)
+                        } else {
+                            quad_vals.push(TraceValue.Void)
+                        }
+                    }
+                }
+                _ => {
+                    for li in 0u64..4u64 {
+                        if active[li] {
+                            let l = lanes[li].clone()
+                            let rv = eval_lane_inst(m, inst, prev_bb[li], mut l, push_bytes, mut wg_mem, mut storage_mem)
+                            lanes[li] = l
+                            quad_vals.push(rv)
+                        } else {
+                            quad_vals.push(TraceValue.Void)
+                        }
+                    }
+                }
+            }
+            // Record trace step for value-producing ops and side-effecting stores.
+            let should_log = inst.id != 0u32 || (inst.kind is InstKind.Store);
+            if should_log {
+                let (f_str, l_no, c_no) = loc_parts(inst.loc)
+                steps.push(PixelTraceStep {
+                    step: step_no,
+                    file: f_str,
+                    line: l_no,
+                    col: c_no,
+                    op: inst_op_name(inst.kind),
+                    id: inst.id,
+                    value: quad_vals[target_lane.to_u64()].clone(),
+                    quad_lanes: quad_vals,
+                })
+                step_no += 1u32
+            }
+        }
+        for li in 0u64..4u64 {
+            if active[li] { prev_bb[li] = cur_bb }
+        }
+        match blk.term {
+            Term.Branch { target } => { cur_bb = target }
+            Term.LoopMergeBranch { body_bb, .. } => { cur_bb = body_bb }
+            Term.SelectionMergeBranch { merge_bb, cond, true_bb, false_bb } => {
+                let t_mask: [bool; 4] = [false, false, false, false]
+                let f_mask: [bool; 4] = [false, false, false, false]
+                for li in 0u64..4u64 {
+                    if active[li] {
+                        if tv_as_bool(lane_get(lanes[li], cond)) { t_mask[li] = true } else { f_mask[li] = true }
+                    }
+                }
+                if mask_any(t_mask) && mask_any(f_mask) {
+                    if true_bb == merge_bb {
+                        merge_stack.push(QuadMergeFrame { merge_bb, saved_active: active, pending_bb: Option.None, pending_mask: [false, false, false, false] })
+                        active = f_mask
+                        cur_bb = false_bb
+                    } else if false_bb == merge_bb {
+                        merge_stack.push(QuadMergeFrame { merge_bb, saved_active: active, pending_bb: Option.None, pending_mask: [false, false, false, false] })
+                        active = t_mask
+                        cur_bb = true_bb
+                    } else {
+                        merge_stack.push(QuadMergeFrame { merge_bb, saved_active: active, pending_bb: Option.Some(false_bb), pending_mask: f_mask })
+                        active = t_mask
+                        cur_bb = true_bb
+                    }
+                } else if mask_any(t_mask) {
+                    cur_bb = true_bb
+                } else {
+                    cur_bb = false_bb
+                }
+            }
+            Term.BranchConditional { cond, true_bb, false_bb }
+            | Term.LoopMergeCond { cond, true_bb, false_bb, .. } => {
+                let t_mask: [bool; 4] = [false, false, false, false]
+                let f_mask: [bool; 4] = [false, false, false, false]
+                for li in 0u64..4u64 {
+                    if active[li] {
+                        if tv_as_bool(lane_get(lanes[li], cond)) { t_mask[li] = true } else { f_mask[li] = true }
+                    }
+                }
+                if mask_any(t_mask) {
+                    active = t_mask
+                    cur_bb = true_bb
+                } else {
+                    active = f_mask
+                    cur_bb = false_bb
+                }
+            }
+            Term.Return | Term.ReturnValue { .. } | Term.EmitMeshTasksEXT { .. } | Term.Unreachable => {
+                if merge_stack.len() > 0u64 {
+                    let top_idx = merge_stack.len() - 1u64
+                    cur_bb = merge_stack[top_idx].merge_bb
+                } else {
+                    break
+                }
+            }
+        }
+    }
+
+    let output_color: [[f32; 4]; 4] = [
+        [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+    ]
+    if primary_out_var is Option.Some(ovid) {
+        for li in 0u64..4u64 {
+            if lanes[li].outputs.lookup(ovid) is Option.Some(ov) {
+                output_color[li] = tv_as_vec4_f32(ov)
+            }
+        }
+    }
+
+    PixelTrace {
+        entry: ep.name.clone(),
+        target_pixel: [x, y],
+        quad_origin: [qx, qy],
+        target_lane,
+        output_color,
+        steps,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Barrier-Synchronized Compute Workgroup Tracer (`trace_workgroup`)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Copy)
+priv enum InvocStop {
+    Running
+    AtBarrier
+    AtSubgroup
+    Done
+}
+
+priv struct WgInvocState {
+    priv local_id: [u32; 3]
+    priv global_id: [u32; 3]
+    priv lm: LaneMem
+    priv cur_bb: u32
+    priv prev_bb: u32
+    priv inst_idx: u64
+    priv stop: InvocStop
+    priv barrier_line: u32
+    priv pending_sg_inst: Option<Inst>
+    priv epoch_bindings: Vec<WorkgroupBindingStep>
+    priv next_step: u32
+}
+
+priv fn snapshot_wg_shared(m: Module, wg_mem: Map<u32, TraceValue>) -> Vec<SharedVarSnapshot> {
+    let out: Vec<SharedVarSnapshot> = []
+    for g in m.globals {
+        if g.storage is StorageClass.Workgroup {
+            let v = wg_mem.lookup(g.id) ?? TraceValue.Void
+            out.push(SharedVarSnapshot { name: g.name.clone(), value: v })
+        }
+    }
+    out
+}
+
+/// Step one compute workgroup invocation forward until `ControlBarrier`, `GroupNonUniform*`, or `Return`.
+priv fn step_wg_invocation(
+    m: Module,
+    func: Func,
+    mut inv: WgInvocState,
+    push_bytes: [u8],
+    mut wg_mem: Map<u32, TraceValue>,
+    mut storage_mem: Map<u64, Vec<u8>>,
+) {
+    let guard: u32 = 0u32
+    while inv.stop == InvocStop.Running && guard < 10000u32 {
+        guard += 1u32
+        let Option.Some(bi) = find_block_idx(func, inv.cur_bb) else {
+            inv.stop = InvocStop.Done
+            return
+        }
+        let blk = func.blocks[bi]
+        while inv.inst_idx < blk.insts.len() {
+            let inst = blk.insts[inv.inst_idx]
+            inv.inst_idx += 1u64
+            if inst.kind is InstKind.Variable { continue }
+            match inst.kind {
+                InstKind.ControlBarrier { .. } => {
+                    let (f_str, l_no, c_no) = loc_parts(inst.loc)
+                    inv.barrier_line = l_no
+                    inv.epoch_bindings.push(WorkgroupBindingStep {
+                        step: inv.next_step, file: f_str, line: l_no, col: c_no,
+                        op: "ControlBarrier", id: 0u32, value: TraceValue.Void,
+                    })
+                    inv.next_step += 1u32
+                    inv.stop = InvocStop.AtBarrier
+                    return
+                }
+                InstKind.GroupNonUniformFAdd { .. }
+                | InstKind.GroupNonUniformIAdd { .. }
+                | InstKind.GroupNonUniformElect => {
+                    inv.pending_sg_inst = Option.Some(inst.clone())
+                    inv.stop = InvocStop.AtSubgroup
+                    return
+                }
+                InstKind.FunctionCall { callee, args } => {
+                    let cavs: Vec<TraceValue> = [lane_get(inv.lm, a) for a in args]
+                    let rv = eval_helper_single(m, callee, cavs, push_bytes, mut wg_mem, mut storage_mem, 0u32)
+                    if inst.id != 0u32 { inv.lm.vals.insert(inst.id, rv.clone()) }
+                    let (f_str, l_no, c_no) = loc_parts(inst.loc)
+                    inv.epoch_bindings.push(WorkgroupBindingStep {
+                        step: inv.next_step, file: f_str, line: l_no, col: c_no,
+                        op: "FunctionCall", id: inst.id, value: rv,
+                    })
+                    inv.next_step += 1u32
+                }
+                _ => {
+                    let rv = eval_lane_inst(m, inst, inv.prev_bb, mut inv.lm, push_bytes, mut wg_mem, mut storage_mem)
+                    if inst.id != 0u32 || (inst.kind is InstKind.Store) {
+                        let (f_str, l_no, c_no) = loc_parts(inst.loc)
+                        inv.epoch_bindings.push(WorkgroupBindingStep {
+                            step: inv.next_step, file: f_str, line: l_no, col: c_no,
+                            op: inst_op_name(inst.kind), id: inst.id, value: rv,
+                        })
+                        inv.next_step += 1u32
+                    }
+                }
+            }
+        }
+        inv.prev_bb = inv.cur_bb
+        inv.inst_idx = 0u64
+        match blk.term {
+            Term.Branch { target } => { inv.cur_bb = target }
+            Term.LoopMergeBranch { body_bb, .. } => { inv.cur_bb = body_bb }
+            Term.BranchConditional { cond, true_bb, false_bb }
+            | Term.SelectionMergeBranch { cond, true_bb, false_bb, .. }
+            | Term.LoopMergeCond { cond, true_bb, false_bb, .. } => {
+                inv.cur_bb = if tv_as_bool(lane_get(inv.lm, cond)) { true_bb } else { false_bb }
+            }
+            Term.Return | Term.ReturnValue { .. } | Term.EmitMeshTasksEXT { .. } | Term.Unreachable => {
+                inv.stop = InvocStop.Done
+                return
+            }
+        }
+    }
+}
+
+/// Trace all `local_size_x * local_size_y * local_size_z` invocations of compute workgroup
+/// `(wg_x, wg_y, wg_z)` across explicit `ControlBarrier` epochs, recording shared memory
+/// snapshots, subgroup reductions, BDA memory updates, and per-invocation bindings as JSON.
+pub fn trace_workgroup(
+    m: Module,
+    entry_name: str,
+    wg_x: u32,
+    wg_y: u32,
+    wg_z: u32,
+    push_bytes: [u8],
+    storage_mem: Map<u64, Vec<u8>>,
+) -> WorkgroupTrace fails { ShaderError } {
+    let ep_idx: Option<u64> = for i in 0u64..m.entry_points.len() {
+        if entry_name == "" || m.entry_points[i].name == entry_name { break Option.Some(i) }
+    } else { Option.None }
+    let Option.Some(ei) = ep_idx else { fail ShaderError { message: "entry point `${entry_name}` not found in SpirvModule" } }
+    let ep = m.entry_points[ei]
+    let Stage.Compute { x: lx, y: ly, z: lz } = ep.stage else {
+        fail ShaderError { message: "trace_workgroup requires a Compute entry point (got non-Compute `${ep.name}`)" }
+    }
+    let Option.Some(fi) = spirv_find_func(m, ep.func_id) else {
+        fail ShaderError { message: "entry function ID ${ep.func_id} not found" }
+    }
+    let func = m.funcs[fi]
+    if func.blocks.len() == 0u64 { fail ShaderError { message: "compute entry `${ep.name}` has no blocks" } }
+
+    let total_invocs = lx.to_u64() * ly.to_u64() * lz.to_u64()
+    if total_invocs == 0u64 || total_invocs > 1024u64 {
+        fail ShaderError { message: "workgroup local_size (${lx}, ${ly}, ${lz}) = ${total_invocs} invocations out of tracer range 1..=1024" }
+    }
+
+    // Initialize shared Workgroup memory variables.
+    let wg_mem = Map.new<u32, TraceValue>()
+    for g in m.globals {
+        if g.storage is StorageClass.Workgroup {
+            let pointee = if g.ptr_ty.to_u64() < m.types.len() {
+                match m.types[g.ptr_ty.to_u64()] { Type.Ptr { pointee, .. } => pointee, _ => 0u32 }
+            } else { 0u32 }
+            wg_mem.insert(g.id, tv_default(m, pointee))
+        }
+    }
+
+    // Clone mutable working copy of BDA storage memory.
+    let mem = Map.new<u64, Vec<u8>>()
+    let mkeys = storage_mem.keys_view()
+    for ki in 0u64..mkeys.len() {
+        let k = mkeys[ki]
+        if storage_mem.lookup(k) is Option.Some(buf) { mem.insert(k, buf.clone()) }
+    }
+
+    // Initialize per-invocation states.
+    let invocs: Vec<WgInvocState> = Vec.with_capacity(total_invocs)
+    let entry_bb = func.blocks[0].id
+    for iz in 0u32..lz {
+        for iy in 0u32..ly {
+            for ix in 0u32..lx {
+                let gx = wg_x * lx + ix
+                let gy = wg_y * ly + iy
+                let gz = wg_z * lz + iz
+                let lm = LaneMem {
+                    vals: Map.new<u32, TraceValue>(),
+                    locals: Map.new<u32, TraceValue>(),
+                    inputs: Map.new<u32, TraceValue>(),
+                    outputs: Map.new<u32, TraceValue>(),
+                }
+                seed_globals_and_consts(m, func, mut lm)
+                for g in m.globals {
+                    if g.storage is StorageClass.Input {
+                        match g.builtin {
+                            Option.Some(Builtin.LocalInvocationId) => lm.inputs.insert(g.id, TraceValue.Vec { elems: [
+                                TraceValue.U32 { v: ix }, TraceValue.U32 { v: iy }, TraceValue.U32 { v: iz },
+                            ] })
+                            Option.Some(Builtin.GlobalInvocationId) => lm.inputs.insert(g.id, TraceValue.Vec { elems: [
+                                TraceValue.U32 { v: gx }, TraceValue.U32 { v: gy }, TraceValue.U32 { v: gz },
+                            ] })
+                            Option.Some(Builtin.WorkgroupId) => lm.inputs.insert(g.id, TraceValue.Vec { elems: [
+                                TraceValue.U32 { v: wg_x }, TraceValue.U32 { v: wg_y }, TraceValue.U32 { v: wg_z },
+                            ] })
+                            _ => ()
+                        }
+                    }
+                }
+                invocs.push(WgInvocState {
+                    local_id: [ix, iy, iz],
+                    global_id: [gx, gy, gz],
+                    lm,
+                    cur_bb: entry_bb,
+                    prev_bb: 0u32,
+                    inst_idx: 0u64,
+                    stop: InvocStop.Running,
+                    barrier_line: 0u32,
+                    pending_sg_inst: Option.None,
+                    epoch_bindings: [],
+                    next_step: 0u32,
+                })
+            }
+        }
+    }
+
+    let epochs: Vec<WorkgroupEpoch> = []
+    let epoch_no: u32 = 0u32
+    let sg_size: u64 = 32u64
+
+    while epoch_no < 256u32 {
+        let any_running = for inv in invocs { if inv.stop == InvocStop.Running { break true } } else { false }
+        if !any_running { break }
+
+        // Run all invocations in the current epoch, resolving any intra-epoch subgroup collectives.
+        let sub_guard: u32 = 0u32
+        while sub_guard < 1024u32 {
+            sub_guard += 1u32
+            for st in mut invocs {
+                if st.stop == InvocStop.Running {
+                    step_wg_invocation(m, func, mut st, push_bytes, mut wg_mem, mut mem)
+                }
+            }
+            let any_sg = for inv in invocs { if inv.stop == InvocStop.AtSubgroup { break true } } else { false }
+            if !any_sg { break }
+
+            // Resolve subgroup collectives per subgroup slice of up to `sg_size` lanes.
+            let sg_base: u64 = 0u64
+            while sg_base < invocs.len() {
+                let sg_end = if sg_base + sg_size < invocs.len() { sg_base + sg_size } else { invocs.len() }
+                let first_active: Option<u64> = Option.None
+                let fsum: f32 = 0.0f32
+                let usum: u32 = 0u32
+                let has_sg_op = false
+                for ii in sg_base..sg_end {
+                    if invocs[ii].stop == InvocStop.AtSubgroup {
+                        if first_active is Option.None { first_active = Option.Some(ii) }
+                        if invocs[ii].pending_sg_inst is Option.Some(sgi) {
+                            has_sg_op = true
+                            match sgi.kind {
+                                InstKind.GroupNonUniformFAdd { val } => {
+                                    fsum = fsum + tv_as_f32(lane_get(invocs[ii].lm, val))
+                                }
+                                InstKind.GroupNonUniformIAdd { val } => {
+                                    usum = usum.wrapping_add(tv_as_u32(lane_get(invocs[ii].lm, val)))
+                                }
+                                _ => ()
+                            }
+                        }
+                    }
+                }
+                if has_sg_op {
+                    for ii in sg_base..sg_end {
+                        if invocs[ii].stop == InvocStop.AtSubgroup {
+                            if invocs[ii].pending_sg_inst is Option.Some(sgi) {
+                                let res_v: TraceValue = match sgi.kind {
+                                    InstKind.GroupNonUniformFAdd { .. } => TraceValue.F32 { v: fsum }
+                                    InstKind.GroupNonUniformIAdd { .. } => TraceValue.U32 { v: usum }
+                                    InstKind.GroupNonUniformElect => TraceValue.Bool { v: first_active is Option.Some(fa) && fa == ii }
+                                    _ => TraceValue.Void
+                                }
+                                let st = invocs[ii].clone()
+                                if sgi.id != 0u32 { st.lm.vals.insert(sgi.id, res_v.clone()) }
+                                let (f_str, l_no, c_no) = loc_parts(sgi.loc)
+                                st.epoch_bindings.push(WorkgroupBindingStep {
+                                    step: st.next_step, file: f_str, line: l_no, col: c_no,
+                                    op: inst_op_name(sgi.kind), id: sgi.id, value: res_v,
+                                })
+                                st.next_step += 1u32
+                                st.pending_sg_inst = Option.None
+                                st.stop = InvocStop.Running
+                                invocs[ii] = st
+                            }
+                        }
+                    }
+                }
+                sg_base += sg_size
+            }
+        }
+
+        // Record epoch snapshot (shared memory + every invocation's bindings during this epoch).
+        let barrier_line: u32 = 0u32
+        let any_barrier = false
+        let inv_snaps: Vec<WorkgroupInvocationEpoch> = Vec.with_capacity(invocs.len())
+        for st in mut invocs {
+            if st.stop == InvocStop.AtBarrier {
+                any_barrier = true
+                if barrier_line == 0u32 { barrier_line = st.barrier_line }
+            }
+            inv_snaps.push(WorkgroupInvocationEpoch {
+                local_id: st.local_id,
+                global_id: st.global_id,
+                bindings: std.mem.take(mut st.epoch_bindings),
+            })
+            st.barrier_line = 0u32
+            if st.stop == InvocStop.AtBarrier { st.stop = InvocStop.Running }
+        }
+        epochs.push(WorkgroupEpoch {
+            epoch: epoch_no,
+            barrier_line,
+            shared_snapshot: snapshot_wg_shared(m, wg_mem),
+            invocations: inv_snaps,
+        })
+        epoch_no += 1u32
+        if !any_barrier { break }
+    }
+
+    WorkgroupTrace {
+        entry: ep.name.clone(),
+        workgroup: [wg_x, wg_y, wg_z],
+        local_size: [lx, ly, lz],
+        epochs,
+        final_storage_mem: mem,
+    }
+}

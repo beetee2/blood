@@ -1,0 +1,886 @@
+/// `sdf-studio`: Live-Sculpted Analytical-SDF World Studio (`@grad` + `< 1 ms` Hot-Reload).
+///
+/// Usage:
+///   sdf-studio [--preset kinetic|canyon|temple|cottage] [--world <path.blood>]
+///              [--live-dir <dir>] [--width N] [--height N]
+///              [--shot <out.png>] [--time T] [--yaw R] [--pitch R] [--dist D]
+///              [--mode 0|1|2] [--no-turntable] [--software] [--validation]
+///              [--blood-bin <path>] [--list-presets]
+///
+/// Live Window Controls (native Wayland + XCB):
+///   Left-drag / A,D / Left,Right  Orbit camera yaw & pitch
+///   Scroll / Q,E                  Zoom camera in / out
+///   W,S / Up,Down                 Raise / lower camera pitch
+///   Space                         Pause / resume world time
+///   Tab                           Toggle gentle auto-turntable orbit
+///   N                             Cycle view: Lit PBR -> @grad Normals -> Step Heatmap
+///   1 / 2 / 3 / 4                 Load preset live into `live_world.blood`
+///   R                             Reset camera to preset framing
+///   P                             Save PNG screenshot (`/tmp/sdf-studio-snap.png`)
+///   H                             Print live help & active world path
+///   Esc                           Quit
+namespace sdf_studio
+
+@derive(Copy)
+priv struct CameraPose {
+    pub yaw: f32
+    pub pitch: f32
+    pub dist: f32
+    pub target_x: f32
+    pub target_y: f32
+    pub target_z: f32
+    pub focal: f32
+}
+
+priv struct PresetInfo {
+    pub name: str
+    pub file: str
+    pub summary: str
+    pub pose: CameraPose
+}
+
+priv fn preset_list() -> Vec<PresetInfo> {
+    [
+        PresetInfo {
+            name: "kinetic"
+            file: "kinetic.blood"
+            summary: "Chrome gyroid torus & smooth-blended orbiting mercury droplets over reflective studio floor"
+            pose: CameraPose { yaw: 0.55f32, pitch: 0.28f32, dist: 5.4f32, target_x: 0.0f32, target_y: 1.05f32, target_z: 0.0f32, focal: 1.85f32 }
+        },
+        PresetInfo {
+            name: "canyon"
+            file: "canyon.blood"
+            summary: "Sunset sandstone mesa canyon with floating obsidian-and-gold monolith & smooth lava arch"
+            pose: CameraPose { yaw: 0.42f32, pitch: 0.22f32, dist: 8.6f32, target_x: 0.0f32, target_y: 1.65f32, target_z: 0.0f32, focal: 1.75f32 }
+        },
+        PresetInfo {
+            name: "temple"
+            file: "temple.blood"
+            summary: "Submerged sunlit temple colonnade rising from rippled water with glowing bioluminescent relic"
+            pose: CameraPose { yaw: 0.00f32, pitch: 0.20f32, dist: 7.9f32, target_x: 0.0f32, target_y: 1.55f32, target_z: 0.0f32, focal: 1.78f32 }
+        },
+        PresetInfo {
+            name: "cottage"
+            file: "cottage.blood"
+            summary: "Painterly twilight riverside stone cottage, arched footbridge, amber lanterns, and curved pines"
+            pose: CameraPose { yaw: 0.52f32, pitch: 0.24f32, dist: 8.8f32, target_x: 0.0f32, target_y: 1.35f32, target_z: 0.0f32, focal: 1.80f32 }
+        },
+    ]
+}
+
+priv fn find_preset(name: str) -> Option<PresetInfo> {
+    let ps = preset_list()
+    for p in ps {
+        if p.name == name {
+            return .Some(PresetInfo { name: p.name.clone(), file: p.file.clone(), summary: p.summary.clone(), pose: p.pose })
+        }
+    }
+    .None
+}
+
+priv struct CliArgs {
+    pub preset: str = "kinetic"
+    pub world_path: str = ""
+    pub worlds_dir: str = "apps/sdf-studio/worlds"
+    pub live_dir: str = "/tmp/blood-sdf-live"
+    pub blood_bin: str = "/tmp/blood-release"
+    pub shot_path: str = ""
+    pub width: u32 = 1600u32
+    pub height: u32 = 900u32
+    pub time: f32 = 0.0f32
+    pub yaw: Option<f32> = .None
+    pub pitch: Option<f32> = .None
+    pub dist: Option<f32> = .None
+    pub mode: u32 = 0u32
+    pub turntable: bool = true
+    pub software: bool = false
+    pub validation: bool = false
+    pub list_presets: bool = false
+    pub keep_live: bool = false
+}
+
+priv fn out_line(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.of_str("${s}\n")
+    let _ = try { std.sys.Stdio.write_out(b.view_of())?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn parse_u64_str(s: str) -> Option<u64> {
+    let b = std.bytes.of_str(s)
+    if b.len() == 0u64 { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..b.len() {
+        let ch = b[i]
+        if ch < '0' || ch > '9' { return .None }
+        let d = (ch - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+priv fn parse_f32_str(s: str) -> Option<f32> {
+    let b = std.bytes.of_str(s)
+    if b.len() == 0u64 { return .None }
+    let i: u64 = 0u64
+    let neg = false
+    if b[0] == '-' { neg = true; i = 1u64 } else if b[0] == '+' { i = 1u64 }
+    let int_part: f64 = 0.0
+    let frac_part: f64 = 0.0
+    let frac_scale: f64 = 0.1
+    let in_frac = false
+    let any = false
+    while i < b.len() {
+        let ch = b[i]
+        if ch == '.' && !in_frac {
+            in_frac = true
+        } else if ch >= '0' && ch <= '9' {
+            any = true
+            let d = (ch - '0').to_f64()
+            if !in_frac {
+                int_part = int_part * 10.0 + d
+            } else {
+                frac_part = frac_part + d * frac_scale
+                frac_scale = frac_scale * 0.1
+            }
+        } else {
+            return .None
+        }
+        i += 1u64
+    }
+    if !any { return .None }
+    let val = int_part + frac_part
+    .Some((if neg { -val } else { val }).to_f32())
+}
+
+priv fn parse_args() -> Result<CliArgs, str> needs { std.sys.Env } {
+    let out = CliArgs {}
+    let i: u64 = 0u64
+    while std.sys.Env.arg(i) is .Some(arg) {
+        if arg == "--help" || arg == "-h" {
+            return .Err("usage: sdf-studio [--preset kinetic|canyon|temple|cottage] [--world <path.blood>] [--worlds-dir <dir>] [--live-dir <dir>] [--width N] [--height N] [--shot <png>] [--time T] [--yaw R] [--pitch R] [--dist D] [--mode 0|1|2] [--no-turntable] [--keep-live] [--software] [--validation] [--blood-bin <path>] [--list-presets]")
+        } else if arg == "--preset" {
+            i += 1u64
+            let .Some(v) = std.sys.Env.arg(i) else { return .Err("--preset requires a name (kinetic|canyon|temple|cottage)") }
+            out.preset = v
+        } else if arg == "--world" {
+            i += 1u64
+            let .Some(v) = std.sys.Env.arg(i) else { return .Err("--world requires a .blood path") }
+            out.world_path = v
+        } else if arg == "--worlds-dir" {
+            i += 1u64
+            let .Some(v) = std.sys.Env.arg(i) else { return .Err("--worlds-dir requires a directory path") }
+            out.worlds_dir = v
+        } else if arg == "--live-dir" {
+            i += 1u64
+            let .Some(v) = std.sys.Env.arg(i) else { return .Err("--live-dir requires a directory path") }
+            out.live_dir = v
+        } else if arg == "--blood-bin" {
+            i += 1u64
+            let .Some(v) = std.sys.Env.arg(i) else { return .Err("--blood-bin requires a path") }
+            out.blood_bin = v
+        } else if arg == "--shot" {
+            i += 1u64
+            let .Some(v) = std.sys.Env.arg(i) else { return .Err("--shot requires an output PNG path") }
+            out.shot_path = v
+        } else if arg == "--width" {
+            i += 1u64
+            let .Some(raw) = std.sys.Env.arg(i) else { return .Err("--width requires an integer") }
+            let .Some(v) = parse_u64_str(raw) else { return .Err("invalid --width: ${raw}") }
+            if v < 64u64 || v > 4096u64 { return .Err("--width out of range (64..4096)") }
+            out.width = v.to_u32()
+        } else if arg == "--height" {
+            i += 1u64
+            let .Some(raw) = std.sys.Env.arg(i) else { return .Err("--height requires an integer") }
+            let .Some(v) = parse_u64_str(raw) else { return .Err("invalid --height: ${raw}") }
+            if v < 64u64 || v > 4096u64 { return .Err("--height out of range (64..4096)") }
+            out.height = v.to_u32()
+        } else if arg == "--time" {
+            i += 1u64
+            let .Some(raw) = std.sys.Env.arg(i) else { return .Err("--time requires a float") }
+            let .Some(v) = parse_f32_str(raw) else { return .Err("invalid --time: ${raw}") }
+            out.time = v
+        } else if arg == "--yaw" {
+            i += 1u64
+            let .Some(raw) = std.sys.Env.arg(i) else { return .Err("--yaw requires a float") }
+            let .Some(v) = parse_f32_str(raw) else { return .Err("invalid --yaw: ${raw}") }
+            out.yaw = .Some(v)
+        } else if arg == "--pitch" {
+            i += 1u64
+            let .Some(raw) = std.sys.Env.arg(i) else { return .Err("--pitch requires a float") }
+            let .Some(v) = parse_f32_str(raw) else { return .Err("invalid --pitch: ${raw}") }
+            out.pitch = .Some(v)
+        } else if arg == "--dist" {
+            i += 1u64
+            let .Some(raw) = std.sys.Env.arg(i) else { return .Err("--dist requires a float") }
+            let .Some(v) = parse_f32_str(raw) else { return .Err("invalid --dist: ${raw}") }
+            out.dist = .Some(v)
+        } else if arg == "--mode" {
+            i += 1u64
+            let .Some(raw) = std.sys.Env.arg(i) else { return .Err("--mode requires 0, 1, or 2") }
+            let .Some(v) = parse_u64_str(raw) else { return .Err("invalid --mode: ${raw}") }
+            if v > 2u64 { return .Err("--mode must be 0 (lit), 1 (@grad normals), or 2 (steps)") }
+            out.mode = v.to_u32()
+        } else if arg == "--no-turntable" {
+            out.turntable = false
+        } else if arg == "--keep-live" {
+            out.keep_live = true
+        } else if arg == "--software" {
+            out.software = true
+        } else if arg == "--validation" {
+            out.validation = true
+        } else if arg == "--list-presets" {
+            out.list_presets = true
+        } else {
+            return .Err("unknown argument: ${arg}")
+        }
+        i += 1u64
+    }
+    .Ok(out)
+}
+
+priv fn parse_bir_to_spv_us(text: str) -> u64 {
+    let b = std.bytes.of_str(text)
+    let needle = std.bytes.of_str("bir->spv ")
+    if b.len() < needle.len() { return 0u64 }
+    let i: u64 = 0u64
+    while i + needle.len() <= b.len() {
+        let matched = true
+        let k: u64 = 0u64
+        while k < needle.len() {
+            if b[i + k] != needle[k] { matched = false; break }
+            k += 1u64
+        }
+        if matched {
+            let p = i + needle.len()
+            let acc: u64 = 0u64
+            let any = false
+            while p < b.len() && b[p] >= '0' && b[p] <= '9' {
+                acc = acc * 10u64 + (b[p] - '0').to_u64()
+                any = true
+                p += 1u64
+            }
+            if any { return acc }
+        }
+        i += 1u64
+    }
+    0u64
+}
+
+priv fn first_error_line(raw: str) -> str {
+    let trimmed = raw.trim()
+    let b = std.bytes.of_str(trimmed)
+    let out = std.bytes.Bytes.with_capacity(220u64)
+    let i: u64 = 0u64
+    while i < b.len() && out.len() < 220u64 {
+        let ch = b[i]
+        if ch == '\n' || ch == '\r' {
+            if out.len() > 0u64 { break }
+        } else {
+            out.push_byte(ch)
+        }
+        i += 1u64
+    }
+    if out.len() == 0u64 { "shader compile failed" } else { std.text.from_utf8_lossy(out.view_of()) }
+}
+
+priv fn path_parent_and_leaf(path: str) -> (str, str) {
+    let b = std.bytes.of_str(path)
+    let slash: Option<u64> = .None
+    for i in 0u64..b.len() {
+        if b[i] == '/' { slash = .Some(i) }
+    }
+    match slash {
+        .Some(pos) => {
+            let dir = if pos == 0u64 { "/" } else { path[0u64..pos].clone() }
+            let leaf = path[pos + 1u64..b.len()].clone()
+            (dir, leaf)
+        }
+        .None => (".", path.clone())
+    }
+}
+
+priv struct SpirvReceipt {
+    pub bytes: Vec<u8>
+    pub cli_us: u64
+    pub bir_us: u64
+}
+
+priv struct CompileSpec {
+    pub blood_bin: str
+    pub live_dir: str
+    pub entry_sym: str
+    pub out_spv: str
+}
+
+priv fn compile_live_spirv(spec: CompileSpec) -> Result<SpirvReceipt, (u64, str)> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let t0 = std.sys.Clock.now()
+    let cmd = std.sys.command(spec.blood_bin)
+    std.sys.arg(mut cmd, "build")
+    std.sys.arg(mut cmd, "--emit")
+    std.sys.arg(mut cmd, "spirv")
+    std.sys.arg(mut cmd, spec.entry_sym)
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, spec.out_spv)
+    cmd.cwd = spec.live_dir.clone()
+    let res = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let dt = (std.sys.Clock.now() - t0) / 1000u64
+            return .Err((dt, "failed to spawn ${spec.blood_bin}: ${kind}"))
+        }
+    }
+    let cli_us = (std.sys.Clock.now() - t0) / 1000u64
+    if !(res.status is .Code { code: 0u8 }) {
+        let err_txt = if !res.stderr.trim().is_empty() { res.stderr } else { res.stdout }
+        return .Err((cli_us, first_error_line(err_txt)))
+    }
+    let bir_us = parse_bir_to_spv_us(res.stdout)
+    let bytes = try {
+        std.sys.Fs.read(spec.out_spv)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err((cli_us, "failed to read ${spec.out_spv}: ${kind}"))
+    }
+    .Ok(SpirvReceipt { bytes, cli_us, bir_us })
+}
+
+priv fn setup_live_workspace(args: CliArgs, world_src: Vec<u8>) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    let _ = try { std.sys.Fs.make_dir_all(args.live_dir)?; true } catch {
+        std.sys.IoError { kind, .. } => return .Err("mkdir ${args.live_dir} failed: ${kind}")
+    }
+    let ws_path = std.path.join(args.live_dir, "workspace.blood")
+    let pkg_path = std.path.join(args.live_dir, "package.blood")
+    let core_path = std.path.join(args.live_dir, "studio_core.blood")
+    let world_path = std.path.join(args.live_dir, "live_world.blood")
+
+    let ws_src = "Workspace {\n    members: [\".\"]\n}\n"
+    let pkg_src = "Package {\n    name: \"sdf_world\"\n    src: \".\"\n}\n"
+    let wrote = try {
+        std.sys.Fs.write(ws_path, std.bytes.of_str(ws_src))?
+        std.sys.Fs.write(pkg_path, std.bytes.of_str(pkg_src))?
+        std.sys.Fs.write(core_path, std.bytes.of_str(studio_core_source()))?
+        std.sys.Fs.write(world_path, world_src)?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("writing live workspace failed: ${kind}")
+    }
+    if !wrote { return .Err("writing live workspace failed") }
+
+    let load_cmd = std.sys.command(args.blood_bin)
+    std.sys.arg(mut load_cmd, "load")
+    std.sys.arg(mut load_cmd, ".")
+    load_cmd.cwd = args.live_dir.clone()
+    let load_out = try {
+        std.sys.Process.run_status(load_cmd)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("blood load failed: ${kind}")
+    }
+    if !(load_out.status is .Code { code: 0u8 }) {
+        return .Err("blood load error: ${first_error_line(load_out.stderr)}")
+    }
+    .Ok(())
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn encode_studio_push(
+    width: u32,
+    height: u32,
+    time: f32,
+    pose: CameraPose,
+    mode: u32,
+    mut dst: [u8; 48],
+) {
+    std.bytes.store_u32_le_slice(mut dst, 0u64, width.to_f32().to_bits())
+    std.bytes.store_u32_le_slice(mut dst, 4u64, height.to_f32().to_bits())
+    std.bytes.store_u32_le_slice(mut dst, 8u64, time.to_bits())
+    std.bytes.store_u32_le_slice(mut dst, 12u64, pose.yaw.to_bits())
+    std.bytes.store_u32_le_slice(mut dst, 16u64, pose.pitch.to_bits())
+    std.bytes.store_u32_le_slice(mut dst, 20u64, pose.dist.to_bits())
+    std.bytes.store_u32_le_slice(mut dst, 24u64, pose.target_x.to_bits())
+    std.bytes.store_u32_le_slice(mut dst, 28u64, pose.target_y.to_bits())
+    std.bytes.store_u32_le_slice(mut dst, 32u64, pose.target_z.to_bits())
+    std.bytes.store_u32_le_slice(mut dst, 36u64, pose.focal.to_bits())
+    std.bytes.store_u32_le_slice(mut dst, 40u64, mode)
+    std.bytes.store_u32_le_slice(mut dst, 44u64, 0u32)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn submit_studio_frame(
+    hot: gpu.vulkan.HotRenderPipeline,
+    tex: gpu.Texture,
+    width: u32,
+    height: u32,
+    time: f32,
+    pose: CameraPose,
+    mode: u32,
+) -> gpu.Fence needs { gpu.Gpu } fails { gpu.Error } {
+    let push: [u8; 48] = [0u8; 48]
+    encode_studio_push(width, height, time, pose, mode, mut push)
+    let enc = gpu.Gpu.begin_encoder(.Graphics)?
+    let pass = gpu.Gpu.begin_render(move enc, tex, gpu.RenderPassDesc {
+        load: .Clear
+        store: .Store
+        clear: gpu.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+    })?
+    let draw_ok: Result<(), gpu.Error> = try {
+        hot.bind(mut pass)?
+        gpu.Gpu.push_render_constants(mut pass, push)?
+        gpu.Gpu.draw(mut pass, 3u32, 1u32, 0u32, 0u32)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    let enc2 = gpu.Gpu.end_render(move pass)?
+    match draw_ok {
+        .Ok(()) => ()
+        .Err(e) => { gpu.Gpu.discard_encoder(move enc2); fail e }
+    }
+    let cmd = gpu.Gpu.finish(move enc2)?
+    gpu.Gpu.submit(move cmd, [])?
+}
+
+priv fn mode_label(mode: u32) -> str {
+    if mode == 1u32 { "@grad Normals" }
+    else if mode == 2u32 { "Step Heatmap" }
+    else { "Lit PBR" }
+}
+
+priv fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn print_controls(live_world_path: str, watch_label: str) needs { std.sys.Stdio } {
+    out_line("----------------------------------------------------------------------")
+    out_line("Blood Analytical-SDF World Studio  (@grad + <1ms BIR->SPIR-V hot-reload)")
+    out_line("  Editing file : ${live_world_path}")
+    if !watch_label.is_empty() && watch_label != live_world_path {
+        out_line("  Mirrored from: ${watch_label}")
+    }
+    out_line("  Controls     : Left-drag / WASD / Arrows = orbit | Scroll / Q,E = zoom")
+    out_line("                 Space = pause | Tab = turntable | N = Lit/@grad/Steps")
+    out_line("                 1..4 = load preset | R = reset cam | P = PNG snap | Esc = quit")
+    out_line("----------------------------------------------------------------------")
+}
+
+priv fn read_world_bytes(path: str) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let bytes = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("failed to read ${path}: ${kind}")
+    }
+    .Ok(bytes)
+}
+
+priv fn run_studio(args: CliArgs) -> u8 needs { gpu.Gpu, gpu.vulkan.Control, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let presets = preset_list()
+    let active_preset = match find_preset(args.preset) {
+        .Some(p) => p
+        .None => {
+            std.sys.Stdio.eprintln("sdf-studio: unknown preset '${args.preset}' (expected kinetic|canyon|temple|cottage)")
+            return 2u8
+        }
+    }
+    let active_name = active_preset.name.clone()
+    let source_path = if !args.world_path.is_empty() {
+        args.world_path.clone()
+    } else {
+        std.path.join(args.worlds_dir, active_preset.file)
+    }
+
+    let live_world_path = std.path.join(args.live_dir, "live_world.blood")
+    let init_bytes = if args.keep_live {
+        match read_world_bytes(live_world_path) {
+            .Ok(b) => b
+            .Err(_) => match read_world_bytes(source_path) {
+                .Ok(b) => b
+                .Err(msg) => { std.sys.Stdio.eprintln("sdf-studio: ${msg}"); return 1u8 }
+            }
+        }
+    } else {
+        match read_world_bytes(source_path) {
+            .Ok(b) => b
+            .Err(msg) => { std.sys.Stdio.eprintln("sdf-studio: ${msg}"); return 1u8 }
+        }
+    }
+
+    match setup_live_workspace(args, init_bytes) {
+        .Ok(()) => ()
+        .Err(msg) => { std.sys.Stdio.eprintln("sdf-studio: ${msg}"); return 1u8 }
+    }
+
+    let vs_spv_path = std.path.join(args.live_dir, "vs_fullscreen.spv")
+    let fs_spv_path = std.path.join(args.live_dir, "fs_studio.spv")
+
+    let vs_rec = match compile_live_spirv(CompileSpec { blood_bin: args.blood_bin.clone(), live_dir: args.live_dir.clone(), entry_sym: "sdf_world.vs_fullscreen", out_spv: vs_spv_path.clone() }) {
+        .Ok(r) => r
+        .Err((_, msg)) => { std.sys.Stdio.eprintln("sdf-studio: vs_fullscreen compile failed: ${msg}"); return 1u8 }
+    }
+    let fs_rec = match compile_live_spirv(CompileSpec { blood_bin: args.blood_bin.clone(), live_dir: args.live_dir.clone(), entry_sym: "sdf_world.fs_studio", out_spv: fs_spv_path.clone() }) {
+        .Ok(r) => r
+        .Err((_, msg)) => { std.sys.Stdio.eprintln("sdf-studio: fs_studio compile failed: ${msg}"); return 1u8 }
+    }
+
+    let base_pose = active_preset.pose
+    let pose = CameraPose {
+        yaw: args.yaw ?? base_pose.yaw
+        pitch: args.pitch ?? base_pose.pitch
+        dist: args.dist ?? base_pose.dist
+        target_x: base_pose.target_x
+        target_y: base_pose.target_y
+        target_z: base_pose.target_z
+        focal: base_pose.focal
+    }
+
+    // Headless screenshot capture mode (`--shot <out.png>`)
+    if !args.shot_path.is_empty() {
+        let rc: Result<u8, gpu.Error> = try {
+            let dev_name = gpu.vulkan.Control.device_name()
+            let target = gpu.Gpu.create_texture(gpu.TextureDesc {
+                width: args.width
+                height: args.height
+                format: .Rgba8Unorm
+                usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC)
+                memory: .DeviceLocal
+            })?
+            defer gpu.Gpu.destroy_texture(move target)
+
+            let hot = gpu.vulkan.HotRenderPipeline.new(
+                vs_rec.bytes.view_of(), "main",
+                fs_rec.bytes.view_of(), "main",
+                gpu.RenderPipelineDesc { color_format: .Rgba8Unorm, push_bytes: 48u32, cull: .None },
+            )?
+            defer gpu.vulkan.HotRenderPipeline.destroy(move hot)
+
+            // Warmup + timed frame
+            let fw = submit_studio_frame(hot, target, args.width, args.height, args.time, pose, args.mode)?
+            gpu.Gpu.wait_fence(fw)?
+            let f = submit_studio_frame(hot, target, args.width, args.height, args.time, pose, args.mode)?
+            gpu.Gpu.wait_fence(f)?
+            let stats = gpu.Gpu.last_pass_stats()
+
+            let save_res: Result<(), str> = try {
+                gpu.vulkan.save_texture_png(target, args.shot_path)?
+                .Ok(())
+            } catch {
+                _ => .Err("failed to write PNG ${args.shot_path}")
+            }
+            match save_res {
+                .Ok(()) => ()
+                .Err(msg) => { std.sys.Stdio.eprintln("sdf-studio: save PNG failed: ${msg}"); return 1u8 }
+            }
+
+            let val_errs = gpu.vulkan.Control.validation_errors()
+            let val_warns = gpu.vulkan.Control.validation_warnings()
+            let gpu_us = stats.gpu_ns / 1000u64
+            out_line("sdf-studio: shot ${args.shot_path} (${args.width}x${args.height}, world=${active_name}, mode=${mode_label(args.mode)}, device=${dev_name}, gpu=${gpu_us} us, bir->spv=${fs_rec.bir_us} us, val_err=${val_errs}, val_warn=${val_warns})")
+            if args.validation && (val_errs > 0u64 || val_warns > 0u64) {
+                return 4u8
+            }
+            .Ok(0u8)
+        } catch { e => .Err(e) }
+        return match rc {
+            .Ok(code) => code
+            .Err(e) => { std.sys.Stdio.eprintln("sdf-studio: Vulkan error: ${e}"); 1u8 }
+        }
+    }
+
+    // Live interactive window + `pkg/watch` hot-reload studio loop
+    let wcfg = watch.Config {
+        ignore: [".blood", "*.spv", "*.json"]
+        coalesce_ms: 20u64
+        gitignore: false
+    }
+    let watcher_res = try watch.Watch.open(move wcfg)
+    let watcher = match move watcher_res {
+        .Ok(w) => move w
+        .Err(std.sys.IoError { kind, .. }) => {
+            std.sys.Stdio.eprintln("sdf-studio: watch.Watch.open failed: ${kind}")
+            return 1u8
+        }
+    }
+    defer watch.Watch.close(move watcher)
+
+    if watcher.attach(args.live_dir) is .None {
+        std.sys.Stdio.eprintln("sdf-studio: failed to watch ${args.live_dir}")
+        return 1u8
+    }
+
+    let external_watch = !args.world_path.is_empty() && args.world_path != live_world_path
+    let (ext_dir, ext_leaf) = if external_watch { path_parent_and_leaf(args.world_path) } else { ("", "") }
+    if external_watch && ext_dir != args.live_dir {
+        let _ = watcher.attach(ext_dir)
+    }
+
+    let rc: Result<u8, gpu.Error> = try {
+        let dev_name = gpu.vulkan.Control.device_name()
+        let win = gpu.vulkan.Control.create_window("Blood SDF Studio — ${active_name} (${mode_label(args.mode)})", args.width, args.height)?
+        defer gpu.vulkan.Control.destroy_window(move win)
+        let wsi_kind = gpu.vulkan.Control.window_wsi_kind(win)
+
+        let hot = gpu.vulkan.HotRenderPipeline.new(
+            vs_rec.bytes.view_of(), "main",
+            fs_rec.bytes.view_of(), "main",
+            gpu.RenderPipelineDesc { color_format: .Rgba8Unorm, push_bytes: 48u32, cull: .None },
+        )?
+        defer gpu.vulkan.HotRenderPipeline.destroy(move hot)
+
+        let cur_w = args.width
+        let cur_h = args.height
+        let target = gpu.Gpu.create_texture(gpu.TextureDesc {
+            width: cur_w
+            height: cur_h
+            format: .Rgba8Unorm
+            usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC)
+            memory: .DeviceLocal
+        })?
+
+        print_controls(live_world_path, if external_watch { args.world_path } else { "" })
+        out_line("sdf-studio: device=${dev_name} wsi=${wsi_kind} world=${active_name} initial bir->spv=${fs_rec.bir_us} us (cli ${fs_rec.cli_us} us)")
+
+        let batch: Vec<watch.Event> = []
+        let over: Vec<watch.Overflow> = []
+        let sim_time = args.time
+        let paused = false
+        let turntable = args.turntable
+        let mode = args.mode
+        let last_reload_us = fs_rec.bir_us
+        let reload_status = "ok"
+        let t_prev = std.sys.Clock.now()
+        let t_title = t_prev
+        let frames_in_window: u64 = 0u64
+        let gpu_ns_accum: u64 = 0u64
+        let snap_idx: u32 = 1u32
+
+        let loop_res: Result<u8, gpu.Error> = try {
+            while gpu.vulkan.Control.poll_window(win) {
+                let t_now = std.sys.Clock.now()
+                let dt_s = clamp_f32((t_now - t_prev).to_f64().to_f32() * 1.0e-9f32, 0.0001f32, 0.1f32)
+                t_prev = t_now
+
+                // Poll interactive Wayland/XCB input & dynamic resize
+                let inp = gpu.vulkan.Control.window_input(win)
+                if inp.width >= 64u32 && inp.height >= 64u32 && (inp.width != cur_w || inp.height != cur_h) {
+                    cur_w = inp.width
+                    cur_h = inp.height
+                    let fresh_tex = gpu.Gpu.create_texture(gpu.TextureDesc {
+                        width: cur_w
+                        height: cur_h
+                        format: .Rgba8Unorm
+                        usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC)
+                        memory: .DeviceLocal
+                    })?
+                    let old_tex = std.mem.replace(mut target, move fresh_tex)
+                    gpu.Gpu.destroy_texture(move old_tex)
+                }
+
+                // Mouse drag orbit & scroll zoom
+                if inp.drag_dx != 0.0f32 || inp.drag_dy != 0.0f32 {
+                    turntable = false
+                    pose.yaw -= inp.drag_dx * 0.0055f32
+                    pose.pitch = clamp_f32(pose.pitch + inp.drag_dy * 0.0045f32, -0.15f32, 1.35f32)
+                }
+                if inp.wheel_y != 0.0f32 {
+                    pose.dist = clamp_f32(pose.dist * (1.0f32 + inp.wheel_y * 0.005f32), 1.8f32, 24.0f32)
+                }
+
+                // Held keyboard orbit/zoom
+                let orbit_spd = 1.45f32 * dt_s
+                let zoom_spd = 4.0f32 * dt_s
+                if (inp.keys_held & (gpu.vulkan.WIN_KEY_A | gpu.vulkan.WIN_KEY_LEFT)) != 0u32 {
+                    turntable = false; pose.yaw -= orbit_spd
+                }
+                if (inp.keys_held & (gpu.vulkan.WIN_KEY_D | gpu.vulkan.WIN_KEY_RIGHT)) != 0u32 {
+                    turntable = false; pose.yaw += orbit_spd
+                }
+                if (inp.keys_held & (gpu.vulkan.WIN_KEY_W | gpu.vulkan.WIN_KEY_UP)) != 0u32 {
+                    pose.pitch = clamp_f32(pose.pitch + orbit_spd * 0.8f32, -0.15f32, 1.35f32)
+                }
+                if (inp.keys_held & (gpu.vulkan.WIN_KEY_S | gpu.vulkan.WIN_KEY_DOWN)) != 0u32 {
+                    pose.pitch = clamp_f32(pose.pitch - orbit_spd * 0.8f32, -0.15f32, 1.35f32)
+                }
+                if (inp.keys_held & gpu.vulkan.WIN_KEY_Q) != 0u32 {
+                    pose.dist = clamp_f32(pose.dist - zoom_spd, 1.8f32, 24.0f32)
+                }
+                if (inp.keys_held & gpu.vulkan.WIN_KEY_E) != 0u32 {
+                    pose.dist = clamp_f32(pose.dist + zoom_spd, 1.8f32, 24.0f32)
+                }
+
+                // Edge-triggered hotkeys
+                if (inp.keys_pressed & gpu.vulkan.WIN_PRESS_SPACE) != 0u32 {
+                    paused = !paused
+                    out_line("sdf-studio: time ${if paused { "PAUSED" } else { "RESUMED" }} (t=${sim_time})")
+                }
+                if (inp.keys_pressed & gpu.vulkan.WIN_PRESS_TAB) != 0u32 {
+                    turntable = !turntable
+                    out_line("sdf-studio: turntable ${if turntable { "ON" } else { "OFF" }}")
+                }
+                if (inp.keys_pressed & gpu.vulkan.WIN_PRESS_N) != 0u32 {
+                    mode = (mode + 1u32) % 3u32
+                    out_line("sdf-studio: visualization mode -> ${mode_label(mode)}")
+                }
+                if (inp.keys_pressed & gpu.vulkan.WIN_PRESS_R) != 0u32 {
+                    pose = base_pose
+                    out_line("sdf-studio: camera reset")
+                }
+                if (inp.keys_pressed & gpu.vulkan.WIN_PRESS_H) != 0u32 {
+                    print_controls(live_world_path, if external_watch { args.world_path } else { "" })
+                }
+
+                // Preset hotkeys 1..4: copy curated world into `live_world.blood` so pkg/watch hot-reloads it!
+                let pick_idx: Option<u64> = if (inp.keys_pressed & gpu.vulkan.WIN_PRESS_1) != 0u32 { .Some(0u64) }
+                    else if (inp.keys_pressed & gpu.vulkan.WIN_PRESS_2) != 0u32 { .Some(1u64) }
+                    else if (inp.keys_pressed & gpu.vulkan.WIN_PRESS_3) != 0u32 { .Some(2u64) }
+                    else if (inp.keys_pressed & gpu.vulkan.WIN_PRESS_4) != 0u32 { .Some(3u64) }
+                    else { .None }
+                if pick_idx is .Some(pi) && pi < presets.len() {
+                    let chosen = presets[pi]
+                    let src_f = std.path.join(args.worlds_dir, chosen.file)
+                    match read_world_bytes(src_f) {
+                        .Ok(bytes) => {
+                            let _ = try { std.sys.Fs.write(live_world_path, bytes)?; true } catch { std.sys.IoError { .. } => false }
+                            active_name = chosen.name.clone()
+                            base_pose = chosen.pose
+                            pose = chosen.pose
+                            out_line("sdf-studio: loaded preset '${chosen.name}' (${chosen.summary}) -> ${live_world_path}")
+                        }
+                        .Err(msg) => std.sys.Stdio.eprintln("sdf-studio: ${msg}")
+                    }
+                }
+
+                // Non-blocking `pkg/watch` check for live edits
+                let _ = try { watcher.next_batch(mut batch, 0u64)?; true } catch { std.sys.IoError { .. } => false }
+                let _ = watcher.take_overflow(mut over)
+                let live_changed = false
+                let ext_changed = false
+                for ev in batch {
+                    if ev.path.ends_with("live_world.blood") { live_changed = true }
+                    if external_watch && ev.path.ends_with(ext_leaf) { ext_changed = true }
+                }
+                batch.clear()
+                over.clear()
+
+                if ext_changed {
+                    match read_world_bytes(args.world_path) {
+                        .Ok(bytes) => {
+                            let _ = try { std.sys.Fs.write(live_world_path, bytes)?; true } catch { std.sys.IoError { .. } => false }
+                            live_changed = true
+                        }
+                        .Err(_) => ()
+                    }
+                }
+
+                if live_changed {
+                    let ev = match compile_live_spirv(CompileSpec { blood_bin: args.blood_bin.clone(), live_dir: args.live_dir.clone(), entry_sym: "sdf_world.fs_studio", out_spv: fs_spv_path.clone() }) {
+                        .Ok(r) => {
+                            last_reload_us = r.bir_us
+                            reload_status = "ok"
+                            let rev = hot.try_reload_timed(vs_rec.bytes.view_of(), r.bytes.view_of(), r.bir_us)
+                            if rev.ok {
+                                out_line("[reload #${rev.generation}] OK  bir->spv=${rev.compile_us} us  pso_swap=${rev.pso_swap_us} us  cli=${r.cli_us} us  (0 dropped frames)")
+                            } else {
+                                reload_status = "error (kept last good)"
+                                out_line("[reload #${rev.generation}] KEPT LAST GOOD PSO (0 dropped frames): ${rev.error_message}")
+                            }
+                            rev
+                        }
+                        .Err((err_us, msg)) => {
+                            reload_status = "compile error (kept last good)"
+                            let rev = hot.record_compile_error(err_us, msg)
+                            out_line("[reload #${rev.generation}] KEPT LAST GOOD PSO (0 dropped frames): ${rev.error_message}")
+                            rev
+                        }
+                    }
+                    let _ = ev
+                }
+
+                if !paused {
+                    sim_time += dt_s
+                }
+                if turntable {
+                    pose.yaw += dt_s * 0.22f32
+                }
+
+                let f = submit_studio_frame(hot, target, cur_w, cur_h, sim_time, pose, mode)?
+                gpu.Gpu.wait_fence(f)?
+                let pstats = gpu.Gpu.last_pass_stats()
+                gpu_ns_accum += pstats.gpu_ns
+                frames_in_window += 1u64
+
+                if (inp.keys_pressed & gpu.vulkan.WIN_PRESS_P) != 0u32 {
+                    let snap_path = "/tmp/sdf-studio-snap-${snap_idx}.png"
+                    snap_idx += 1u32
+                    let ok = try {
+                        gpu.vulkan.save_texture_png(target, snap_path)?
+                        true
+                    } catch {
+                        _ => { std.sys.Stdio.eprintln("sdf-studio: failed to save snapshot ${snap_path}"); false }
+                    }
+                    if ok { out_line("sdf-studio: saved snapshot -> ${snap_path} (${cur_w}x${cur_h})") }
+                }
+
+                gpu.vulkan.Control.present_texture(win, target)?
+
+                // Refresh live window title ~2x/sec with FPS, GPU ms, view mode, and reload latency
+                let title_dt_ns = t_now - t_title
+                if title_dt_ns >= 500_000_000u64 && frames_in_window > 0u64 {
+                    let fps = (frames_in_window * 1_000_000_000u64) / title_dt_ns
+                    let avg_gpu_us = (gpu_ns_accum / frames_in_window) / 1000u64
+                    let g_ms = avg_gpu_us / 1000u64
+                    let g_frac = (avg_gpu_us % 1000u64) / 10u64
+                    let g_pad = if g_frac < 10u64 { "0" } else { "" }
+                    gpu.vulkan.Control.set_window_title(
+                        win,
+                        "Blood SDF Studio — ${active_name} | ${mode_label(mode)} | ${cur_w}x${cur_h} | ${fps} fps (${g_ms}.${g_pad}${g_frac} ms GPU) | gen #${hot.generation()} (${last_reload_us} us, ${reload_status})",
+                    )
+                    t_title = t_now
+                    frames_in_window = 0u64
+                    gpu_ns_accum = 0u64
+                }
+            }
+            .Ok(0u8)
+        } catch { e => .Err(e) }
+        gpu.Gpu.destroy_texture(move target)
+        match loop_res {
+            .Ok(code) => .Ok(code)
+            .Err(e) => fail e
+        }
+    } catch { e => .Err(e) }
+    match rc {
+        .Ok(code) => code
+        .Err(e) => { std.sys.Stdio.eprintln("sdf-studio: Vulkan error: ${e}"); 1u8 }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc } {
+        let args = match parse_args() {
+            .Ok(a) => a
+            .Err(msg) => {
+                std.sys.Stdio.eprintln(msg)
+                return 2u8
+            }
+        }
+        if args.list_presets {
+            for p in preset_list() {
+                out_line("  ${p.name}  (${p.file}) — ${p.summary}")
+            }
+            return 0u8
+        }
+        let vk_cfg = gpu.vulkan.Config {
+            enable_validation: args.validation
+            prefer_software: args.software
+            enable_fault_buffer: true
+        }
+        let rc: Result<u8, gpu.Error> = try {
+            provide { gpu.vulkan.Sys, gpu.vulkan.Gpu.Vulkan(vk_cfg) } {
+                .Ok(run_studio(args))
+            }
+        } catch { e => .Err(e) }
+        match rc {
+            .Ok(code) => code
+            .Err(e) => {
+                std.sys.Stdio.eprintln("sdf-studio: Vulkan init failed: ${e}")
+                1u8
+            }
+        }
+    }
+}

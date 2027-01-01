@@ -1,0 +1,307 @@
+/// NEON VORTEX — Shared VRAM State Layout, Push-Constant ABIs, and GPU Intrinsics.
+///
+/// This cartridge is 100% pure Blood shaders compiled directly to SPIR-V 1.6.
+/// Every world (`0..world_count`) owns a fixed-stride slice of persistent GPU buffers:
+///   - `state_f32`: 1024 floats/world (4 KiB)
+///   - `state_u32`:  320 u32s/world  (1.25 KiB)
+///   - `stats_u32`:   64 u32s global summary + invariant report
+namespace neon_vortex
+
+// ---------------------------------------------------------------------------
+// Strides & entity capacities (`pub const` lowered directly into SPIR-V 1.6)
+// ---------------------------------------------------------------------------
+
+pub const WORLD_F32_STRIDE: u32 = 1024u32
+pub const WORLD_U32_STRIDE: u32 = 320u32
+pub const SCHEMA_VERSION: u32 = 1u32
+
+pub const MAX_ENEMIES: u32 = 64u32
+pub const MAX_BULLETS: u32 = 48u32
+pub const MAX_ORBS: u32 = 32u32
+pub const MAX_SPARKS: u32 = 96u32
+
+// Float header offsets (within world's f32 slice)
+pub const F_PX: u32 = 0u32
+pub const F_PY: u32 = 1u32
+pub const F_VX: u32 = 2u32
+pub const F_VY: u32 = 3u32
+pub const F_AIM_X: u32 = 4u32
+pub const F_AIM_Y: u32 = 5u32
+pub const F_FIRE_CD: u32 = 6u32
+pub const F_DASH_CD: u32 = 7u32
+pub const F_DASH_TIMER: u32 = 8u32
+pub const F_IFRAME: u32 = 9u32
+pub const F_SHAKE: u32 = 10u32
+pub const F_TIME: u32 = 11u32
+pub const F_SPAWN_CD: u32 = 12u32
+pub const F_SHOCK_X: u32 = 13u32
+pub const F_SHOCK_Y: u32 = 14u32
+pub const F_SHOCK_R: u32 = 15u32
+pub const F_SHOCK_LIFE: u32 = 16u32
+pub const F_COMBO_TIMER: u32 = 17u32
+pub const F_HIT_FLASH: u32 = 18u32
+pub const F_PULSE: u32 = 19u32
+pub const F_ARENA_HW: u32 = 20u32
+pub const F_ARENA_HH: u32 = 21u32
+// Reserved float slots 22..31: Black Hole, Mothership Boss, Chain-Lightning
+pub const F_BH_X: u32 = 22u32
+pub const F_BH_Y: u32 = 23u32
+pub const F_BH_LIFE: u32 = 24u32
+pub const F_BOSS_X: u32 = 25u32
+pub const F_BOSS_Y: u32 = 26u32
+pub const F_BOSS_ANG: u32 = 27u32
+pub const F_BOSS_RING_R: u32 = 28u32
+pub const F_ARC_X0: u32 = 29u32
+pub const F_ARC_Y0: u32 = 30u32
+pub const F_ARC_LIFE: u32 = 31u32
+
+// Float entity array base offsets (4 floats per entity: x, y, vx, vy)
+pub const F_ENEMIES: u32 = 32u32
+pub const F_BULLETS: u32 = 288u32
+pub const F_ORBS: u32 = 480u32
+pub const F_SPARKS: u32 = 608u32
+
+// U32 header offsets (within world's u32 slice)
+pub const U_TICK: u32 = 0u32
+pub const U_HP: u32 = 1u32
+pub const U_SCORE: u32 = 2u32
+pub const U_KILLS: u32 = 3u32
+pub const U_WAVE: u32 = 4u32
+pub const U_COMBO: u32 = 5u32
+pub const U_RNG: u32 = 6u32
+pub const U_GAME_OVER: u32 = 7u32
+pub const U_ALIVE_ENEMIES: u32 = 8u32
+pub const U_ALIVE_BULLETS: u32 = 9u32
+pub const U_DASHES: u32 = 10u32
+pub const U_SHOTS: u32 = 11u32
+pub const U_ORBS_TAKEN: u32 = 12u32
+pub const U_INV_MASK: u32 = 13u32
+pub const U_SCHEMA: u32 = 14u32
+pub const U_SPARK_CUR: u32 = 15u32
+// Reserved u32 slots 16..31: Black Hole, Chain-Lightning, Mothership Boss
+pub const U_BH_CD: u32 = 16u32
+pub const U_BH_BURST: u32 = 17u32
+pub const U_ARC_T1: u32 = 18u32
+pub const U_ARC_T2: u32 = 19u32
+pub const U_BOSS_HP: u32 = 20u32
+pub const U_BOSS_SHIELDS: u32 = 21u32
+pub const U_BOSS_RING_CD: u32 = 22u32
+pub const U_BOSS_RESPAWN: u32 = 23u32
+
+// U32 entity metadata base offsets
+pub const U_ENEMY_META: u32 = 32u32
+pub const U_BULLET_LIFE: u32 = 96u32
+pub const U_ORB_LIFE: u32 = 144u32
+pub const U_SPARK_META: u32 = 176u32
+
+// Global stats buffer indices (written by invariants.blood)
+pub const S_FAIL_WORLDS: u32 = 0u32
+pub const S_FAIL_MASK_OR: u32 = 1u32
+pub const S_WORLDS_ALIVE: u32 = 2u32
+pub const S_TOTAL_SCORE: u32 = 3u32
+pub const S_TOTAL_KILLS: u32 = 4u32
+pub const S_MAX_SCORE: u32 = 5u32
+pub const S_MAX_KILLS: u32 = 6u32
+pub const S_MAX_WAVE: u32 = 7u32
+pub const S_TOTAL_SHOTS: u32 = 8u32
+pub const S_TOTAL_DASHES: u32 = 9u32
+pub const S_TOTAL_ORBS: u32 = 10u32
+pub const S_FIRST_FAIL_WORLD: u32 = 11u32
+
+// Input bitmask flags passed in `SimPush.input_bits`
+pub const IN_UP: u32 = 1u32 << 0u32
+pub const IN_DOWN: u32 = 1u32 << 1u32
+pub const IN_LEFT: u32 = 1u32 << 2u32
+pub const IN_RIGHT: u32 = 1u32 << 3u32
+pub const IN_FIRE: u32 = 1u32 << 4u32
+pub const IN_DASH: u32 = 1u32 << 5u32
+pub const IN_AUTOPILOT: u32 = 1u32 << 8u32
+
+// ---------------------------------------------------------------------------
+// Typed BDA Slices & Push-Constant Structs (strictly <= 112 B for --dev)
+// ---------------------------------------------------------------------------
+
+/// 16-byte immutable BDA GPU buffer descriptor matching `gpu.Slice<T>`.
+@repr(C)
+@derive(Copy)
+pub struct Slice<T> {
+    pub addr: u64
+    pub count: u32
+    pub flags: u32
+}
+
+/// 16-byte mutable BDA GPU buffer descriptor matching `gpu.MutSlice<T>`.
+@repr(C)
+@derive(Copy)
+pub struct MutSlice<T> {
+    pub addr: u64
+    pub count: u32
+    pub flags: u32
+}
+
+pub fn MutSlice.as_slice<T>(s: MutSlice<T>) -> Slice<T> {
+    Slice<T> { addr: s.addr, count: s.count, flags: s.flags }
+}
+
+/// 72-byte push-constant payload for `cs_init`, `cs_tick`, and `cs_check_invariants`.
+@repr(C)
+@derive(Copy)
+pub struct SimPush {
+    pub state_f32: MutSlice<f32>
+    pub state_u32: MutSlice<u32>
+    pub stats_u32: MutSlice<u32>
+    pub world_count: u32
+    pub dt: f32
+    pub input_bits: u32
+    pub aim_x: f32
+    pub aim_y: f32
+    pub seed_base: u32
+}
+
+/// 64-byte push-constant payload for `vs_screen` and `fs_arena`.
+@repr(C)
+@derive(Copy)
+pub struct RenderPush {
+    pub state_f32: Slice<f32>
+    pub state_u32: Slice<u32>
+    pub width: f32
+    pub height: f32
+    pub world_id: u32
+    pub time: f32
+    pub sim_gen: u32
+    pub render_gen: u32
+    pub cursor_x: f32
+    pub cursor_y: f32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct VsOut {
+    @builtin(clip_pos) pub pos: [f32; 4]
+    @location(0) pub uv: [f32; 2]
+}
+
+@repr(transparent)
+@derive(Copy)
+pub struct SrgbRgba {
+    pub rgba: [f32; 4]
+}
+
+// ---------------------------------------------------------------------------
+// SPIR-V 1.6 built-in intrinsics (intercepted by `compiler/spirv/lower_bir.blood`)
+// ---------------------------------------------------------------------------
+
+pub fn gpu_sqrt(x: f32) -> f32 { x }
+pub fn gpu_sin(x: f32) -> f32 { x }
+pub fn gpu_cos(x: f32) -> f32 { x }
+pub fn gpu_abs(x: f32) -> f32 { x }
+pub fn gpu_floor(x: f32) -> f32 { x }
+pub fn gpu_exp(x: f32) -> f32 { x }
+pub fn gpu_pow(x: f32, y: f32) -> f32 { x + y }
+pub fn gpu_min(a: f32, b: f32) -> f32 { a + b }
+pub fn gpu_max(a: f32, b: f32) -> f32 { a + b }
+pub fn gpu_clamp(x: f32, lo: f32, hi: f32) -> f32 { x + lo + hi }
+pub fn gpu_mix(a: f32, b: f32, t: f32) -> f32 { a + b + t }
+pub fn gpu_smoothstep(e0: f32, e1: f32, x: f32) -> f32 { e0 + e1 + x }
+
+pub fn gpu_slice_load_f32(buf: Slice<f32>, idx: u32) -> f32 {
+    let _ = buf
+    let _ = idx
+    0.0f32
+}
+
+pub fn gpu_slice_load_u32(buf: Slice<u32>, idx: u32) -> u32 {
+    let _ = buf
+    let _ = idx
+    0u32
+}
+
+pub fn gpu_mut_slice_store_f32(buf: MutSlice<f32>, idx: u32, val: f32) {
+    let _ = buf
+    let _ = idx
+    let _ = val
+}
+
+pub fn gpu_mut_slice_store_u32(buf: MutSlice<u32>, idx: u32, val: u32) {
+    let _ = buf
+    let _ = idx
+    let _ = val
+}
+
+pub fn gpu_atomic_add_u32(buf: MutSlice<u32>, idx: u32, val: u32) -> u32 {
+    let _ = buf
+    let _ = idx
+    let _ = val
+    0u32
+}
+
+pub fn gpu_atomic_max_u32(buf: MutSlice<u32>, idx: u32, val: u32) -> u32 {
+    let _ = buf
+    let _ = idx
+    let _ = val
+    0u32
+}
+
+// ---------------------------------------------------------------------------
+// Idiomatic Shader Helpers taking `Slice<T>` / `MutSlice<T>` directly
+// (lowered via non-`Block` `Function` value structs — zero VUID 10684 errors)
+// ---------------------------------------------------------------------------
+
+pub fn read_f(s: Slice<f32>, idx: u32) -> f32 { gpu_slice_load_f32(s, idx) }
+pub fn read_u(s: Slice<u32>, idx: u32) -> u32 { gpu_slice_load_u32(s, idx) }
+pub fn load_f(s: MutSlice<f32>, idx: u32) -> f32 { gpu_slice_load_f32(s.as_slice(), idx) }
+pub fn load_u(s: MutSlice<u32>, idx: u32) -> u32 { gpu_slice_load_u32(s.as_slice(), idx) }
+pub fn store_f(s: MutSlice<f32>, idx: u32, val: f32) { gpu_mut_slice_store_f32(s, idx, val) }
+pub fn store_u(s: MutSlice<u32>, idx: u32, val: u32) { gpu_mut_slice_store_u32(s, idx, val) }
+
+pub fn emit_spark(
+    state_f32: MutSlice<f32>,
+    state_u32: MutSlice<u32>,
+    fb: u32,
+    ub: u32,
+    slot: u32,
+    x: f32,
+    y: f32,
+    vx: f32,
+    vy: f32,
+    meta: u32,
+) {
+    let sb = fb + F_SPARKS + slot * 4u32
+    gpu_mut_slice_store_f32(state_f32, sb + 0u32, x)
+    gpu_mut_slice_store_f32(state_f32, sb + 1u32, y)
+    gpu_mut_slice_store_f32(state_f32, sb + 2u32, vx)
+    gpu_mut_slice_store_f32(state_f32, sb + 3u32, vy)
+    gpu_mut_slice_store_u32(state_u32, ub + U_SPARK_META + slot, meta)
+}
+
+pub fn write_enemy(
+    state_f32: MutSlice<f32>,
+    state_u32: MutSlice<u32>,
+    fb: u32,
+    ub: u32,
+    slot: u32,
+    x: f32,
+    y: f32,
+    vx: f32,
+    vy: f32,
+    meta: u32,
+) {
+    let eb = fb + F_ENEMIES + slot * 4u32
+    gpu_mut_slice_store_f32(state_f32, eb + 0u32, x)
+    gpu_mut_slice_store_f32(state_f32, eb + 1u32, y)
+    gpu_mut_slice_store_f32(state_f32, eb + 2u32, vx)
+    gpu_mut_slice_store_f32(state_f32, eb + 3u32, vy)
+    gpu_mut_slice_store_u32(state_u32, ub + U_ENEMY_META + slot, meta)
+}
+
+pub fn count_active_bullets(state_u32: Slice<u32>, ub: u32) -> u32 {
+    let counted: u32 = 0u32
+    let bi: u32 = 0u32
+    while bi < MAX_BULLETS {
+        if read_u(state_u32, ub + U_BULLET_LIFE + bi) > 0u32 {
+            counted += 1u32
+        }
+        bi += 1u32
+    }
+    counted
+}

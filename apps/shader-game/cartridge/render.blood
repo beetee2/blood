@@ -1,0 +1,644 @@
+/// NEON VORTEX — 100% GPU Fragment Arena Renderer & Vector Shader HUD (`vs_screen` + `fs_arena`).
+///
+/// Edit this file live while playing to hot-swap colors, grid warping, bloom, ship shapes,
+/// or HUD styling in milliseconds with zero dropped frames and preserved gameplay state!
+namespace neon_vortex
+
+priv fn v3_add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+priv fn v3_scale(a: [f32; 3], s: f32) -> [f32; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+priv fn v3_mix(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [gpu_mix(a[0], b[0], t), gpu_mix(a[1], b[1], t), gpu_mix(a[2], b[2], t)]
+}
+
+priv fn len2(x: f32, y: f32) -> f32 {
+    gpu_sqrt(gpu_max(x * x + y * y, 1.0e-12f32))
+}
+
+/// Signed distance to a line segment `a..b`.
+priv fn sd_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let pax = px - ax
+    let pay = py - ay
+    let bax = bx - ax
+    let bay = by - ay
+    let denom = gpu_max(bax * bax + bay * bay, 1.0e-8f32)
+    let h = gpu_clamp((pax * bax + pay * bay) / denom, 0.0f32, 1.0f32)
+    len2(pax - bax * h, pay - bay * h)
+}
+
+/// Signed distance to a jagged 4-segment electric lightning arc `a..b`.
+priv fn sd_lightning(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32, seed: f32) -> f32 {
+    let dx = bx - ax
+    let dy = by - ay
+    let l = len2(dx, dy)
+    let nx = -dy / l
+    let ny = dx / l
+    let amp = gpu_min(l * 0.16f32, 0.048f32)
+    let j1 = gpu_sin(seed * 1.7f32 + 1.3f32) * amp
+    let j2 = gpu_sin(seed * 2.3f32 + 4.7f32) * amp
+    let j3 = gpu_sin(seed * 3.1f32 + 8.9f32) * amp
+    let p1x = ax + dx * 0.25f32 + nx * j1
+    let p1y = ay + dy * 0.25f32 + ny * j1
+    let p2x = ax + dx * 0.50f32 + nx * j2
+    let p2y = ay + dy * 0.50f32 + ny * j2
+    let p3x = ax + dx * 0.75f32 + nx * j3
+    let p3y = ay + dy * 0.75f32 + ny * j3
+    let d0 = sd_segment(px, py, ax, ay, p1x, p1y)
+    let d1 = sd_segment(px, py, p1x, p1y, p2x, p2y)
+    let d2 = sd_segment(px, py, p2x, p2y, p3x, p3y)
+    let d3 = sd_segment(px, py, p3x, p3y, bx, by)
+    gpu_min(gpu_min(d0, d1), gpu_min(d2, d3))
+}
+
+/// Signed distance to a crisp 7-segment arcade digit (`0..9`) in local cell `[-0.5..0.5, -0.8..0.8]`.
+priv fn sd_digit(x: f32, y: f32, d: u32) -> f32 {
+    let m: u32 = if d == 0u32 { 0x3Fu32 }
+        else if d == 1u32 { 0x06u32 }
+        else if d == 2u32 { 0x5Bu32 }
+        else if d == 3u32 { 0x4Fu32 }
+        else if d == 4u32 { 0x66u32 }
+        else if d == 5u32 { 0x6Du32 }
+        else if d == 6u32 { 0x7Du32 }
+        else if d == 7u32 { 0x07u32 }
+        else if d == 8u32 { 0x7Fu32 }
+        else { 0x6Fu32 }
+    let w = 0.34f32
+    let h = 0.56f32
+    let best = 9.0f32
+    if (m & 1u32) != 0u32  { best = gpu_min(best, sd_segment(x, y, -w,  h,  w,  h)) } // top
+    if (m & 2u32) != 0u32  { best = gpu_min(best, sd_segment(x, y,  w,  h,  w, 0.0f32)) } // top-right
+    if (m & 4u32) != 0u32  { best = gpu_min(best, sd_segment(x, y,  w, 0.0f32,  w, -h)) } // bot-right
+    if (m & 8u32) != 0u32  { best = gpu_min(best, sd_segment(x, y, -w, -h,  w, -h)) } // bottom
+    if (m & 16u32) != 0u32 { best = gpu_min(best, sd_segment(x, y, -w, 0.0f32, -w, -h)) } // bot-left
+    if (m & 32u32) != 0u32 { best = gpu_min(best, sd_segment(x, y, -w,  h, -w, 0.0f32)) } // top-left
+    if (m & 64u32) != 0u32 { best = gpu_min(best, sd_segment(x, y, -w, 0.0f32,  w, 0.0f32)) } // middle
+    best
+}
+
+/// Renders a 6-digit integer counter at `(x0, y0)` with glyph scale `sc`.
+priv fn draw_number_6(px: f32, py: f32, x0: f32, y0: f32, sc: f32, val: u32) -> f32 {
+    let lx = (px - x0) / sc
+    let ly = (py - y0) / sc
+    let res = 0.0f32
+    if gpu_abs(ly) <= 0.9f32 && lx >= -0.5f32 && lx <= 5.5f32 {
+        let idx_f = gpu_floor(lx + 0.5f32)
+        let digit: u32 = if idx_f < 0.5f32 { (val / 100000u32) % 10u32 }
+            else if idx_f < 1.5f32 { (val / 10000u32) % 10u32 }
+            else if idx_f < 2.5f32 { (val / 1000u32) % 10u32 }
+            else if idx_f < 3.5f32 { (val / 100u32) % 10u32 }
+            else if idx_f < 4.5f32 { (val / 10u32) % 10u32 }
+            else { val % 10u32 }
+        let d = sd_digit(lx - idx_f, ly, digit)
+        res = gpu_smoothstep(0.14f32, 0.04f32, d)
+    }
+    res
+}
+
+/// Renders a 2-digit counter (`00..99`) at `(x0, y0)`.
+priv fn draw_number_2(px: f32, py: f32, x0: f32, y0: f32, sc: f32, val: u32) -> f32 {
+    let lx = (px - x0) / sc
+    let ly = (py - y0) / sc
+    let res = 0.0f32
+    if gpu_abs(ly) <= 0.9f32 && lx >= -0.5f32 && lx <= 1.5f32 {
+        let idx_f = gpu_floor(lx + 0.5f32)
+        let digit = if idx_f < 0.5f32 { (val / 10u32) % 10u32 } else { val % 10u32 }
+        let d = sd_digit(lx - idx_f, ly, digit)
+        res = gpu_smoothstep(0.14f32, 0.04f32, d)
+    }
+    res
+}
+
+/// ACES filmic tone map + IEC sRGB encode.
+priv fn aces_srgb(c: [f32; 3]) -> SrgbRgba {
+    let r0 = gpu_max(c[0], 0.0f32)
+    let g0 = gpu_max(c[1], 0.0f32)
+    let b0 = gpu_max(c[2], 0.0f32)
+    let mr = gpu_clamp((r0 * (2.51f32 * r0 + 0.03f32)) / (r0 * (2.43f32 * r0 + 0.59f32) + 0.14f32), 0.0f32, 1.0f32)
+    let mg = gpu_clamp((g0 * (2.51f32 * g0 + 0.03f32)) / (g0 * (2.43f32 * g0 + 0.59f32) + 0.14f32), 0.0f32, 1.0f32)
+    let mb = gpu_clamp((b0 * (2.51f32 * b0 + 0.03f32)) / (b0 * (2.43f32 * b0 + 0.59f32) + 0.14f32), 0.0f32, 1.0f32)
+    let sr = gpu_pow(mr, 1.0f32 / 2.2f32)
+    let sg = gpu_pow(mg, 1.0f32 / 2.2f32)
+    let sb = gpu_pow(mb, 1.0f32 / 2.2f32)
+    SrgbRgba { rgba: [sr, sg, sb, 1.0f32] }
+}
+
+/// Renders glowing emerald energy orbs and additive physics sparks using `Slice<T>` helpers.
+priv fn render_orbs_and_sparks(sf: Slice<f32>, su: Slice<u32>, fb: u32, ub: u32, wx: f32, wy: f32) -> [f32; 3] {
+    let acc = [0.0f32, 0.0f32, 0.0f32]
+    let oi: u32 = 0u32
+    while oi < MAX_ORBS {
+        if read_u(su, ub + U_ORB_LIFE + oi) > 0u32 {
+            let ob = fb + F_ORBS + oi * 4u32
+            let ox = wx - read_f(sf, ob + 0u32)
+            let oy = wy - read_f(sf, ob + 1u32)
+            if ox * ox + oy * oy < 0.032f32 {
+                let d_diam = gpu_abs(ox) + gpu_abs(oy) - 0.021f32
+                let core = gpu_smoothstep(0.004f32, -0.002f32, d_diam)
+                let halo = gpu_exp(-gpu_max(d_diam, 0.0f32) * 48.0f32) * 0.65f32
+                acc = v3_add(acc, v3_scale([0.18f32, 1.85f32, 0.95f32], core * 1.5f32 + halo))
+            }
+        }
+        oi += 1u32
+    }
+    let si: u32 = 0u32
+    while si < MAX_SPARKS {
+        let smeta = read_u(su, ub + U_SPARK_META + si)
+        let slife = smeta & 0xFFFFu32
+        if slife > 0u32 {
+            let sb = fb + F_SPARKS + si * 4u32
+            let dx = wx - read_f(sf, sb + 0u32)
+            let dy = wy - read_f(sf, sb + 1u32)
+            let d2 = dx * dx + dy * dy
+            if d2 < 0.012f32 {
+                let fade = gpu_clamp(slife.to_f32() / 24.0f32, 0.0f32, 1.0f32)
+                let ckind = (smeta >> 16u32) & 0xFFu32
+                let scol = if ckind == 1u32 { [0.25f32, 1.45f32, 2.20f32] }
+                    else if ckind == 2u32 { [2.10f32, 0.30f32, 1.55f32] }
+                    else if ckind == 3u32 { [2.35f32, 1.65f32, 0.25f32] }
+                    else { [0.45f32, 2.20f32, 1.15f32] }
+                let g = gpu_exp(-d2 * 1800.0f32) * fade * 1.45f32
+                acc = v3_add(acc, v3_scale(scol, g))
+            }
+        }
+        si += 1u32
+    }
+    acc
+}
+
+/// Renders elongated glowing plasma bolts along velocity vectors.
+priv fn render_bullets(sf: Slice<f32>, su: Slice<u32>, fb: u32, ub: u32, wx: f32, wy: f32) -> [f32; 3] {
+    let acc = [0.0f32, 0.0f32, 0.0f32]
+    let bi: u32 = 0u32
+    while bi < MAX_BULLETS {
+        if read_u(su, ub + U_BULLET_LIFE + bi) > 0u32 {
+            let bb = fb + F_BULLETS + bi * 4u32
+            let bx = read_f(sf, bb + 0u32)
+            let by = read_f(sf, bb + 1u32)
+            let dx = wx - bx
+            let dy = wy - by
+            if dx * dx + dy * dy < 0.025f32 {
+                let bvx = read_f(sf, bb + 2u32)
+                let bvy = read_f(sf, bb + 3u32)
+                let bl = len2(bvx, bvy)
+                let tx = (bvx / bl) * 0.032f32
+                let ty = (bvy / bl) * 0.032f32
+                let dseg = sd_segment(wx, wy, bx - tx, by - ty, bx + tx * 0.4f32, by + ty * 0.4f32)
+                let core = gpu_smoothstep(0.011f32, 0.003f32, dseg)
+                let halo = gpu_exp(-dseg * 55.0f32) * 0.85f32
+                acc = v3_add(acc, v3_scale([1.40f32, 2.35f32, 2.60f32], core * 1.6f32))
+                acc = v3_add(acc, v3_scale([0.25f32, 0.95f32, 2.20f32], halo))
+            }
+        }
+        bi += 1u32
+    }
+    acc
+}
+
+/// Renders all three neon enemy archetypes plus overdrive chain-lightning arcs.
+priv fn render_enemies_and_arcs(sf: Slice<f32>, su: Slice<u32>, fb: u32, ub: u32, wx: f32, wy: f32, time: f32) -> [f32; 3] {
+    let acc = [0.0f32, 0.0f32, 0.0f32]
+    let ei: u32 = 0u32
+    while ei < MAX_ENEMIES {
+        let meta = read_u(su, ub + U_ENEMY_META + ei)
+        if meta != 0u32 {
+            let eb = fb + F_ENEMIES + ei * 4u32
+            let ex = read_f(sf, eb + 0u32)
+            let ey = read_f(sf, eb + 1u32)
+            let dx = wx - ex
+            let dy = wy - ey
+            if dx * dx + dy * dy < 0.055f32 {
+                let kind = (meta >> 8u32) & 0xFFu32
+                let ehp = meta & 0xFFu32
+                let evx = read_f(sf, eb + 2u32)
+                let evy = read_f(sf, eb + 3u32)
+                let d_shape = 1.0f32
+                let ecol = [0.2f32, 1.5f32, 2.1f32]
+                if kind == 1u32 {
+                    let vl = len2(evx, evy)
+                    let fx_v = evx / vl
+                    let fy_v = evy / vl
+                    let lx = dx * fx_v + dy * fy_v
+                    let ly = -dx * fy_v + dy * fx_v
+                    let nose = sd_segment(lx, ly, 0.040f32, 0.0f32, -0.028f32, 0.026f32)
+                    let wing = sd_segment(lx, ly, 0.040f32, 0.0f32, -0.028f32, -0.026f32)
+                    let back = sd_segment(lx, ly, -0.028f32, 0.026f32, -0.028f32, -0.026f32)
+                    d_shape = gpu_min(gpu_min(nose, wing), back) - 0.004f32
+                    ecol = [0.18f32, 1.55f32, 2.35f32]
+                } else if kind == 2u32 {
+                    let ang = time * 3.8f32 + ei.to_f32()
+                    let c = gpu_cos(ang)
+                    let s = gpu_sin(ang)
+                    let rx = dx * c - dy * s
+                    let ry = dx * s + dy * c
+                    let diam = gpu_abs(gpu_abs(rx) + gpu_abs(ry) - 0.036f32)
+                    let inner = len2(rx, ry) - 0.012f32
+                    d_shape = gpu_min(diam - 0.004f32, inner)
+                    ecol = [2.25f32, 0.22f32, 1.55f32]
+                } else {
+                    let ang = time * 1.6f32 + ei.to_f32()
+                    let c = gpu_cos(ang)
+                    let s = gpu_sin(ang)
+                    let rx = gpu_abs(dx * c - dy * s)
+                    let ry = gpu_abs(dx * s + dy * c)
+                    let hex_d = gpu_max(rx * 0.866025f32 + ry * 0.5f32, ry) - 0.048f32
+                    d_shape = gpu_min(gpu_abs(hex_d) - 0.0055f32, len2(dx, dy) - (0.010f32 + ehp.to_f32() * 0.005f32))
+                    ecol = [2.45f32, 1.55f32, 0.18f32]
+                }
+                let stroke = gpu_smoothstep(0.006f32, 0.0005f32, d_shape)
+                let halo = gpu_exp(-gpu_max(d_shape, 0.0f32) * 42.0f32) * 0.65f32
+                acc = v3_add(acc, v3_scale(ecol, stroke * 1.55f32 + halo))
+            }
+        }
+        ei += 1u32
+    }
+    let arc_life = read_f(sf, fb + F_ARC_LIFE)
+    let arc_t1 = read_u(su, ub + U_ARC_T1)
+    if arc_life > 0.01f32 && arc_t1 < MAX_ENEMIES {
+        let arc_x0 = read_f(sf, fb + F_ARC_X0)
+        let arc_y0 = read_f(sf, fb + F_ARC_Y0)
+        let arc_t2 = read_u(su, ub + U_ARC_T2)
+        let af = gpu_clamp(arc_life / 0.24f32, 0.0f32, 1.0f32)
+        let lseed = gpu_floor(time * 36.0f32) * 4.13f32
+        let eb1 = fb + F_ENEMIES + arc_t1 * 4u32
+        let x1 = read_f(sf, eb1 + 0u32)
+        let y1 = read_f(sf, eb1 + 1u32)
+        let d_arc = sd_lightning(wx, wy, arc_x0, arc_y0, x1, y1, lseed)
+        if arc_t2 < MAX_ENEMIES {
+            let eb2 = fb + F_ENEMIES + arc_t2 * 4u32
+            let x2 = read_f(sf, eb2 + 0u32)
+            let y2 = read_f(sf, eb2 + 1u32)
+            d_arc = gpu_min(d_arc, sd_lightning(wx, wy, x1, y1, x2, y2, lseed + 19.7f32))
+        }
+        let acore = gpu_smoothstep(0.011f32, 0.002f32, d_arc) * af
+        let aglow = gpu_exp(-d_arc * 40.0f32) * af * 1.2f32
+        acc = v3_add(acc, v3_scale([2.55f32, 2.75f32, 3.00f32], acore * 1.9f32))
+        acc = v3_add(acc, v3_scale([0.32f32, 1.55f32, 2.90f32], aglow))
+    }
+    acc
+}
+
+/// Renders the shader-only vector HUD (score, combo, wave, hot-reload pips, HP shields, dash bar).
+priv fn render_hud(
+    sx: f32,
+    sy: f32,
+    hw: f32,
+    time: f32,
+    score: u32,
+    combo: u32,
+    wave: u32,
+    hp: u32,
+    dash_cd: f32,
+    sim_gen: u32,
+    render_gen: u32,
+    game_over: u32,
+) -> [f32; 3] {
+    let acc = [0.0f32, 0.0f32, 0.0f32]
+    let hud_y = 0.935f32
+
+    let score_m = draw_number_6(sx, sy, -hw + 0.05f32, hud_y, 0.042f32, score)
+    acc = v3_add(acc, v3_scale([1.4f32, 2.3f32, 2.6f32], score_m))
+    let combo_m = draw_number_2(sx, sy, -hw + 0.40f32, hud_y, 0.036f32, combo)
+    let combo_col = if combo >= 6u32 { [2.6f32, 1.75f32, 0.25f32] } else { [0.65f32, 1.85f32, 1.45f32] }
+    acc = v3_add(acc, v3_scale(combo_col, combo_m))
+
+    let wave_m = draw_number_2(sx, sy, -0.025f32, hud_y, 0.040f32, wave)
+    acc = v3_add(acc, v3_scale([2.2f32, 0.65f32, 2.0f32], wave_m))
+    let gdot_sim = len2(sx + 0.16f32, sy - hud_y) - 0.014f32
+    let gdot_ren = len2(sx - 0.21f32, sy - hud_y) - 0.014f32
+    acc = v3_add(acc, v3_scale([0.25f32, 1.95f32, 2.55f32], gpu_smoothstep(0.004f32, -0.002f32, gdot_sim) * (0.65f32 + 0.35f32 * gpu_sin(sim_gen.to_f32() * 1.7f32 + time * 4.0f32))))
+    acc = v3_add(acc, v3_scale([2.55f32, 1.75f32, 0.25f32], gpu_smoothstep(0.004f32, -0.002f32, gdot_ren) * (0.65f32 + 0.35f32 * gpu_sin(render_gen.to_f32() * 1.7f32 + time * 4.0f32))))
+
+    let pi: u32 = 0u32
+    while pi < 5u32 {
+        let pip_x = hw - 0.34f32 + pi.to_f32() * 0.072f32
+        let pip_d = gpu_abs(sx - pip_x) + gpu_abs(sy - hud_y) - 0.022f32
+        let pip_fill = gpu_smoothstep(0.004f32, -0.002f32, pip_d)
+        let pip_edge = gpu_smoothstep(0.005f32, 0.001f32, gpu_abs(pip_d))
+        if pi < hp {
+            acc = v3_add(acc, v3_scale([0.35f32, 2.25f32, 1.45f32], pip_fill * 1.35f32))
+        } else {
+            acc = v3_add(acc, v3_scale([0.55f32, 0.18f32, 0.25f32], pip_edge * 0.75f32))
+        }
+        pi += 1u32
+    }
+
+    let dash_ready = 1.0f32 - gpu_clamp(dash_cd / 1.15f32, 0.0f32, 1.0f32)
+    let bar_x0 = hw - 0.36f32
+    let bar_x1 = hw - 0.03f32
+    let bar_y = 0.896f32
+    if sx >= bar_x0 && sx <= bar_x1 && gpu_abs(sy - bar_y) < 0.008f32 {
+        let frac = (sx - bar_x0) / (bar_x1 - bar_x0)
+        if frac <= dash_ready {
+            acc = v3_add(acc, [0.35f32, 1.55f32, 2.45f32])
+        } else {
+            acc = v3_add(acc, [0.08f32, 0.14f32, 0.26f32])
+        }
+    }
+
+    if game_over != 0u32 {
+        let go_r = 0.24f32 + 0.02f32 * gpu_sin(time * 5.0f32)
+        let go_d = gpu_abs(len2(sx, sy) - go_r)
+        let go_ring = gpu_exp(-go_d * 35.0f32) * 1.6f32
+        acc = v3_add(acc, v3_scale([2.4f32, 0.25f32, 0.45f32], go_ring))
+    }
+    acc
+}
+
+// ---------------------------------------------------------------------------
+// Vertex Shader: Fullscreen triangle (3 vertices, zero vertex buffers)
+// ---------------------------------------------------------------------------
+
+@vertex
+pub fn vs_screen(@builtin(vertex_id) vid: u32) -> VsOut {
+    let x = if (vid & 1u32) != 0u32 { 3.0f32 } else { -1.0f32 }
+    let y = if (vid & 2u32) != 0u32 { 3.0f32 } else { -1.0f32 }
+    VsOut {
+        pos: [x, y, 0.0f32, 1.0f32]
+        uv: [(x + 1.0f32) * 0.5f32, (y + 1.0f32) * 0.5f32]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fragment Shader: NEON VORTEX Arena + Bloom + Dynamic Lights + Vector HUD
+// ---------------------------------------------------------------------------
+
+@fragment
+pub fn fs_arena(push: RenderPush, @builtin(frag_coord) fc: [f32; 4]) -> SrgbRgba {
+    let w = gpu_max(push.width, 1.0f32)
+    let h = gpu_max(push.height, 1.0f32)
+    let aspect = w / h
+    let sx = ((2.0f32 * fc[0] / w) - 1.0f32) * aspect
+    let sy = 1.0f32 - (2.0f32 * fc[1] / h)
+
+    let fb = push.world_id * WORLD_F32_STRIDE
+    let ub = push.world_id * WORLD_U32_STRIDE
+
+    // Read player & arena state
+    let px = read_f(push.state_f32, fb + F_PX)
+    let py = read_f(push.state_f32, fb + F_PY)
+    let vx = read_f(push.state_f32, fb + F_VX)
+    let vy = read_f(push.state_f32, fb + F_VY)
+    let aim_x = read_f(push.state_f32, fb + F_AIM_X)
+    let aim_y = read_f(push.state_f32, fb + F_AIM_Y)
+    let dash_cd = read_f(push.state_f32, fb + F_DASH_CD)
+    let dash_timer = read_f(push.state_f32, fb + F_DASH_TIMER)
+    let iframe = read_f(push.state_f32, fb + F_IFRAME)
+    let shake = read_f(push.state_f32, fb + F_SHAKE)
+    let shock_x = read_f(push.state_f32, fb + F_SHOCK_X)
+    let shock_y = read_f(push.state_f32, fb + F_SHOCK_Y)
+    let shock_r = read_f(push.state_f32, fb + F_SHOCK_R)
+    let shock_life = read_f(push.state_f32, fb + F_SHOCK_LIFE)
+    let hit_flash = read_f(push.state_f32, fb + F_HIT_FLASH)
+    let pulse = read_f(push.state_f32, fb + F_PULSE)
+    let hw = read_f(push.state_f32, fb + F_ARENA_HW)
+    let hh = read_f(push.state_f32, fb + F_ARENA_HH)
+    let bh_x = read_f(push.state_f32, fb + F_BH_X)
+    let bh_y = read_f(push.state_f32, fb + F_BH_Y)
+    let bh_life = read_f(push.state_f32, fb + F_BH_LIFE)
+    let boss_x = read_f(push.state_f32, fb + F_BOSS_X)
+    let boss_y = read_f(push.state_f32, fb + F_BOSS_Y)
+    let boss_ang = read_f(push.state_f32, fb + F_BOSS_ANG)
+    let boss_ring_r = read_f(push.state_f32, fb + F_BOSS_RING_R)
+
+    let hp = read_u(push.state_u32, ub + U_HP)
+    let score = read_u(push.state_u32, ub + U_SCORE)
+    let wave = read_u(push.state_u32, ub + U_WAVE)
+    let combo = read_u(push.state_u32, ub + U_COMBO)
+    let game_over = read_u(push.state_u32, ub + U_GAME_OVER)
+    let bh_burst = read_u(push.state_u32, ub + U_BH_BURST)
+    let boss_hp = read_u(push.state_u32, ub + U_BOSS_HP)
+    let boss_shields = read_u(push.state_u32, ub + U_BOSS_SHIELDS)
+
+    // Camera micro-shake on impacts/dashes
+    let shx = gpu_sin(push.time * 67.0f32) * shake * 0.022f32
+    let shy = gpu_cos(push.time * 53.0f32) * shake * 0.022f32
+    let wx = sx + shx
+    let wy = sy + shy
+
+    // -----------------------------------------------------------------------
+    // 1. Deep synth-void background + physically warped neon floor grid
+    // -----------------------------------------------------------------------
+    let radial = len2(wx * 0.6f32, wy)
+    let col = v3_mix([0.018f32, 0.024f32, 0.068f32], [0.004f32, 0.006f32, 0.020f32], gpu_clamp(radial * 0.72f32, 0.0f32, 1.0f32))
+
+    // Warp grid around player gravity well and expanding shockwave!
+    let gx = wx
+    let gy = wy
+    let pdx = wx - px
+    let pdy = wy - py
+    let pd = len2(pdx, pdy)
+    let p_pull = gpu_exp(-pd * 4.5f32) * 0.035f32
+    gx = gx - (pdx / gpu_max(pd, 0.001f32)) * p_pull
+    gy = gy - (pdy / gpu_max(pd, 0.001f32)) * p_pull
+
+    if shock_life > 0.01f32 {
+        let sdx = wx - shock_x
+        let sdy = wy - shock_y
+        let sd = len2(sdx, sdy)
+        let ring = gpu_exp(-gpu_abs(sd - shock_r) * 26.0f32) * shock_life
+        gx = gx + (sdx / gpu_max(sd, 0.001f32)) * ring * 0.055f32
+        gy = gy + (sdy / gpu_max(sd, 0.001f32)) * ring * 0.055f32
+    }
+    if bh_life > 0.01f32 {
+        let bdx = wx - bh_x
+        let bdy = wy - bh_y
+        let bd = len2(bdx, bdy)
+        let bn = gpu_max(bd, 0.008f32)
+        let bh_pull = gpu_exp(-bd * 3.1f32) * 0.17f32 * gpu_clamp(bh_life * 1.2f32, 0.35f32, 1.0f32)
+        gx = gx + (bdx / bn) * bh_pull - (bdy / bn) * bh_pull * 0.45f32
+        gy = gy + (bdy / bn) * bh_pull + (bdx / bn) * bh_pull * 0.45f32
+    }
+
+    let cell = 0.16f32
+    let fx = gpu_abs((gx / cell - gpu_floor(gx / cell + 0.5f32)) * cell)
+    let fy = gpu_abs((gy / cell - gpu_floor(gy / cell + 0.5f32)) * cell)
+    let gdist = gpu_min(fx, fy)
+    let grid_line = gpu_smoothstep(0.0048f32, 0.0012f32, gdist)
+    let grid_glow = gpu_exp(-gdist * 45.0f32) * 0.20f32
+    let inside_arena = if gpu_abs(wx) <= hw && gpu_abs(wy) <= hh { 1.0f32 } else { 0.18f32 }
+    let grid_boost = 0.16f32 + 0.14f32 * gpu_exp(-pd * 2.2f32) + 0.06f32 * gpu_sin(pulse - radial * 4.0f32)
+    let grid_hue = v3_mix([0.10f32, 0.44f32, 1.05f32], [0.58f32, 0.18f32, 1.15f32], gpu_clamp(radial * 0.62f32, 0.0f32, 1.0f32))
+    col = v3_add(col, v3_scale(grid_hue, (grid_line * 0.72f32 + grid_glow) * grid_boost * inside_arena))
+
+    // Glowing arena boundary frame
+    let bdx = gpu_abs(wx) - hw
+    let bdy = gpu_abs(wy) - hh
+    let border_d = gpu_abs(gpu_max(bdx, bdy))
+    let border_core = gpu_smoothstep(0.011f32, 0.0025f32, border_d)
+    let border_halo = gpu_exp(-border_d * 28.0f32) * 0.42f32
+    let border_col = if hit_flash > 0.1f32 { [1.8f32, 0.25f32, 0.35f32] } else { [0.20f32, 0.85f32, 1.55f32] }
+    col = v3_add(col, v3_scale(border_col, border_core + border_halo))
+
+    // Expanding Dash / Brute Shockwave Ring
+    if shock_life > 0.01f32 {
+        let sd = len2(wx - shock_x, wy - shock_y)
+        let dr = gpu_abs(sd - shock_r)
+        let dr_inner = gpu_abs(sd - shock_r * 0.88f32)
+        let ring_core = gpu_smoothstep(0.024f32, 0.004f32, dr) * shock_life
+        let ring_halo = gpu_exp(-dr * 20.0f32) * shock_life * 0.65f32
+        let ring_echo = gpu_exp(-dr_inner * 36.0f32) * shock_life * 0.45f32
+        col = v3_add(col, v3_scale([0.45f32, 1.45f32, 2.40f32], ring_core * 1.55f32 + ring_halo))
+        col = v3_add(col, v3_scale([2.25f32, 0.35f32, 1.85f32], ring_echo))
+    }
+
+    // Black Hole Gravity Vortex (swirling purple-gold singularity + chromatic detonation ring)
+    if bh_life > 0.01f32 {
+        let vdx = wx - bh_x
+        let vdy = wy - bh_y
+        let vd = len2(vdx, vdy)
+        if vd < 0.48f32 {
+            let fade = gpu_clamp(bh_life * 2.0f32, 0.25f32, 1.0f32)
+            let horizon = gpu_smoothstep(0.072f32, 0.044f32, vd)
+            col = v3_scale(col, 1.0f32 - horizon * 0.96f32)
+            let theta = push.time * 4.8f32 + 1.85f32 / (vd + 0.075f32)
+            let tc = gpu_cos(theta)
+            let ts = gpu_sin(theta)
+            let ry = vdx * ts + vdy * tc
+            let arm = gpu_pow(gpu_clamp(1.0f32 - gpu_abs(ry) / gpu_max(vd, 0.005f32), 0.0f32, 1.0f32), 3.0f32)
+            let swirl = arm * gpu_exp(-gpu_abs(vd - 0.135f32) * 12.5f32) * fade
+            let photon = gpu_exp(-gpu_abs(vd - 0.070f32) * 58.0f32) * 2.2f32 * fade
+            let vhalo = gpu_exp(-gpu_abs(vd - 0.14f32) * 10.5f32) * 0.95f32 * fade
+            col = v3_add(col, v3_scale([2.65f32, 1.85f32, 0.32f32], photon + swirl * 0.95f32))
+            col = v3_add(col, v3_scale([1.70f32, 0.25f32, 2.65f32], swirl * 1.45f32 + vhalo))
+        }
+    }
+    if bh_burst > 0u32 {
+        let bf = bh_burst.to_f32() / 45.0f32
+        let br = 0.08f32 + (1.0f32 - bf) * 0.98f32
+        let bd = len2(wx - bh_x, wy - bh_y)
+        let r_gold = gpu_exp(-gpu_abs(bd - (br + 0.025f32)) * 32.0f32) * bf * 1.9f32
+        let r_purp = gpu_exp(-gpu_abs(bd - br) * 30.0f32) * bf * 2.1f32
+        let r_cyan = gpu_exp(-gpu_abs(bd - (br - 0.025f32)) * 32.0f32) * bf * 1.9f32
+        col = v3_add(col, v3_scale([2.60f32, 1.65f32, 0.22f32], r_gold))
+        col = v3_add(col, v3_scale([1.85f32, 0.25f32, 2.65f32], r_purp))
+        col = v3_add(col, v3_scale([0.25f32, 2.20f32, 2.65f32], r_cyan))
+    }
+
+    // -----------------------------------------------------------------------
+    // 2-5b. Orbs, Sparks, Plasma Bolts, Enemies & Chain-Lightning (`Slice<T>` helpers)
+    // -----------------------------------------------------------------------
+    col = v3_add(col, render_orbs_and_sparks(push.state_f32, push.state_u32, fb, ub, wx, wy))
+    col = v3_add(col, render_bullets(push.state_f32, push.state_u32, fb, ub, wx, wy))
+    col = v3_add(col, render_enemies_and_arcs(push.state_f32, push.state_u32, fb, ub, wx, wy, push.time))
+
+    // 5c. Neon Mothership Boss (rotating dreadnought + orbiting shield segments + radial plasma ring)
+    if boss_hp > 0u32 {
+        let bdx = wx - boss_x
+        let bdy = wy - boss_y
+        let bd2 = bdx * bdx + bdy * bdy
+        if boss_ring_r > 0.01f32 {
+            let bd = len2(bdx, bdy)
+            let rdr = gpu_abs(bd - boss_ring_r)
+            let rfade = gpu_clamp(1.0f32 - boss_ring_r / 1.35f32, 0.0f32, 1.0f32)
+            let rcore = gpu_smoothstep(0.022f32, 0.004f32, rdr) * rfade
+            let rhalo = gpu_exp(-rdr * 24.0f32) * rfade * 0.90f32
+            col = v3_add(col, v3_scale([2.65f32, 0.25f32, 0.85f32], rcore * 1.6f32 + rhalo))
+            col = v3_add(col, v3_scale([2.85f32, 1.65f32, 0.45f32], rcore * 0.9f32))
+        }
+        if bd2 < 0.14f32 {
+            let bc = gpu_cos(boss_ang)
+            let bs = gpu_sin(boss_ang)
+            let rx = gpu_abs(bdx * bc - bdy * bs)
+            let ry = gpu_abs(bdx * bs + bdy * bc)
+            let oct = gpu_max(gpu_max(rx, ry), (rx + ry) * 0.707106f32) - 0.115f32
+            let fin = sd_segment(rx, ry, 0.082f32, 0.0f32, 0.142f32, 0.056f32) - 0.006f32
+            let hull_d = gpu_min(gpu_abs(oct) - 0.007f32, fin)
+            let ic = gpu_cos(-boss_ang * 1.8f32)
+            let is_v = gpu_sin(-boss_ang * 1.8f32)
+            let ix = gpu_abs(bdx * ic - bdy * is_v)
+            let iy = gpu_abs(bdx * is_v + bdy * ic)
+            let inner_d = gpu_abs(ix + iy - 0.068f32) - 0.005f32
+            let core_d = len2(bdx, bdy) - (0.022f32 + 0.006f32 * gpu_sin(push.time * 8.0f32))
+            let h_s = gpu_smoothstep(0.007f32, 0.001f32, hull_d) * 1.75f32 + gpu_exp(-gpu_max(hull_d, 0.0f32) * 36.0f32) * 0.75f32
+            let i_s = gpu_smoothstep(0.006f32, 0.001f32, inner_d) * 1.65f32 + gpu_exp(-gpu_max(inner_d, 0.0f32) * 44.0f32) * 0.65f32
+            let c_s = gpu_smoothstep(0.006f32, -0.002f32, core_d) * 2.1f32 + gpu_exp(-gpu_max(core_d, 0.0f32) * 28.0f32) * 0.85f32
+            col = v3_add(col, v3_scale([2.55f32, 0.22f32, 0.78f32], h_s))
+            col = v3_add(col, v3_scale([2.65f32, 1.75f32, 0.25f32], i_s))
+            col = v3_add(col, v3_scale([2.90f32, 2.40f32, 2.75f32], c_s))
+            let sh_d = 9.0f32
+            let si: u32 = 0u32
+            while si < 6u32 {
+                if (boss_shields & (1u32 << si)) != 0u32 {
+                    let a0 = -boss_ang * 1.3f32 + si.to_f32() * 1.0471975f32
+                    let a_l = a0 - 0.34f32
+                    let a_r = a0 + 0.34f32
+                    let sd_s = sd_segment(bdx, bdy, gpu_cos(a_l) * 0.175f32, gpu_sin(a_l) * 0.175f32, gpu_cos(a_r) * 0.175f32, gpu_sin(a_r) * 0.175f32) - 0.006f32
+                    sh_d = gpu_min(sh_d, sd_s)
+                }
+                si += 1u32
+            }
+            if sh_d < 0.12f32 {
+                let sh_s = gpu_smoothstep(0.007f32, 0.001f32, sh_d) * 1.85f32 + gpu_exp(-gpu_max(sh_d, 0.0f32) * 42.0f32) * 0.85f32
+                col = v3_add(col, v3_scale([0.35f32, 2.25f32, 2.85f32], sh_s))
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 6. Player Starfighter + Thruster Plume + Invuln Shield Ring
+    // -----------------------------------------------------------------------
+    if game_over == 0u32 {
+        let lx = pdx * aim_x + pdy * aim_y
+        let ly = -pdx * aim_y + pdy * aim_x
+        let s1 = sd_segment(lx, ly, 0.056f32, 0.0f32, -0.036f32, 0.034f32)
+        let s2 = sd_segment(lx, ly, 0.056f32, 0.0f32, -0.036f32, -0.034f32)
+        let s3 = sd_segment(lx, ly, -0.016f32, 0.0f32, -0.036f32, 0.034f32)
+        let s4 = sd_segment(lx, ly, -0.016f32, 0.0f32, -0.036f32, -0.034f32)
+        let ship_d = gpu_min(gpu_min(s1, s2), gpu_min(s3, s4)) - 0.0045f32
+        let core_d = len2(lx - 0.006f32, ly) - 0.011f32
+
+        let blink = if iframe > 0.0f32 && gpu_sin(push.time * 42.0f32) < 0.0f32 { 0.45f32 } else { 1.0f32 }
+        let ship_col = if dash_timer > 0.0f32 { [1.8f32, 2.5f32, 2.8f32] } else { [0.95f32, 2.25f32, 2.55f32] }
+        let ship_stroke = gpu_smoothstep(0.006f32, 0.0005f32, ship_d) * blink
+        let ship_glow = gpu_exp(-gpu_max(ship_d, 0.0f32) * 38.0f32) * 0.78f32 * blink
+        let core_glow = gpu_smoothstep(0.005f32, -0.002f32, core_d) * 1.8f32
+        col = v3_add(col, v3_scale(ship_col, ship_stroke * 1.6f32 + ship_glow))
+        col = v3_add(col, v3_scale([2.6f32, 2.6f32, 2.8f32], core_glow))
+
+        // Thruster flame behind player
+        let spd = len2(vx, vy)
+        if spd > 0.08f32 {
+            let flame_d = sd_segment(lx, ly, -0.022f32, 0.0f32, -0.026f32 - spd * 0.045f32, 0.0f32)
+            let flame = gpu_exp(-flame_d * 65.0f32) * gpu_clamp(spd, 0.0f32, 1.5f32)
+            col = v3_add(col, v3_scale([0.35f32, 1.25f32, 2.65f32], flame))
+        }
+
+        // Shield ring during invuln / dash
+        if iframe > 0.0f32 || dash_timer > 0.0f32 {
+            let sh_d = gpu_abs(pd - 0.072f32)
+            let sh_ring = gpu_exp(-sh_d * 85.0f32) * 1.25f32
+            col = v3_add(col, v3_scale([0.55f32, 1.95f32, 2.65f32], sh_ring))
+        }
+    }
+
+    // Live cursor aim reticle (when active inside arena)
+    if gpu_abs(push.cursor_x) <= hw * 1.15f32 && gpu_abs(push.cursor_y) <= hh * 1.15f32 && (gpu_abs(push.cursor_x) + gpu_abs(push.cursor_y)) > 0.001f32 {
+        let cdx = sx - push.cursor_x
+        let cdy = sy - push.cursor_y
+        let cd = len2(cdx, cdy)
+        let ring = gpu_smoothstep(0.0045f32, 0.0015f32, gpu_abs(cd - 0.028f32))
+        let cross_h = if gpu_abs(cdx) < 0.042f32 && gpu_abs(cdx) > 0.015f32 { gpu_smoothstep(0.003f32, 0.001f32, gpu_abs(cdy)) } else { 0.0f32 }
+        let cross_v = if gpu_abs(cdy) < 0.042f32 && gpu_abs(cdy) > 0.015f32 { gpu_smoothstep(0.003f32, 0.001f32, gpu_abs(cdx)) } else { 0.0f32 }
+        col = v3_add(col, v3_scale([2.2f32, 0.85f32, 1.95f32], (ring + cross_h + cross_v) * 0.85f32))
+    }
+
+    // -----------------------------------------------------------------------
+    // 7. Crisp Shader-Rendered Vector HUD (zero fonts / zero UI framework!)
+    // -----------------------------------------------------------------------
+    col = v3_add(col, render_hud(sx, sy, hw, push.time, score, combo, wave, hp, dash_cd, push.sim_gen, push.render_gen, game_over))
+
+    // Damage vignette flash + gentle edge vignette
+    let vig = 1.0f32 - 0.14f32 * (sx * sx * 0.25f32 + sy * sy * 0.55f32)
+    col = v3_scale(col, gpu_clamp(vig, 0.65f32, 1.0f32))
+    if hit_flash > 0.01f32 {
+        let edge = gpu_clamp(radial * 0.85f32, 0.0f32, 1.0f32) * hit_flash
+        col = v3_add(col, v3_scale([1.45f32, 0.10f32, 0.18f32], edge))
+    }
+
+    aces_srgb(col)
+}

@@ -57,9 +57,9 @@ priv fn dg_shipped_doc(f: str) -> bool {
     dir == "docs" || dir == "docs/guide" || dir == "docs/features"
 }
 
-/// Whether tracked `f` matches git's `docs/design/*.md` pathspec (`*` crosses `/`).
+/// The public fork keeps GPU design pages separate from upstream's private `docs/design/`.
 priv fn dg_design_doc(f: str) -> bool {
-    f.len() >= 15u64 && f.starts_with("docs/design/") && f.ends_with(".md")
+    (f.starts_with("docs/design/") || f.starts_with("docs/gpu/")) && f.ends_with(".md")
 }
 
 /// Whether `Status: normative` appears in `head -n 5` of `text`.
@@ -534,7 +534,7 @@ priv fn dg_has_replacement(s: str) -> bool {
 
 /// The docs check 13 covers, sorted bytewise and deduplicated: the fixed docs present as regular
 /// files, tracked compiler docs, shipped pages when there's a `docs/README.md`, and tracked
-/// `docs/design/*.md` normative in lines 1-5. `.None` when a candidate doc cannot be statted or a
+/// design and GPU pages marked normative in lines 1-5. `.None` when a candidate doc cannot be statted or a
 /// candidate design doc cannot be read (exit 2).
 priv fn dg_discover(mut t: KaizenTally, root: str, files: [str]) -> Option<Vec<str>> needs { std.sys.Fs } {
     let docs: Vec<str> = []

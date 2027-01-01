@@ -1,0 +1,1223 @@
+/// Pure-Blood binary SPIR-V 1.6 word emitter targeting Vulkan 1.3 (`spirv-val --target-env vulkan1.3`).
+///
+/// Emits sections strictly in SPIR-V 1.6 §2.4 logical order:
+/// Header -> Capabilities -> Extensions -> ExtInstImport("GLSL.std.450") -> MemoryModel(PhysicalStorageBuffer64, Vulkan)
+/// -> EntryPoints -> ExecutionModes -> Debug(OpString, OpName, OpMemberName) -> Annotations -> Types/Constants/Globals -> Functions.
+namespace compiler.spirv;
+
+pub const SPIRV_MAGIC: u32 = 0x07230203u32
+pub const SPIRV_VERSION_1_6: u32 = 0x00010600u32
+pub const SPIRV_GENERATOR_BLOOD: u32 = 0x00424C44u32
+
+// Capabilities
+priv const CAP_SHADER: u32 = 1u32
+priv const CAP_FLOAT16: u32 = 9u32
+priv const CAP_INT64: u32 = 11u32
+priv const CAP_INT64_ATOMICS: u32 = 12u32
+priv const CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT: u32 = 55u32
+priv const CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT: u32 = 56u32
+priv const CAP_GROUP_NON_UNIFORM: u32 = 61u32
+priv const CAP_GROUP_NON_UNIFORM_ARITHMETIC: u32 = 63u32
+priv const CAP_SHADER_NON_UNIFORM: u32 = 5301u32
+priv const CAP_RUNTIME_DESCRIPTOR_ARRAY: u32 = 5302u32
+priv const CAP_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING: u32 = 5307u32
+priv const CAP_STORAGE_IMAGE_ARRAY_NON_UNIFORM_INDEXING: u32 = 5309u32
+priv const CAP_VULKAN_MEMORY_MODEL: u32 = 5345u32
+priv const CAP_VULKAN_MEMORY_MODEL_DEVICE_SCOPE: u32 = 5346u32
+priv const CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES: u32 = 5347u32
+priv const CAP_STORAGE_BUFFER_16: u32 = 4433u32
+priv const CAP_STORAGE_PUSH_CONSTANT_16: u32 = 4435u32
+priv const CAP_RAY_QUERY_KHR: u32 = 4472u32
+priv const CAP_MESH_SHADING_EXT: u32 = 5283u32
+
+// Addressing / Memory models
+priv const ADDR_PHYSICAL_STORAGE_BUFFER_64: u32 = 5348u32
+priv const MEM_VULKAN: u32 = 3u32
+
+// Execution models / modes
+priv const EXEC_VERTEX: u32 = 0u32
+priv const EXEC_FRAGMENT: u32 = 4u32
+priv const EXEC_GL_COMPUTE: u32 = 5u32
+priv const EXEC_TASK_EXT: u32 = 5364u32
+priv const EXEC_MESH_EXT: u32 = 5365u32
+priv const MODE_ORIGIN_UPPER_LEFT: u32 = 7u32
+priv const MODE_LOCAL_SIZE: u32 = 17u32
+priv const MODE_OUTPUT_VERTICES: u32 = 26u32
+priv const MODE_OUTPUT_PRIMITIVES_EXT: u32 = 5270u32
+priv const MODE_OUTPUT_TRIANGLES_EXT: u32 = 5298u32
+
+// Decorations
+priv const DEC_SPEC_ID: u32 = 1u32
+priv const DEC_BLOCK: u32 = 2u32
+priv const DEC_COL_MAJOR: u32 = 5u32
+priv const DEC_ARRAY_STRIDE: u32 = 6u32
+priv const DEC_MATRIX_STRIDE: u32 = 7u32
+priv const DEC_BUILTIN: u32 = 11u32
+priv const DEC_FLAT: u32 = 14u32
+priv const DEC_LOCATION: u32 = 30u32
+priv const DEC_BINDING: u32 = 33u32
+priv const DEC_DESCRIPTOR_SET: u32 = 34u32
+priv const DEC_OFFSET: u32 = 35u32
+priv const DEC_PER_PRIMITIVE_EXT: u32 = 5271u32
+priv const DEC_NON_UNIFORM: u32 = 5300u32
+
+// Opcodes
+priv const OP_NAME: u32 = 5u32
+priv const OP_MEMBER_NAME: u32 = 6u32
+priv const OP_STRING: u32 = 7u32
+priv const OP_LINE: u32 = 8u32
+priv const OP_EXTENSION: u32 = 10u32
+priv const OP_EXT_INST_IMPORT: u32 = 11u32
+priv const OP_EXT_INST: u32 = 12u32
+priv const OP_MEMORY_MODEL: u32 = 14u32
+priv const OP_ENTRY_POINT: u32 = 15u32
+priv const OP_EXECUTION_MODE: u32 = 16u32
+priv const OP_CAPABILITY: u32 = 17u32
+priv const OP_TYPE_VOID: u32 = 19u32
+priv const OP_TYPE_BOOL: u32 = 20u32
+priv const OP_TYPE_INT: u32 = 21u32
+priv const OP_TYPE_FLOAT: u32 = 22u32
+priv const OP_TYPE_VECTOR: u32 = 23u32
+priv const OP_TYPE_MATRIX: u32 = 24u32
+priv const OP_TYPE_IMAGE: u32 = 25u32
+priv const OP_TYPE_SAMPLER: u32 = 26u32
+priv const OP_TYPE_SAMPLED_IMAGE: u32 = 27u32
+priv const OP_TYPE_ARRAY: u32 = 28u32
+priv const OP_TYPE_RUNTIME_ARRAY: u32 = 29u32
+priv const OP_TYPE_STRUCT: u32 = 30u32
+priv const OP_TYPE_POINTER: u32 = 32u32
+priv const OP_TYPE_FUNCTION: u32 = 33u32
+priv const OP_CONSTANT_TRUE: u32 = 41u32
+priv const OP_CONSTANT_FALSE: u32 = 42u32
+priv const OP_CONSTANT: u32 = 43u32
+priv const OP_CONSTANT_COMPOSITE: u32 = 44u32
+priv const OP_SPEC_CONSTANT_TRUE: u32 = 48u32
+priv const OP_SPEC_CONSTANT_FALSE: u32 = 49u32
+priv const OP_SPEC_CONSTANT: u32 = 50u32
+priv const OP_FUNCTION: u32 = 54u32
+priv const OP_FUNCTION_PARAMETER: u32 = 55u32
+priv const OP_FUNCTION_END: u32 = 56u32
+priv const OP_FUNCTION_CALL: u32 = 57u32
+priv const OP_VARIABLE: u32 = 59u32
+priv const OP_LOAD: u32 = 61u32
+priv const OP_STORE: u32 = 62u32
+priv const OP_ACCESS_CHAIN: u32 = 65u32
+priv const OP_DECORATE: u32 = 71u32
+priv const OP_MEMBER_DECORATE: u32 = 72u32
+priv const OP_VECTOR_SHUFFLE: u32 = 79u32
+priv const OP_COMPOSITE_CONSTRUCT: u32 = 80u32
+priv const OP_COMPOSITE_EXTRACT: u32 = 81u32
+priv const OP_COMPOSITE_INSERT: u32 = 82u32
+priv const OP_COPY_OBJECT: u32 = 83u32
+priv const OP_SAMPLED_IMAGE: u32 = 86u32
+priv const OP_IMAGE_SAMPLE_IMPLICIT_LOD: u32 = 87u32
+priv const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u32 = 88u32
+priv const OP_IMAGE_READ: u32 = 98u32
+priv const OP_IMAGE_WRITE: u32 = 99u32
+priv const OP_CONVERT_F_TO_U: u32 = 109u32
+priv const OP_CONVERT_F_TO_S: u32 = 110u32
+priv const OP_CONVERT_S_TO_F: u32 = 111u32
+priv const OP_CONVERT_U_TO_F: u32 = 112u32
+priv const OP_U_CONVERT: u32 = 113u32
+priv const OP_S_CONVERT: u32 = 114u32
+priv const OP_F_CONVERT: u32 = 115u32
+priv const OP_CONVERT_PTR_TO_U: u32 = 117u32
+priv const OP_CONVERT_U_TO_PTR: u32 = 120u32
+priv const OP_BITCAST: u32 = 124u32
+priv const OP_S_NEGATE: u32 = 126u32
+priv const OP_F_NEGATE: u32 = 127u32
+priv const OP_I_ADD: u32 = 128u32
+priv const OP_F_ADD: u32 = 129u32
+priv const OP_I_SUB: u32 = 130u32
+priv const OP_F_SUB: u32 = 131u32
+priv const OP_I_MUL: u32 = 132u32
+priv const OP_F_MUL: u32 = 133u32
+priv const OP_U_DIV: u32 = 134u32
+priv const OP_S_DIV: u32 = 135u32
+priv const OP_F_DIV: u32 = 136u32
+priv const OP_U_MOD: u32 = 137u32
+priv const OP_S_MOD: u32 = 139u32
+priv const OP_F_REM: u32 = 140u32
+priv const OP_VECTOR_TIMES_SCALAR: u32 = 142u32
+priv const OP_MATRIX_TIMES_VECTOR: u32 = 145u32
+priv const OP_MATRIX_TIMES_MATRIX: u32 = 146u32
+priv const OP_DOT: u32 = 148u32
+priv const OP_IS_NAN: u32 = 156u32
+priv const OP_IS_INF: u32 = 157u32
+priv const OP_LOGICAL_OR: u32 = 166u32
+priv const OP_LOGICAL_AND: u32 = 167u32
+priv const OP_LOGICAL_NOT: u32 = 168u32
+priv const OP_SELECT: u32 = 169u32
+priv const OP_I_EQUAL: u32 = 170u32
+priv const OP_I_NOT_EQUAL: u32 = 171u32
+priv const OP_U_GREATER_THAN: u32 = 172u32
+priv const OP_S_GREATER_THAN: u32 = 173u32
+priv const OP_U_GREATER_THAN_EQUAL: u32 = 174u32
+priv const OP_S_GREATER_THAN_EQUAL: u32 = 175u32
+priv const OP_U_LESS_THAN: u32 = 176u32
+priv const OP_S_LESS_THAN: u32 = 177u32
+priv const OP_U_LESS_THAN_EQUAL: u32 = 178u32
+priv const OP_S_LESS_THAN_EQUAL: u32 = 179u32
+priv const OP_F_ORD_EQUAL: u32 = 180u32
+priv const OP_F_ORD_NOT_EQUAL: u32 = 182u32
+priv const OP_F_ORD_LESS_THAN: u32 = 184u32
+priv const OP_F_ORD_GREATER_THAN: u32 = 186u32
+priv const OP_F_ORD_LESS_THAN_EQUAL: u32 = 188u32
+priv const OP_F_ORD_GREATER_THAN_EQUAL: u32 = 190u32
+priv const OP_SHIFT_RIGHT_LOGICAL: u32 = 194u32
+priv const OP_SHIFT_RIGHT_ARITHMETIC: u32 = 195u32
+priv const OP_SHIFT_LEFT_LOGICAL: u32 = 196u32
+priv const OP_BITWISE_OR: u32 = 197u32
+priv const OP_BITWISE_XOR: u32 = 198u32
+priv const OP_BITWISE_AND: u32 = 199u32
+priv const OP_NOT: u32 = 200u32
+priv const OP_D_PDX: u32 = 207u32
+priv const OP_D_PDY: u32 = 208u32
+priv const OP_FWIDTH: u32 = 209u32
+priv const OP_CONTROL_BARRIER: u32 = 224u32
+priv const OP_ATOMIC_LOAD: u32 = 227u32
+priv const OP_ATOMIC_STORE: u32 = 228u32
+priv const OP_ATOMIC_EXCHANGE: u32 = 229u32
+priv const OP_ATOMIC_COMPARE_EXCHANGE: u32 = 230u32
+priv const OP_ATOMIC_I_ADD: u32 = 234u32
+priv const OP_ATOMIC_U_MIN: u32 = 237u32
+priv const OP_ATOMIC_U_MAX: u32 = 239u32
+priv const OP_ATOMIC_AND: u32 = 240u32
+priv const OP_ATOMIC_OR: u32 = 241u32
+priv const OP_PHI: u32 = 245u32
+priv const OP_LOOP_MERGE: u32 = 246u32
+priv const OP_SELECTION_MERGE: u32 = 247u32
+priv const OP_LABEL: u32 = 248u32
+priv const OP_BRANCH: u32 = 249u32
+priv const OP_BRANCH_CONDITIONAL: u32 = 250u32
+priv const OP_RETURN: u32 = 253u32
+priv const OP_RETURN_VALUE: u32 = 254u32
+priv const OP_UNREACHABLE: u32 = 255u32
+priv const OP_GROUP_NON_UNIFORM_ELECT: u32 = 333u32
+priv const OP_GROUP_NON_UNIFORM_I_ADD: u32 = 349u32
+priv const OP_GROUP_NON_UNIFORM_F_ADD: u32 = 350u32
+priv const OP_TYPE_RAY_QUERY_KHR: u32 = 4472u32
+priv const OP_RAY_QUERY_INITIALIZE_KHR: u32 = 4473u32
+priv const OP_RAY_QUERY_TERMINATE_KHR: u32 = 4474u32
+priv const OP_RAY_QUERY_PROCEED_KHR: u32 = 4477u32
+priv const OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR: u32 = 4479u32
+priv const OP_EMIT_MESH_TASKS_EXT: u32 = 5294u32
+priv const OP_SET_MESH_OUTPUTS_EXT: u32 = 5295u32
+priv const OP_TYPE_ACCELERATION_STRUCTURE_KHR: u32 = 5341u32
+priv const OP_RAY_QUERY_GET_INTERSECTION_T_KHR: u32 = 6018u32
+priv const OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_ID_KHR: u32 = 6020u32
+priv const OP_RAY_QUERY_GET_INTERSECTION_PRIMITIVE_INDEX_KHR: u32 = 6023u32
+priv const OP_RAY_QUERY_GET_INTERSECTION_BARYCENTRICS_KHR: u32 = 6024u32
+
+priv fn storage_class_code(s: StorageClass) -> u32 {
+    match s {
+        StorageClass.UniformConstant => 0u32
+        StorageClass.Input => 1u32
+        StorageClass.Output => 3u32
+        StorageClass.Workgroup => 4u32
+        StorageClass.Private => 6u32
+        StorageClass.Function => 7u32
+        StorageClass.PushConstant => 9u32
+        StorageClass.PhysicalStorageBuffer => 5349u32
+        StorageClass.TaskPayloadWorkgroupEXT => 5402u32
+    }
+}
+
+priv fn builtin_code(b: Builtin) -> u32 {
+    match b {
+        Builtin.Position => 0u32
+        Builtin.FragCoord => 15u32
+        Builtin.WorkgroupId => 26u32
+        Builtin.LocalInvocationId => 27u32
+        Builtin.GlobalInvocationId => 28u32
+        Builtin.VertexIndex => 42u32
+        Builtin.InstanceIndex => 43u32
+        Builtin.PrimitiveTriangleIndicesEXT => 5296u32
+    }
+}
+
+priv fn image_format_code(f: ImageFormat) -> u32 {
+    match f {
+        ImageFormat.Unknown => 0u32
+        ImageFormat.Rgba32f => 1u32
+        ImageFormat.Rgba16f => 2u32
+        ImageFormat.Rgba8 => 4u32
+    }
+}
+
+priv fn glsl_op_code(op: GlslOp) -> u32 {
+    match op {
+        GlslOp.RoundEven => 2u32
+        GlslOp.Trunc => 3u32
+        GlslOp.FAbs => 4u32
+        GlslOp.FSign => 6u32
+        GlslOp.Floor => 8u32
+        GlslOp.Ceil => 9u32
+        GlslOp.Fract => 10u32
+        GlslOp.Sin => 13u32
+        GlslOp.Cos => 14u32
+        GlslOp.Tan => 15u32
+        GlslOp.Pow => 26u32
+        GlslOp.Exp => 27u32
+        GlslOp.Log => 28u32
+        GlslOp.Exp2 => 29u32
+        GlslOp.Log2 => 30u32
+        GlslOp.Sqrt => 31u32
+        GlslOp.InverseSqrt => 32u32
+        GlslOp.FMin => 37u32
+        GlslOp.FMax => 40u32
+        GlslOp.Clamp => 43u32
+        GlslOp.Mix => 46u32
+        GlslOp.Step => 48u32
+        GlslOp.SmoothStep => 49u32
+        GlslOp.Fma => 50u32
+        GlslOp.Length => 66u32
+        GlslOp.Distance => 67u32
+        GlslOp.Cross => 68u32
+        GlslOp.Normalize => 69u32
+        GlslOp.Reflect => 71u32
+    }
+}
+
+priv fn emit_op(mut out: Vec<u32>, opcode: u32, operands: Vec<u32>) {
+    let wc = (operands.len() + 1u64).to_u32()
+    out.push((wc << 16u32) | (opcode & 0xFFFFu32))
+    for w in operands { out.push(w) }
+}
+
+priv fn pack_str_words(s: str) -> Vec<u32> {
+    let n = s.len()
+    let total_bytes = n + 1u64
+    let word_count = (total_bytes + 3u64) / 4u64
+    let words: Vec<u32> = Vec.with_capacity(word_count)
+    for wi in 0u64..word_count {
+        let w: u32 = 0u32
+        for bi in 0u64..4u64 {
+            let idx = wi * 4u64 + bi
+            let byte: u32 = if idx < n { s.byte(idx).to_u32() } else { 0u32 }
+            w = w | (byte << (bi.to_u32() * 8u32))
+        }
+        words.push(w)
+    }
+    words
+}
+
+priv fn emit_op_str(mut out: Vec<u32>, opcode: u32, prefix: Vec<u32>, s: str, suffix: Vec<u32>) {
+    let sw = pack_str_words(s)
+    let ops: Vec<u32> = Vec.with_capacity(prefix.len() + sw.len() + suffix.len())
+    for w in prefix { ops.push(w) }
+    for w in sw { ops.push(w) }
+    for w in suffix { ops.push(w) }
+    emit_op(mut out, opcode, ops)
+}
+
+priv fn is_const_inst(kind: InstKind) -> bool {
+    match kind {
+        InstKind.ConstBool { .. } | InstKind.ConstI32 { .. } | InstKind.ConstU32 { .. }
+        | InstKind.ConstI64 { .. } | InstKind.ConstU64 { .. } | InstKind.ConstF16 { .. }
+        | InstKind.ConstF32 { .. } | InstKind.ConstComposite { .. }
+        | InstKind.SpecConstBool { .. } | InstKind.SpecConstI32 { .. } | InstKind.SpecConstU32 { .. }
+        | InstKind.SpecConstI64 { .. } | InstKind.SpecConstU64 { .. } | InstKind.SpecConstF16 { .. }
+        | InstKind.SpecConstF32 { .. } => true
+        _ => false
+    }
+}
+
+priv fn type_contains_f16(m: Module, ty: u32, depth: u32) -> bool {
+    if depth > 16u32 || ty.to_u64() >= m.types.len() { return false }
+    match m.types[ty.to_u64()] {
+        Type.F16 => true
+        Type.Vec { elem, .. } | Type.Array { elem, .. } | Type.RuntimeArray { elem, .. } => type_contains_f16(m, elem, depth + 1u32)
+        Type.Mat { col_ty, .. } => type_contains_f16(m, col_ty, depth + 1u32)
+        Type.Struct { fields, .. } => {
+            for f in fields { if type_contains_f16(m, f.ty, depth + 1u32) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+priv struct EncState {
+    priv next_id: u32
+    priv type_ids: Vec<u32>
+    priv glsl_id: u32
+    priv u32_ty_id: u32
+    priv scope_device_id: u32
+    priv sem_relaxed_id: u32
+    priv fn_ty_ids: Vec<u32>
+    priv array_len_const: Map<u32, u32>
+    priv u32_consts: Map<u32, u32>
+    priv u32_const_order: Vec<u32>
+    priv file_str_ids: Map<str, u32>
+    priv file_str_order: Vec<str>
+}
+
+priv fn enc_fresh(mut st: EncState) -> u32 {
+    let id = st.next_id
+    st.next_id += 1u32
+    id
+}
+
+priv fn enc_u32_const(mut st: EncState, value: u32) -> u32 {
+    if st.u32_consts.lookup(value) is Option.Some(cid) { return cid }
+    let cid = enc_fresh(mut st)
+    st.u32_consts.insert(value, cid)
+    st.u32_const_order.push(value)
+    cid
+}
+
+/// Collect every global variable ID statically referenced by `func_id` and its transitive callees.
+priv fn collect_entry_interface(m: Module, root_fn_id: u32, explicit: Vec<u32>) -> Vec<u32> {
+    let global_set = Set.new<u32>()
+    for g in m.globals { let _ = global_set.insert(g.id) }
+    let used = Set.new<u32>()
+    let out: Vec<u32> = []
+    for v in explicit {
+        if global_set.contains(v) && used.insert(v) { out.push(v) }
+    }
+    let visited_fns = Set.new<u32>()
+    let stack: Vec<u32> = [root_fn_id]
+    while stack.len() > 0u64 {
+        let fid = stack.pop() ?? 0u32
+        if !visited_fns.insert(fid) { continue }
+        let Option.Some(fi) = spirv_find_func(m, fid) else { continue }
+        let func = m.funcs[fi]
+        for blk in func.blocks {
+            for inst in blk.insts {
+                for r in inst_reads(inst.kind) {
+                    if global_set.contains(r) && used.insert(r) { out.push(r) }
+                }
+                if inst.kind is InstKind.FunctionCall { callee, .. } {
+                    stack.push(callee)
+                }
+            }
+            if blk.term is Term.EmitMeshTasksEXT { payload: Option.Some(pid), .. } {
+                if global_set.contains(pid) && used.insert(pid) { out.push(pid) }
+            }
+        }
+    }
+    out
+}
+
+/// Encode a validated `Module` into binary SPIR-V 1.6 `Vec<u32>` words.
+pub fn encode_spirv_words(m: Module) -> Vec<u32> fails { ShaderError } {
+    match validate_module(m) {
+        Result.Err(errs) => fail ShaderError { message: "invalid SPIR-V SSA module: ${std.text.join(errs, "; ")}" }
+        Result.Ok(()) => ()
+    }
+    let st = EncState {
+        next_id: m.next_id,
+        type_ids: Vec.with_capacity(m.types.len()),
+        glsl_id: 0u32,
+        u32_ty_id: 0u32,
+        scope_device_id: 0u32,
+        sem_relaxed_id: 0u32,
+        fn_ty_ids: Vec.with_capacity(m.funcs.len()),
+        array_len_const: Map.new<u32, u32>(),
+        u32_consts: Map.new<u32, u32>(),
+        u32_const_order: [],
+        file_str_ids: Map.new<str, u32>(),
+        file_str_order: [],
+    }
+    st.glsl_id = enc_fresh(mut st)
+    // Assign SPIR-V IDs to every type in `m.types`.
+    for i in 0u64..m.types.len() {
+        let tid = enc_fresh(mut st)
+        st.type_ids.push(tid)
+        if m.types[i] is Type.U32 && st.u32_ty_id == 0u32 {
+            st.u32_ty_id = tid
+        }
+    }
+    // Ensure a U32 type ID exists if we need array length constants or atomic scope/semantics.
+    let need_u32_extra = false
+    let need_atomic_consts = false
+    let need_device_scope = false
+    let need_group_non_uniform = false
+    let need_group_non_uniform_arith = false
+    let need_int64 = false
+    let need_int64_atomics = false
+    let need_float16 = false
+    let need_storage_buf_16 = false
+    let need_push_16 = false
+    let need_runtime_arr = false
+    let need_non_uniform = false
+    let need_sampled_non_uniform = false
+    let need_storage_non_uniform = false
+    let need_storage_read_no_fmt = false
+    let need_storage_write_no_fmt = false
+    let need_mesh_ext = false
+    let need_ray_query = false
+
+    for ep in m.entry_points {
+        if ep.stage is Stage.Task { .. } || ep.stage is Stage.Mesh { .. } {
+            need_mesh_ext = true
+        }
+    }
+    for g in m.globals {
+        if g.per_primitive || g.storage is StorageClass.TaskPayloadWorkgroupEXT {
+            need_mesh_ext = true
+        }
+    }
+
+    for t in m.types {
+        match t {
+            Type.I64 | Type.U64 => { need_int64 = true }
+            Type.F16 => { need_float16 = true }
+            Type.RayQueryKHR | Type.AccelerationStructureKHR => { need_ray_query = true }
+            Type.Ptr { storage, pointee } => {
+                if storage is StorageClass.PhysicalStorageBuffer && type_contains_f16(m, pointee, 0u32) {
+                    need_storage_buf_16 = true
+                }
+                if storage is StorageClass.PushConstant && type_contains_f16(m, pointee, 0u32) {
+                    need_push_16 = true
+                }
+            }
+            Type.RuntimeArray { elem, .. } => {
+                need_runtime_arr = true
+                if elem.to_u64() < m.types.len() {
+                    if m.types[elem.to_u64()] is Type.SampledImage2D { need_sampled_non_uniform = true }
+                    if m.types[elem.to_u64()] is Type.StorageImage2D { need_storage_non_uniform = true }
+                }
+            }
+            Type.Array { len, .. } => {
+                need_u32_extra = true
+                if !st.array_len_const.contains(len) {
+                    st.array_len_const.insert(len, enc_fresh(mut st))
+                }
+            }
+            _ => ()
+        }
+    }
+    // Scan instructions for capabilities, atomic constants, debug file strings, and hoisted constants.
+    let hoisted_consts: Vec<Inst> = []
+    let non_uniform_ids: Vec<u32> = []
+    let fn_ty_by_sig = Map.new<str, u32>()
+    let unique_fn_sigs: Vec<(u32, u64)> = []
+    for fi in 0u64..m.funcs.len() {
+        let f = m.funcs[fi]
+        let sig_buf = std.bytes.Bytes.new()
+        sig_buf.push_u64(f.ret_ty.to_u64())
+        sig_buf.push_str(":")
+        for (_, pty) in f.params {
+            sig_buf.push_u64(pty.to_u64())
+            sig_buf.push_str(",")
+        }
+        let sig_key = try { sig_buf.to_str()? } catch { std.Malformed { .. } => "${fi}" }
+        let fn_tid: u32 = match fn_ty_by_sig.lookup(sig_key) {
+            Option.Some(prev) => prev
+            Option.None => {
+                let nid = enc_fresh(mut st)
+                fn_ty_by_sig.insert(sig_key, nid)
+                unique_fn_sigs.push((nid, fi))
+                nid
+            }
+        }
+        st.fn_ty_ids.push(fn_tid)
+        for blk in f.blocks {
+            for inst in blk.insts {
+                if inst.loc is Option.Some(loc) {
+                    if !st.file_str_ids.contains(loc.file) {
+                        st.file_str_ids.insert(loc.file.clone(), enc_fresh(mut st))
+                        st.file_str_order.push(loc.file.clone())
+                    }
+                }
+                if is_const_inst(inst.kind) {
+                    hoisted_consts.push(inst.clone())
+                }
+                match inst.kind {
+                    InstKind.AtomicIAdd { .. } | InstKind.AtomicUMin { .. }
+                    | InstKind.AtomicUMax { .. } | InstKind.AtomicExchange { .. }
+                    | InstKind.AtomicCompareExchange { .. } | InstKind.AtomicAnd { .. }
+                    | InstKind.AtomicOr { .. } | InstKind.AtomicLoad { .. }
+                    | InstKind.AtomicStore { .. } => {
+                        need_atomic_consts = true
+                        need_u32_extra = true
+                        if inst.ty.to_u64() < m.types.len() {
+                            if m.types[inst.ty.to_u64()] is Type.U64 || m.types[inst.ty.to_u64()] is Type.I64 {
+                                need_int64_atomics = true
+                            }
+                        }
+                    }
+                    InstKind.CopyObject { non_uniform: true, .. } => {
+                        need_non_uniform = true
+                        non_uniform_ids.push(inst.id)
+                    }
+                    InstKind.ImageRead { image, .. } => {
+                        // Check if any StorageImage2D uses Unknown format
+                        for t in m.types {
+                            if t is Type.StorageImage2D { format: ImageFormat.Unknown, .. } {
+                                need_storage_read_no_fmt = true
+                            }
+                        }
+                    }
+                    InstKind.ImageWrite { image, .. } => {
+                        for t in m.types {
+                            if t is Type.StorageImage2D { format: ImageFormat.Unknown, .. } {
+                                need_storage_write_no_fmt = true
+                            }
+                        }
+                    }
+                    InstKind.ControlBarrier { exec_scope, mem_scope, semantics } => {
+                        need_u32_extra = true
+                        let _ = enc_u32_const(mut st, exec_scope)
+                        let _ = enc_u32_const(mut st, mem_scope)
+                        let _ = enc_u32_const(mut st, semantics)
+                        if exec_scope == 1u32 || mem_scope == 1u32 { need_device_scope = true }
+                    }
+                    InstKind.GroupNonUniformElect => {
+                        need_u32_extra = true
+                        need_group_non_uniform = true
+                        let _ = enc_u32_const(mut st, 3u32)
+                    }
+                    InstKind.GroupNonUniformFAdd { .. } | InstKind.GroupNonUniformIAdd { .. } => {
+                        need_u32_extra = true
+                        need_group_non_uniform = true
+                        need_group_non_uniform_arith = true
+                        let _ = enc_u32_const(mut st, 3u32)
+                    }
+                    InstKind.SetMeshOutputsEXT { .. } => { need_mesh_ext = true }
+                    InstKind.RayQueryInitialize { .. } | InstKind.RayQueryTerminate { .. }
+                    | InstKind.RayQueryProceed { .. } => {
+                        need_ray_query = true
+                    }
+                    InstKind.RayQueryGetIntersectionType { kind, .. }
+                    | InstKind.RayQueryGetIntersectionT { kind, .. }
+                    | InstKind.RayQueryGetIntersectionInstanceId { kind, .. }
+                    | InstKind.RayQueryGetIntersectionPrimitiveIndex { kind, .. }
+                    | InstKind.RayQueryGetIntersectionBarycentrics { kind, .. } => {
+                        need_ray_query = true
+                        need_u32_extra = true
+                        let _ = enc_u32_const(mut st, kind)
+                    }
+                    _ => ()
+                }
+            }
+            if blk.term is Term.EmitMeshTasksEXT { .. } { need_mesh_ext = true }
+        }
+    }
+    let synth_u32_ty = false
+    if need_u32_extra && st.u32_ty_id == 0u32 {
+        st.u32_ty_id = enc_fresh(mut st)
+        synth_u32_ty = true
+    }
+    if need_atomic_consts {
+        st.scope_device_id = enc_fresh(mut st)
+        st.sem_relaxed_id = enc_fresh(mut st)
+    }
+
+    let body: Vec<u32> = Vec.with_capacity(512u64)
+
+    // 1. Capabilities
+    emit_op(mut body, OP_CAPABILITY, [CAP_SHADER])
+    emit_op(mut body, OP_CAPABILITY, [CAP_VULKAN_MEMORY_MODEL])
+    if need_atomic_consts || need_device_scope { emit_op(mut body, OP_CAPABILITY, [CAP_VULKAN_MEMORY_MODEL_DEVICE_SCOPE]) }
+    emit_op(mut body, OP_CAPABILITY, [CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES])
+    if need_group_non_uniform { emit_op(mut body, OP_CAPABILITY, [CAP_GROUP_NON_UNIFORM]) }
+    if need_group_non_uniform_arith { emit_op(mut body, OP_CAPABILITY, [CAP_GROUP_NON_UNIFORM_ARITHMETIC]) }
+    if need_int64 { emit_op(mut body, OP_CAPABILITY, [CAP_INT64]) }
+    if need_int64_atomics { emit_op(mut body, OP_CAPABILITY, [CAP_INT64_ATOMICS]) }
+    if need_float16 { emit_op(mut body, OP_CAPABILITY, [CAP_FLOAT16]) }
+    if need_storage_buf_16 { emit_op(mut body, OP_CAPABILITY, [CAP_STORAGE_BUFFER_16]) }
+    if need_push_16 { emit_op(mut body, OP_CAPABILITY, [CAP_STORAGE_PUSH_CONSTANT_16]) }
+    if need_runtime_arr { emit_op(mut body, OP_CAPABILITY, [CAP_RUNTIME_DESCRIPTOR_ARRAY]) }
+    if need_non_uniform {
+        emit_op(mut body, OP_CAPABILITY, [CAP_SHADER_NON_UNIFORM])
+        if need_sampled_non_uniform { emit_op(mut body, OP_CAPABILITY, [CAP_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING]) }
+        if need_storage_non_uniform { emit_op(mut body, OP_CAPABILITY, [CAP_STORAGE_IMAGE_ARRAY_NON_UNIFORM_INDEXING]) }
+    }
+    if need_storage_read_no_fmt { emit_op(mut body, OP_CAPABILITY, [CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT]) }
+    if need_storage_write_no_fmt { emit_op(mut body, OP_CAPABILITY, [CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT]) }
+    if need_mesh_ext { emit_op(mut body, OP_CAPABILITY, [CAP_MESH_SHADING_EXT]) }
+    if need_ray_query { emit_op(mut body, OP_CAPABILITY, [CAP_RAY_QUERY_KHR]) }
+
+    // 1b. Extensions (SPIR-V §2.4 order: immediately after OpCapability)
+    if need_mesh_ext { emit_op_str(mut body, OP_EXTENSION, [], "SPV_EXT_mesh_shader", []) }
+    if need_ray_query { emit_op_str(mut body, OP_EXTENSION, [], "SPV_KHR_ray_query", []) }
+
+    // 2. ExtInstImport "GLSL.std.450"
+    emit_op_str(mut body, OP_EXT_INST_IMPORT, [st.glsl_id], "GLSL.std.450", [])
+
+    // 3. MemoryModel PhysicalStorageBuffer64 Vulkan
+    emit_op(mut body, OP_MEMORY_MODEL, [ADDR_PHYSICAL_STORAGE_BUFFER_64, MEM_VULKAN])
+
+    // 4. EntryPoints
+    for ep in m.entry_points {
+        let model = match ep.stage {
+            Stage.Vertex => EXEC_VERTEX
+            Stage.Fragment => EXEC_FRAGMENT
+            Stage.Compute { .. } => EXEC_GL_COMPUTE
+            Stage.Task { .. } => EXEC_TASK_EXT
+            Stage.Mesh { .. } => EXEC_MESH_EXT
+        }
+        let iface = collect_entry_interface(m, ep.func_id, ep.interface_vars)
+        emit_op_str(mut body, OP_ENTRY_POINT, [model, ep.func_id], ep.name, iface)
+    }
+
+    // 5. ExecutionModes
+    for ep in m.entry_points {
+        match ep.stage {
+            Stage.Fragment => emit_op(mut body, OP_EXECUTION_MODE, [ep.func_id, MODE_ORIGIN_UPPER_LEFT])
+            Stage.Compute { x, y, z } | Stage.Task { x, y, z } => {
+                emit_op(mut body, OP_EXECUTION_MODE, [ep.func_id, MODE_LOCAL_SIZE, x, y, z])
+            }
+            Stage.Mesh { x, y, z, max_verts, max_prims } => {
+                emit_op(mut body, OP_EXECUTION_MODE, [ep.func_id, MODE_LOCAL_SIZE, x, y, z])
+                emit_op(mut body, OP_EXECUTION_MODE, [ep.func_id, MODE_OUTPUT_VERTICES, max_verts])
+                emit_op(mut body, OP_EXECUTION_MODE, [ep.func_id, MODE_OUTPUT_PRIMITIVES_EXT, max_prims])
+                emit_op(mut body, OP_EXECUTION_MODE, [ep.func_id, MODE_OUTPUT_TRIANGLES_EXT])
+            }
+            Stage.Vertex => ()
+        }
+    }
+
+    // 6. Debug: OpString, OpName, OpMemberName
+    for fname in st.file_str_order {
+        if st.file_str_ids.lookup(fname) is Option.Some(sid) {
+            emit_op_str(mut body, OP_STRING, [sid], fname, [])
+        }
+    }
+    for i in 0u64..m.types.len() {
+        if m.types[i] is Type.Struct { name, fields, .. } {
+            let tid = st.type_ids[i]
+            if name.len() > 0u64 { emit_op_str(mut body, OP_NAME, [tid], name, []) }
+            for fi in 0u64..fields.len() {
+                if fields[fi].name.len() > 0u64 {
+                    emit_op_str(mut body, OP_MEMBER_NAME, [tid, fi.to_u32()], fields[fi].name, [])
+                }
+            }
+        }
+    }
+    for g in m.globals {
+        if g.name.len() > 0u64 { emit_op_str(mut body, OP_NAME, [g.id], g.name, []) }
+    }
+    for f in m.funcs {
+        if f.name.len() > 0u64 { emit_op_str(mut body, OP_NAME, [f.id], f.name, []) }
+    }
+
+    // 7. Annotations (OpDecorate / OpMemberDecorate)
+    // Mark every struct reachable from a Block struct so nested PushConstant/BDA structs receive explicit Offset decorations.
+    let layout_structs = Set.new<u64>()
+    let ls_stack: Vec<u64> = []
+    for i in 0u64..m.types.len() {
+        if m.types[i] is Type.Struct { is_block: true, .. } {
+            if layout_structs.insert(i) { ls_stack.push(i) }
+        }
+    }
+    while ls_stack.len() > 0u64 {
+        let cur = ls_stack.pop() ?? 0u64
+        if cur >= m.types.len() { continue }
+        match m.types[cur] {
+            Type.Struct { fields, .. } => {
+                for fld in fields {
+                    let fti = fld.ty.to_u64()
+                    if fti < m.types.len() && layout_structs.insert(fti) { ls_stack.push(fti) }
+                }
+            }
+            Type.Array { elem, .. } | Type.RuntimeArray { elem, .. } => {
+                let eti = elem.to_u64()
+                if eti < m.types.len() && layout_structs.insert(eti) { ls_stack.push(eti) }
+            }
+            _ => ()
+        }
+    }
+    for i in 0u64..m.types.len() {
+        let tid = st.type_ids[i]
+        match m.types[i] {
+            Type.Struct { fields, is_block, .. } => {
+                let need_offsets = is_block || layout_structs.contains(i)
+                if is_block { emit_op(mut body, OP_DECORATE, [tid, DEC_BLOCK]) }
+                for fi in 0u64..fields.len() {
+                    let fld = fields[fi]
+                    if need_offsets && fld.builtin is Option.None {
+                        emit_op(mut body, OP_MEMBER_DECORATE, [tid, fi.to_u32(), DEC_OFFSET, fld.offset])
+                    }
+                    if fld.matrix_stride > 0u32 {
+                        emit_op(mut body, OP_MEMBER_DECORATE, [tid, fi.to_u32(), DEC_COL_MAJOR])
+                        emit_op(mut body, OP_MEMBER_DECORATE, [tid, fi.to_u32(), DEC_MATRIX_STRIDE, fld.matrix_stride])
+                    }
+                    if fld.builtin is Option.Some(b) {
+                        emit_op(mut body, OP_MEMBER_DECORATE, [tid, fi.to_u32(), DEC_BUILTIN, builtin_code(b)])
+                    }
+                    if fld.location is Option.Some(loc) {
+                        emit_op(mut body, OP_MEMBER_DECORATE, [tid, fi.to_u32(), DEC_LOCATION, loc])
+                    }
+                }
+            }
+            Type.Array { stride, .. } => {
+                if stride > 0u32 && layout_structs.contains(i) { emit_op(mut body, OP_DECORATE, [tid, DEC_ARRAY_STRIDE, stride]) }
+            }
+            Type.RuntimeArray { stride, .. } => {
+                if stride > 0u32 { emit_op(mut body, OP_DECORATE, [tid, DEC_ARRAY_STRIDE, stride]) }
+            }
+            _ => ()
+        }
+    }
+    for g in m.globals {
+        if g.builtin is Option.Some(b) { emit_op(mut body, OP_DECORATE, [g.id, DEC_BUILTIN, builtin_code(b)]) }
+        if g.location is Option.Some(loc) { emit_op(mut body, OP_DECORATE, [g.id, DEC_LOCATION, loc]) }
+        if g.flat { emit_op(mut body, OP_DECORATE, [g.id, DEC_FLAT]) }
+        if g.per_primitive { emit_op(mut body, OP_DECORATE, [g.id, DEC_PER_PRIMITIVE_EXT]) }
+        if g.set is Option.Some(s) { emit_op(mut body, OP_DECORATE, [g.id, DEC_DESCRIPTOR_SET, s]) }
+        if g.binding is Option.Some(bnd) { emit_op(mut body, OP_DECORATE, [g.id, DEC_BINDING, bnd]) }
+    }
+    for nid in non_uniform_ids {
+        emit_op(mut body, OP_DECORATE, [nid, DEC_NON_UNIFORM])
+    }
+    for c in hoisted_consts {
+        match c.kind {
+            InstKind.SpecConstBool { spec_id, .. } | InstKind.SpecConstI32 { spec_id, .. }
+            | InstKind.SpecConstU32 { spec_id, .. } | InstKind.SpecConstI64 { spec_id, .. }
+            | InstKind.SpecConstU64 { spec_id, .. } | InstKind.SpecConstF16 { spec_id, .. }
+            | InstKind.SpecConstF32 { spec_id, .. } => {
+                emit_op(mut body, OP_DECORATE, [c.id, DEC_SPEC_ID, spec_id])
+            }
+            _ => ()
+        }
+    }
+
+    // 8. Types, Constants, Global Variables
+    // Emit synthetic U32 first if needed so OpTypeArray lengths can reference it.
+    if synth_u32_ty {
+        emit_op(mut body, OP_TYPE_INT, [st.u32_ty_id, 32u32, 0u32])
+    }
+    // Emit primitive scalar/void/bool/sampler types first, then length constants, then compound types in order.
+    let emitted_types = Vec.filled(m.types.len(), false)
+    for i in 0u64..m.types.len() {
+        let tid = st.type_ids[i]
+        match m.types[i] {
+            Type.Void => { emit_op(mut body, OP_TYPE_VOID, [tid]); emitted_types[i] = true }
+            Type.Bool => { emit_op(mut body, OP_TYPE_BOOL, [tid]); emitted_types[i] = true }
+            Type.I32 => { emit_op(mut body, OP_TYPE_INT, [tid, 32u32, 1u32]); emitted_types[i] = true }
+            Type.U32 => { emit_op(mut body, OP_TYPE_INT, [tid, 32u32, 0u32]); emitted_types[i] = true }
+            Type.I64 => { emit_op(mut body, OP_TYPE_INT, [tid, 64u32, 1u32]); emitted_types[i] = true }
+            Type.U64 => { emit_op(mut body, OP_TYPE_INT, [tid, 64u32, 0u32]); emitted_types[i] = true }
+            Type.F16 => { emit_op(mut body, OP_TYPE_FLOAT, [tid, 16u32]); emitted_types[i] = true }
+            Type.F32 => { emit_op(mut body, OP_TYPE_FLOAT, [tid, 32u32]); emitted_types[i] = true }
+            Type.Sampler => { emit_op(mut body, OP_TYPE_SAMPLER, [tid]); emitted_types[i] = true }
+            Type.RayQueryKHR => { emit_op(mut body, OP_TYPE_RAY_QUERY_KHR, [tid]); emitted_types[i] = true }
+            Type.AccelerationStructureKHR => { emit_op(mut body, OP_TYPE_ACCELERATION_STRUCTURE_KHR, [tid]); emitted_types[i] = true }
+            _ => ()
+        }
+    }
+    // Emit OpConstant for array lengths now that U32 type is emitted.
+    let len_keys = st.array_len_const.keys_view()
+    for ki in 0u64..len_keys.len() {
+        let len_val = len_keys[ki]
+        if st.array_len_const.lookup(len_val) is Option.Some(cid) {
+            emit_op(mut body, OP_CONSTANT, [st.u32_ty_id, cid, len_val])
+        }
+    }
+    // Emit remaining compound types in topological order (iterate up to N passes).
+    let remaining = true
+    let guard_passes: u64 = 0u64
+    while remaining && guard_passes < m.types.len() + 2u64 {
+        remaining = false
+        guard_passes += 1u64
+        for i in 0u64..m.types.len() {
+            if emitted_types[i] { continue }
+            let tid = st.type_ids[i]
+            match m.types[i] {
+                Type.Vec { elem, lanes } => {
+                    if emitted_types[elem.to_u64()] {
+                        emit_op(mut body, OP_TYPE_VECTOR, [tid, st.type_ids[elem.to_u64()], lanes])
+                        emitted_types[i] = true
+                    } else { remaining = true }
+                }
+                Type.Mat { col_ty, cols } => {
+                    if emitted_types[col_ty.to_u64()] {
+                        emit_op(mut body, OP_TYPE_MATRIX, [tid, st.type_ids[col_ty.to_u64()], cols])
+                        emitted_types[i] = true
+                    } else { remaining = true }
+                }
+                Type.Array { elem, len, .. } => {
+                    if emitted_types[elem.to_u64()] {
+                        let cid = st.array_len_const.lookup(len) ?? 0u32
+                        emit_op(mut body, OP_TYPE_ARRAY, [tid, st.type_ids[elem.to_u64()], cid])
+                        emitted_types[i] = true
+                    } else { remaining = true }
+                }
+                Type.RuntimeArray { elem, .. } => {
+                    if emitted_types[elem.to_u64()] {
+                        emit_op(mut body, OP_TYPE_RUNTIME_ARRAY, [tid, st.type_ids[elem.to_u64()]])
+                        emitted_types[i] = true
+                    } else { remaining = true }
+                }
+                Type.SampledImage2D { sampled_ty } => {
+                    if emitted_types[sampled_ty.to_u64()] {
+                        // Dim=2D(1), Depth=0, Arrayed=0, MS=0, Sampled=1, Format=Unknown(0)
+                        emit_op(mut body, OP_TYPE_IMAGE, [tid, st.type_ids[sampled_ty.to_u64()], 1u32, 0u32, 0u32, 0u32, 1u32, 0u32])
+                        emitted_types[i] = true
+                    } else { remaining = true }
+                }
+                Type.StorageImage2D { sampled_ty, format } => {
+                    if emitted_types[sampled_ty.to_u64()] {
+                        // Dim=2D(1), Depth=0, Arrayed=0, MS=0, Sampled=2, Format=...
+                        emit_op(mut body, OP_TYPE_IMAGE, [tid, st.type_ids[sampled_ty.to_u64()], 1u32, 0u32, 0u32, 0u32, 2u32, image_format_code(format)])
+                        emitted_types[i] = true
+                    } else { remaining = true }
+                }
+                Type.CombinedImageSampler { image_ty } => {
+                    if emitted_types[image_ty.to_u64()] {
+                        emit_op(mut body, OP_TYPE_SAMPLED_IMAGE, [tid, st.type_ids[image_ty.to_u64()]])
+                        emitted_types[i] = true
+                    } else { remaining = true }
+                }
+                Type.Struct { fields, .. } => {
+                    let ready = for fld in fields { if !emitted_types[fld.ty.to_u64()] { break false } } else { true }
+                    if ready {
+                        let ops: Vec<u32> = Vec.with_capacity(1u64 + fields.len())
+                        ops.push(tid)
+                        for fld in fields { ops.push(st.type_ids[fld.ty.to_u64()]) }
+                        emit_op(mut body, OP_TYPE_STRUCT, ops)
+                        emitted_types[i] = true
+                    } else { remaining = true }
+                }
+                Type.Ptr { storage, pointee } => {
+                    if emitted_types[pointee.to_u64()] {
+                        emit_op(mut body, OP_TYPE_POINTER, [tid, storage_class_code(storage), st.type_ids[pointee.to_u64()]])
+                        emitted_types[i] = true
+                    } else { remaining = true }
+                }
+                _ => { emitted_types[i] = true }
+            }
+        }
+    }
+
+    // Function types (deduplicated by exact return + parameter type signature)
+    for (fn_tid, fi) in unique_fn_sigs {
+        let f = m.funcs[fi]
+        let ops: Vec<u32> = Vec.with_capacity(2u64 + f.params.len())
+        ops.push(fn_tid)
+        ops.push(st.type_ids[f.ret_ty.to_u64()])
+        for (_, pty) in f.params { ops.push(st.type_ids[pty.to_u64()]) }
+        emit_op(mut body, OP_TYPE_FUNCTION, ops)
+    }
+
+    // Atomic scope/semantics constants (Device = 1, Relaxed = 0) and barrier/subgroup u32 constants
+    if need_atomic_consts {
+        emit_op(mut body, OP_CONSTANT, [st.u32_ty_id, st.scope_device_id, 1u32])
+        emit_op(mut body, OP_CONSTANT, [st.u32_ty_id, st.sem_relaxed_id, 0u32])
+    }
+    for uval in st.u32_const_order {
+        if st.u32_consts.lookup(uval) is Option.Some(cid) {
+            emit_op(mut body, OP_CONSTANT, [st.u32_ty_id, cid, uval])
+        }
+    }
+
+    // Hoisted constants (emit scalar constants first, then composites)
+    for c in hoisted_consts {
+        if c.kind is InstKind.ConstComposite { .. } { continue }
+        let cty = st.type_ids[c.ty.to_u64()]
+        match c.kind {
+            InstKind.ConstBool { value } => emit_op(mut body, if value { OP_CONSTANT_TRUE } else { OP_CONSTANT_FALSE }, [cty, c.id])
+            InstKind.ConstI32 { value } => emit_op(mut body, OP_CONSTANT, [cty, c.id, value.to_u32()])
+            InstKind.ConstU32 { value } => emit_op(mut body, OP_CONSTANT, [cty, c.id, value])
+            InstKind.ConstI64 { value } => {
+                let bits = value.to_u64()
+                emit_op(mut body, OP_CONSTANT, [cty, c.id, (bits & 0xFFFF_FFFFu64).to_u32(), (bits >> 32u64).to_u32()])
+            }
+            InstKind.ConstU64 { value } => {
+                emit_op(mut body, OP_CONSTANT, [cty, c.id, (value & 0xFFFF_FFFFu64).to_u32(), (value >> 32u64).to_u32()])
+            }
+            InstKind.ConstF16 { bits } => emit_op(mut body, OP_CONSTANT, [cty, c.id, bits & 0xFFFFu32])
+            InstKind.ConstF32 { bits } => emit_op(mut body, OP_CONSTANT, [cty, c.id, bits])
+            InstKind.SpecConstBool { value, .. } => emit_op(mut body, if value { OP_SPEC_CONSTANT_TRUE } else { OP_SPEC_CONSTANT_FALSE }, [cty, c.id])
+            InstKind.SpecConstI32 { value, .. } => emit_op(mut body, OP_SPEC_CONSTANT, [cty, c.id, value.to_u32()])
+            InstKind.SpecConstU32 { value, .. } => emit_op(mut body, OP_SPEC_CONSTANT, [cty, c.id, value])
+            InstKind.SpecConstI64 { value, .. } => {
+                let bits = value.to_u64()
+                emit_op(mut body, OP_SPEC_CONSTANT, [cty, c.id, (bits & 0xFFFF_FFFFu64).to_u32(), (bits >> 32u64).to_u32()])
+            }
+            InstKind.SpecConstU64 { value, .. } => {
+                emit_op(mut body, OP_SPEC_CONSTANT, [cty, c.id, (value & 0xFFFF_FFFFu64).to_u32(), (value >> 32u64).to_u32()])
+            }
+            InstKind.SpecConstF16 { bits, .. } => emit_op(mut body, OP_SPEC_CONSTANT, [cty, c.id, bits & 0xFFFFu32])
+            InstKind.SpecConstF32 { bits, .. } => emit_op(mut body, OP_SPEC_CONSTANT, [cty, c.id, bits])
+            _ => ()
+        }
+    }
+    for c in hoisted_consts {
+        if c.kind is InstKind.ConstComposite { elems } {
+            let ops: Vec<u32> = Vec.with_capacity(2u64 + elems.len())
+            ops.push(st.type_ids[c.ty.to_u64()])
+            ops.push(c.id)
+            for e in elems { ops.push(e) }
+            emit_op(mut body, OP_CONSTANT_COMPOSITE, ops)
+        }
+    }
+
+    // Global variables
+    for g in m.globals {
+        emit_op(mut body, OP_VARIABLE, [st.type_ids[g.ptr_ty.to_u64()], g.id, storage_class_code(g.storage)])
+    }
+
+    // 9. Function definitions (non-entry helpers first, then entry points)
+    let fn_order: Vec<u64> = Vec.with_capacity(m.funcs.len())
+    for i in 0u64..m.funcs.len() { if !m.funcs[i].is_entry { fn_order.push(i) } }
+    for i in 0u64..m.funcs.len() { if m.funcs[i].is_entry { fn_order.push(i) } }
+
+    for fi in fn_order {
+        let f = m.funcs[fi]
+        emit_op(mut body, OP_FUNCTION, [st.type_ids[f.ret_ty.to_u64()], f.id, 0u32, st.fn_ty_ids[fi]])
+        for (pid, pty) in f.params {
+            emit_op(mut body, OP_FUNCTION_PARAMETER, [st.type_ids[pty.to_u64()], pid])
+        }
+        // Collect all Function-scope OpVariables to hoist to the start of block 0 (SPIR-V §2.16.1).
+        let fn_vars: Vec<Inst> = []
+        for blk in f.blocks {
+            for inst in blk.insts {
+                if inst.kind is InstKind.Variable { .. } { fn_vars.push(inst.clone()) }
+            }
+        }
+        for bi in 0u64..f.blocks.len() {
+            let blk = f.blocks[bi]
+            emit_op(mut body, OP_LABEL, [blk.id])
+            if bi == 0u64 {
+                for v in fn_vars {
+                    if v.kind is InstKind.Variable { storage } {
+                        emit_op(mut body, OP_VARIABLE, [st.type_ids[v.ty.to_u64()], v.id, storage_class_code(storage)])
+                    }
+                }
+            }
+            // Emit Phi nodes before any other non-Variable instruction in this block.
+            for inst in blk.insts {
+                if inst.kind is InstKind.Phi { incoming } {
+                    let ops: Vec<u32> = Vec.with_capacity(2u64 + incoming.len() * 2u64)
+                    ops.push(st.type_ids[inst.ty.to_u64()])
+                    ops.push(inst.id)
+                    for (val_id, pred_bb) in incoming { ops.push(val_id); ops.push(pred_bb) }
+                    emit_op(mut body, OP_PHI, ops)
+                }
+            }
+            for inst in blk.insts {
+                if is_const_inst(inst.kind) || inst.kind is InstKind.Variable || inst.kind is InstKind.Phi || inst.kind is InstKind.SliceBoundsCheck {
+                    continue
+                }
+                if inst.loc is Option.Some(loc) {
+                    if st.file_str_ids.lookup(loc.file) is Option.Some(fsid) {
+                        emit_op(mut body, OP_LINE, [fsid, loc.line, loc.col])
+                    }
+                }
+                let rty = st.type_ids[inst.ty.to_u64()]
+                let rid = inst.id
+                match inst.kind {
+                    InstKind.IAdd { lhs, rhs } => emit_op(mut body, OP_I_ADD, [rty, rid, lhs, rhs])
+                    InstKind.ISub { lhs, rhs } => emit_op(mut body, OP_I_SUB, [rty, rid, lhs, rhs])
+                    InstKind.IMul { lhs, rhs } => emit_op(mut body, OP_I_MUL, [rty, rid, lhs, rhs])
+                    InstKind.SDiv { lhs, rhs } => emit_op(mut body, OP_S_DIV, [rty, rid, lhs, rhs])
+                    InstKind.UDiv { lhs, rhs } => emit_op(mut body, OP_U_DIV, [rty, rid, lhs, rhs])
+                    InstKind.SMod { lhs, rhs } => emit_op(mut body, OP_S_MOD, [rty, rid, lhs, rhs])
+                    InstKind.UMod { lhs, rhs } => emit_op(mut body, OP_U_MOD, [rty, rid, lhs, rhs])
+                    InstKind.SNeg { src } => emit_op(mut body, OP_S_NEGATE, [rty, rid, src])
+                    InstKind.FAdd { lhs, rhs } => emit_op(mut body, OP_F_ADD, [rty, rid, lhs, rhs])
+                    InstKind.FSub { lhs, rhs } => emit_op(mut body, OP_F_SUB, [rty, rid, lhs, rhs])
+                    InstKind.FMul { lhs, rhs } => emit_op(mut body, OP_F_MUL, [rty, rid, lhs, rhs])
+                    InstKind.FDiv { lhs, rhs } => emit_op(mut body, OP_F_DIV, [rty, rid, lhs, rhs])
+                    InstKind.FRem { lhs, rhs } => emit_op(mut body, OP_F_REM, [rty, rid, lhs, rhs])
+                    InstKind.FNeg { src } => emit_op(mut body, OP_F_NEGATE, [rty, rid, src])
+                    InstKind.VectorTimesScalar { vec, scalar } => emit_op(mut body, OP_VECTOR_TIMES_SCALAR, [rty, rid, vec, scalar])
+                    InstKind.MatrixTimesVector { mat, vec } => emit_op(mut body, OP_MATRIX_TIMES_VECTOR, [rty, rid, mat, vec])
+                    InstKind.MatrixTimesMatrix { lhs, rhs } => emit_op(mut body, OP_MATRIX_TIMES_MATRIX, [rty, rid, lhs, rhs])
+                    InstKind.Dot { lhs, rhs } => emit_op(mut body, OP_DOT, [rty, rid, lhs, rhs])
+                    InstKind.BitAnd { lhs, rhs } => emit_op(mut body, OP_BITWISE_AND, [rty, rid, lhs, rhs])
+                    InstKind.BitOr { lhs, rhs } => emit_op(mut body, OP_BITWISE_OR, [rty, rid, lhs, rhs])
+                    InstKind.BitXor { lhs, rhs } => emit_op(mut body, OP_BITWISE_XOR, [rty, rid, lhs, rhs])
+                    InstKind.BitNot { src } => emit_op(mut body, OP_NOT, [rty, rid, src])
+                    InstKind.Shl { lhs, rhs } => emit_op(mut body, OP_SHIFT_LEFT_LOGICAL, [rty, rid, lhs, rhs])
+                    InstKind.ShrLogical { lhs, rhs } => emit_op(mut body, OP_SHIFT_RIGHT_LOGICAL, [rty, rid, lhs, rhs])
+                    InstKind.ShrArith { lhs, rhs } => emit_op(mut body, OP_SHIFT_RIGHT_ARITHMETIC, [rty, rid, lhs, rhs])
+                    InstKind.IEqual { lhs, rhs } => emit_op(mut body, OP_I_EQUAL, [rty, rid, lhs, rhs])
+                    InstKind.INotEqual { lhs, rhs } => emit_op(mut body, OP_I_NOT_EQUAL, [rty, rid, lhs, rhs])
+                    InstKind.SLessThan { lhs, rhs } => emit_op(mut body, OP_S_LESS_THAN, [rty, rid, lhs, rhs])
+                    InstKind.SLessThanEqual { lhs, rhs } => emit_op(mut body, OP_S_LESS_THAN_EQUAL, [rty, rid, lhs, rhs])
+                    InstKind.SGreaterThan { lhs, rhs } => emit_op(mut body, OP_S_GREATER_THAN, [rty, rid, lhs, rhs])
+                    InstKind.SGreaterThanEqual { lhs, rhs } => emit_op(mut body, OP_S_GREATER_THAN_EQUAL, [rty, rid, lhs, rhs])
+                    InstKind.ULessThan { lhs, rhs } => emit_op(mut body, OP_U_LESS_THAN, [rty, rid, lhs, rhs])
+                    InstKind.ULessThanEqual { lhs, rhs } => emit_op(mut body, OP_U_LESS_THAN_EQUAL, [rty, rid, lhs, rhs])
+                    InstKind.UGreaterThan { lhs, rhs } => emit_op(mut body, OP_U_GREATER_THAN, [rty, rid, lhs, rhs])
+                    InstKind.UGreaterThanEqual { lhs, rhs } => emit_op(mut body, OP_U_GREATER_THAN_EQUAL, [rty, rid, lhs, rhs])
+                    InstKind.FOrdEqual { lhs, rhs } => emit_op(mut body, OP_F_ORD_EQUAL, [rty, rid, lhs, rhs])
+                    InstKind.FOrdNotEqual { lhs, rhs } => emit_op(mut body, OP_F_ORD_NOT_EQUAL, [rty, rid, lhs, rhs])
+                    InstKind.FOrdLessThan { lhs, rhs } => emit_op(mut body, OP_F_ORD_LESS_THAN, [rty, rid, lhs, rhs])
+                    InstKind.FOrdLessThanEqual { lhs, rhs } => emit_op(mut body, OP_F_ORD_LESS_THAN_EQUAL, [rty, rid, lhs, rhs])
+                    InstKind.FOrdGreaterThan { lhs, rhs } => emit_op(mut body, OP_F_ORD_GREATER_THAN, [rty, rid, lhs, rhs])
+                    InstKind.FOrdGreaterThanEqual { lhs, rhs } => emit_op(mut body, OP_F_ORD_GREATER_THAN_EQUAL, [rty, rid, lhs, rhs])
+                    InstKind.LogicalAnd { lhs, rhs } => emit_op(mut body, OP_LOGICAL_AND, [rty, rid, lhs, rhs])
+                    InstKind.LogicalOr { lhs, rhs } => emit_op(mut body, OP_LOGICAL_OR, [rty, rid, lhs, rhs])
+                    InstKind.LogicalNot { src } => emit_op(mut body, OP_LOGICAL_NOT, [rty, rid, src])
+                    InstKind.IsNan { src } => emit_op(mut body, OP_IS_NAN, [rty, rid, src])
+                    InstKind.IsInf { src } => emit_op(mut body, OP_IS_INF, [rty, rid, src])
+                    InstKind.Select { cond, true_val, false_val } => emit_op(mut body, OP_SELECT, [rty, rid, cond, true_val, false_val])
+                    InstKind.ConvertFToS { src } => emit_op(mut body, OP_CONVERT_F_TO_S, [rty, rid, src])
+                    InstKind.ConvertFToU { src } => emit_op(mut body, OP_CONVERT_F_TO_U, [rty, rid, src])
+                    InstKind.ConvertSToF { src } => emit_op(mut body, OP_CONVERT_S_TO_F, [rty, rid, src])
+                    InstKind.ConvertUToF { src } => emit_op(mut body, OP_CONVERT_U_TO_F, [rty, rid, src])
+                    InstKind.SConvert { src } => emit_op(mut body, OP_S_CONVERT, [rty, rid, src])
+                    InstKind.UConvert { src } => emit_op(mut body, OP_U_CONVERT, [rty, rid, src])
+                    InstKind.FConvert { src } => emit_op(mut body, OP_F_CONVERT, [rty, rid, src])
+                    InstKind.Bitcast { src } => emit_op(mut body, OP_BITCAST, [rty, rid, src])
+                    InstKind.ConvertUToPtr { addr } => emit_op(mut body, OP_CONVERT_U_TO_PTR, [rty, rid, addr])
+                    InstKind.ConvertPtrToU { ptr } => emit_op(mut body, OP_CONVERT_PTR_TO_U, [rty, rid, ptr])
+                    InstKind.CompositeConstruct { elems } => {
+                        let ops: Vec<u32> = Vec.with_capacity(2u64 + elems.len())
+                        ops.push(rty); ops.push(rid)
+                        for e in elems { ops.push(e) }
+                        emit_op(mut body, OP_COMPOSITE_CONSTRUCT, ops)
+                    }
+                    InstKind.CompositeExtract { composite, index } => emit_op(mut body, OP_COMPOSITE_EXTRACT, [rty, rid, composite, index])
+                    InstKind.CompositeInsert { elem, composite, index } => emit_op(mut body, OP_COMPOSITE_INSERT, [rty, rid, elem, composite, index])
+                    InstKind.VectorShuffle { v1, v2, components } => {
+                        let ops: Vec<u32> = Vec.with_capacity(4u64 + components.len())
+                        ops.push(rty); ops.push(rid); ops.push(v1); ops.push(v2)
+                        for c in components { ops.push(c) }
+                        emit_op(mut body, OP_VECTOR_SHUFFLE, ops)
+                    }
+                    InstKind.GlslExt { op, args } => {
+                        let ops: Vec<u32> = Vec.with_capacity(4u64 + args.len())
+                        ops.push(rty); ops.push(rid); ops.push(st.glsl_id); ops.push(glsl_op_code(op))
+                        for a in args { ops.push(a) }
+                        emit_op(mut body, OP_EXT_INST, ops)
+                    }
+                    InstKind.AccessChain { base, indices } => {
+                        let ops: Vec<u32> = Vec.with_capacity(3u64 + indices.len())
+                        ops.push(rty); ops.push(rid); ops.push(base)
+                        for idx in indices { ops.push(idx) }
+                        emit_op(mut body, OP_ACCESS_CHAIN, ops)
+                    }
+                    InstKind.Load { ptr, align } => {
+                        if align > 0u32 { emit_op(mut body, OP_LOAD, [rty, rid, ptr, 2u32, align]) }
+                        else { emit_op(mut body, OP_LOAD, [rty, rid, ptr]) }
+                    }
+                    InstKind.Store { ptr, val, align } => {
+                        if align > 0u32 { emit_op(mut body, OP_STORE, [ptr, val, 2u32, align]) }
+                        else { emit_op(mut body, OP_STORE, [ptr, val]) }
+                    }
+                    InstKind.CopyObject { src, .. } => emit_op(mut body, OP_COPY_OBJECT, [rty, rid, src])
+                    InstKind.SampledImage { image, sampler } => emit_op(mut body, OP_SAMPLED_IMAGE, [rty, rid, image, sampler])
+                    InstKind.ImageSampleImplicitLod { sampled_image, coord } => emit_op(mut body, OP_IMAGE_SAMPLE_IMPLICIT_LOD, [rty, rid, sampled_image, coord])
+                    InstKind.ImageSampleExplicitLod { sampled_image, coord, lod } => emit_op(mut body, OP_IMAGE_SAMPLE_EXPLICIT_LOD, [rty, rid, sampled_image, coord, 2u32, lod])
+                    InstKind.ImageRead { image, coord } => emit_op(mut body, OP_IMAGE_READ, [rty, rid, image, coord])
+                    InstKind.ImageWrite { image, coord, texel } => emit_op(mut body, OP_IMAGE_WRITE, [image, coord, texel])
+                    InstKind.AtomicIAdd { ptr, val } => emit_op(mut body, OP_ATOMIC_I_ADD, [rty, rid, ptr, st.scope_device_id, st.sem_relaxed_id, val])
+                    InstKind.AtomicUMin { ptr, val } => emit_op(mut body, OP_ATOMIC_U_MIN, [rty, rid, ptr, st.scope_device_id, st.sem_relaxed_id, val])
+                    InstKind.AtomicUMax { ptr, val } => emit_op(mut body, OP_ATOMIC_U_MAX, [rty, rid, ptr, st.scope_device_id, st.sem_relaxed_id, val])
+                    InstKind.AtomicExchange { ptr, val } => emit_op(mut body, OP_ATOMIC_EXCHANGE, [rty, rid, ptr, st.scope_device_id, st.sem_relaxed_id, val])
+                    InstKind.AtomicCompareExchange { ptr, expected, desired } => {
+                        emit_op(mut body, OP_ATOMIC_COMPARE_EXCHANGE, [rty, rid, ptr, st.scope_device_id, st.sem_relaxed_id, st.sem_relaxed_id, desired, expected])
+                    }
+                    InstKind.AtomicAnd { ptr, val } => emit_op(mut body, OP_ATOMIC_AND, [rty, rid, ptr, st.scope_device_id, st.sem_relaxed_id, val])
+                    InstKind.AtomicOr { ptr, val } => emit_op(mut body, OP_ATOMIC_OR, [rty, rid, ptr, st.scope_device_id, st.sem_relaxed_id, val])
+                    InstKind.AtomicLoad { ptr } => emit_op(mut body, OP_ATOMIC_LOAD, [rty, rid, ptr, st.scope_device_id, st.sem_relaxed_id])
+                    InstKind.AtomicStore { ptr, val } => emit_op(mut body, OP_ATOMIC_STORE, [ptr, st.scope_device_id, st.sem_relaxed_id, val])
+                    InstKind.FunctionCall { callee, args } => {
+                        let ops: Vec<u32> = Vec.with_capacity(3u64 + args.len())
+                        ops.push(rty); ops.push(rid); ops.push(callee)
+                        for a in args { ops.push(a) }
+                        emit_op(mut body, OP_FUNCTION_CALL, ops)
+                    }
+                    InstKind.DPdx { src } => emit_op(mut body, OP_D_PDX, [rty, rid, src])
+                    InstKind.DPdy { src } => emit_op(mut body, OP_D_PDY, [rty, rid, src])
+                    InstKind.Fwidth { src } => emit_op(mut body, OP_FWIDTH, [rty, rid, src])
+                    InstKind.ControlBarrier { exec_scope, mem_scope, semantics } => {
+                        let es = st.u32_consts.lookup(exec_scope) ?? 0u32
+                        let ms = st.u32_consts.lookup(mem_scope) ?? 0u32
+                        let sm = st.u32_consts.lookup(semantics) ?? 0u32
+                        emit_op(mut body, OP_CONTROL_BARRIER, [es, ms, sm])
+                    }
+                    InstKind.GroupNonUniformElect => {
+                        let sg = st.u32_consts.lookup(3u32) ?? 0u32
+                        emit_op(mut body, OP_GROUP_NON_UNIFORM_ELECT, [rty, rid, sg])
+                    }
+                    InstKind.GroupNonUniformIAdd { val } => {
+                        let sg = st.u32_consts.lookup(3u32) ?? 0u32
+                        emit_op(mut body, OP_GROUP_NON_UNIFORM_I_ADD, [rty, rid, sg, 0u32, val])
+                    }
+                    InstKind.GroupNonUniformFAdd { val } => {
+                        let sg = st.u32_consts.lookup(3u32) ?? 0u32
+                        emit_op(mut body, OP_GROUP_NON_UNIFORM_F_ADD, [rty, rid, sg, 0u32, val])
+                    }
+                    InstKind.SetMeshOutputsEXT { vert_count, prim_count } => {
+                        emit_op(mut body, OP_SET_MESH_OUTPUTS_EXT, [vert_count, prim_count])
+                    }
+                    InstKind.RayQueryInitialize { rq_ptr, accel, ray_flags, cull_mask, origin, t_min, dir, t_max } => {
+                        emit_op(mut body, OP_RAY_QUERY_INITIALIZE_KHR, [rq_ptr, accel, ray_flags, cull_mask, origin, t_min, dir, t_max])
+                    }
+                    InstKind.RayQueryTerminate { rq_ptr } => {
+                        emit_op(mut body, OP_RAY_QUERY_TERMINATE_KHR, [rq_ptr])
+                    }
+                    InstKind.RayQueryProceed { rq_ptr } => {
+                        emit_op(mut body, OP_RAY_QUERY_PROCEED_KHR, [rty, rid, rq_ptr])
+                    }
+                    InstKind.RayQueryGetIntersectionType { rq_ptr, kind } => {
+                        let kc = st.u32_consts.lookup(kind) ?? 0u32
+                        emit_op(mut body, OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR, [rty, rid, rq_ptr, kc])
+                    }
+                    InstKind.RayQueryGetIntersectionT { rq_ptr, kind } => {
+                        let kc = st.u32_consts.lookup(kind) ?? 0u32
+                        emit_op(mut body, OP_RAY_QUERY_GET_INTERSECTION_T_KHR, [rty, rid, rq_ptr, kc])
+                    }
+                    InstKind.RayQueryGetIntersectionInstanceId { rq_ptr, kind } => {
+                        let kc = st.u32_consts.lookup(kind) ?? 0u32
+                        emit_op(mut body, OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_ID_KHR, [rty, rid, rq_ptr, kc])
+                    }
+                    InstKind.RayQueryGetIntersectionPrimitiveIndex { rq_ptr, kind } => {
+                        let kc = st.u32_consts.lookup(kind) ?? 0u32
+                        emit_op(mut body, OP_RAY_QUERY_GET_INTERSECTION_PRIMITIVE_INDEX_KHR, [rty, rid, rq_ptr, kc])
+                    }
+                    InstKind.RayQueryGetIntersectionBarycentrics { rq_ptr, kind } => {
+                        let kc = st.u32_consts.lookup(kind) ?? 0u32
+                        emit_op(mut body, OP_RAY_QUERY_GET_INTERSECTION_BARYCENTRICS_KHR, [rty, rid, rq_ptr, kc])
+                    }
+                    _ => ()
+                }
+            }
+            match blk.term {
+                Term.Branch { target } => emit_op(mut body, OP_BRANCH, [target])
+                Term.BranchConditional { cond, true_bb, false_bb } => emit_op(mut body, OP_BRANCH_CONDITIONAL, [cond, true_bb, false_bb])
+                Term.SelectionMergeBranch { merge_bb, cond, true_bb, false_bb } => {
+                    emit_op(mut body, OP_SELECTION_MERGE, [merge_bb, 0u32])
+                    emit_op(mut body, OP_BRANCH_CONDITIONAL, [cond, true_bb, false_bb])
+                }
+                Term.LoopMergeBranch { merge_bb, continue_bb, body_bb } => {
+                    emit_op(mut body, OP_LOOP_MERGE, [merge_bb, continue_bb, 0u32])
+                    emit_op(mut body, OP_BRANCH, [body_bb])
+                }
+                Term.LoopMergeCond { merge_bb, continue_bb, cond, true_bb, false_bb } => {
+                    emit_op(mut body, OP_LOOP_MERGE, [merge_bb, continue_bb, 0u32])
+                    emit_op(mut body, OP_BRANCH_CONDITIONAL, [cond, true_bb, false_bb])
+                }
+                Term.Return => emit_op(mut body, OP_RETURN, [])
+                Term.ReturnValue { val } => emit_op(mut body, OP_RETURN_VALUE, [val])
+                Term.EmitMeshTasksEXT { x, y, z, payload } => match payload {
+                    Option.Some(pid) => emit_op(mut body, OP_EMIT_MESH_TASKS_EXT, [x, y, z, pid])
+                    Option.None => emit_op(mut body, OP_EMIT_MESH_TASKS_EXT, [x, y, z])
+                }
+                Term.Unreachable => emit_op(mut body, OP_UNREACHABLE, [])
+            }
+        }
+        emit_op(mut body, OP_FUNCTION_END, [])
+    }
+
+    // Prepend 5-word SPIR-V 1.6 header.
+    let out: Vec<u32> = Vec.with_capacity(5u64 + body.len())
+    out.push(SPIRV_MAGIC)
+    out.push(SPIRV_VERSION_1_6)
+    out.push(SPIRV_GENERATOR_BLOOD)
+    out.push(st.next_id)
+    out.push(0u32)
+    for w in body { out.push(w) }
+    out
+}
+
+/// Encode a `Module` into little-endian SPIR-V 1.6 bytes.
+pub fn encode_spirv_bytes(m: Module) -> Vec<u8> fails { ShaderError } {
+    let words = encode_spirv_words(m)?
+    let out: Vec<u8> = Vec.with_capacity(words.len() * 4u64)
+    for w in words {
+        out.push((w & 0xFFu32).to_u8())
+        out.push(((w >> 8u32) & 0xFFu32).to_u8())
+        out.push(((w >> 16u32) & 0xFFu32).to_u8())
+        out.push(((w >> 24u32) & 0xFFu32).to_u8())
+    }
+    out
+}

@@ -1,0 +1,232 @@
+/// World 4 (`cottage`): Painterly Twilight Riverside Cottage & Arched Stone Bridge.
+///
+/// Rolling twilight hills, a rippling reflective creek, a stone cottage with pitched roof,
+/// chimney, glowing amber lantern windows, arched footbridge, path lanterns, and evergreens —
+/// all sculpted with smooth analytical SDFs (`@grad`) in pure Blood.
+namespace sdf_world
+
+@grad
+pub fn world_sdf(p: [f32; 3], t: f32) -> f32 {
+    // Winding twilight creek bed along `x = creek_x(z)` — hills stay strictly above water outside channel!
+    let creek_x = 0.55f32 * gpu_sin(p[2] * 0.42f32) + 0.85f32
+    let bank_dist = gpu_abs(p[0] - creek_x)
+    let hill_base = 0.18f32 + 0.16f32 * gpu_sin(p[0] * 0.32f32 + 0.8f32) * gpu_cos(p[2] * 0.30f32)
+        + 0.72f32 * gpu_smoothstep(1.6f32, 7.2f32, -p[2])
+        + 0.42f32 * gpu_smoothstep(3.5f32, 9.0f32, gpu_abs(p[0]))
+    let channel = gpu_smoothstep(0.68f32, 1.78f32, bank_dist)
+    let terrain_y = -0.34f32 + (0.62f32 + hill_base) * channel
+    let terrain = (p[1] - terrain_y) * 0.75f32
+
+    // Rippling reflective twilight creek water at `y = 0.0`
+    let water = p[1] - wave_height(p[0] * 1.4f32, p[2] * 1.4f32, t) * 0.45f32
+
+    // Stone cottage perched on the left bank at `(-1.35, 0.22, -0.55)`
+    let cp = rot_y([p[0] + 1.35f32, p[1] - 0.92f32, p[2] + 0.55f32], 0.22f32)
+    let walls = sd_round_box(cp, [1.05f32, 0.78f32, 0.82f32], 0.06f32)
+    // Pitched gabled roof formed by two tilted slabs smoothed together
+    let rp_l = rot_x([cp[0], cp[1] - 0.82f32, cp[2] + 0.48f32], 0.62f32)
+    let rp_r = rot_x([cp[0], cp[1] - 0.82f32, cp[2] - 0.48f32], -0.62f32)
+    let roof = smin(
+        sd_round_box(rp_l, [1.22f32, 0.09f32, 0.76f32], 0.04f32),
+        sd_round_box(rp_r, [1.22f32, 0.09f32, 0.76f32], 0.04f32),
+        0.08f32,
+    )
+    // Stone chimney rising through the roof
+    let chimney = sd_round_box([cp[0] - 0.58f32, cp[1] - 1.25f32, cp[2] - 0.18f32], [0.22f32, 0.65f32, 0.22f32], 0.03f32)
+    let cottage = smin(gpu_min(walls, roof), chimney, 0.06f32)
+
+    // Arched stone footbridge spanning the creek in front (`(0.85, 0.0, 1.05)`)
+    let bp = [p[0] - 1.10f32, p[1] - 0.02f32, p[2] - 1.05f32]
+    let bridge_arch = sd_box([bp[0], bp[1] - (0.34f32 - 0.14f32 * bp[0] * bp[0]), bp[2]], [1.55f32, 0.12f32, 0.56f32]) * 0.78f32
+    let rail_f = sd_box([bp[0], bp[1] - (0.58f32 - 0.14f32 * bp[0] * bp[0]), bp[2] - 0.52f32], [1.52f32, 0.14f32, 0.06f32]) * 0.78f32
+    let rail_b = sd_box([bp[0], bp[1] - (0.58f32 - 0.14f32 * bp[0] * bp[0]), bp[2] + 0.52f32], [1.52f32, 0.14f32, 0.06f32]) * 0.78f32
+    let bridge = smin(bridge_arch, gpu_min(rail_f, rail_b), 0.06f32)
+
+    // Two warm glowing path lanterns on stone posts flanking the bridge
+    let lp1 = [p[0] + 0.12f32, p[1] - 0.56f32, p[2] - 1.65f32]
+    let lp2 = [p[0] - 2.38f32, p[1] - 0.56f32, p[2] - 0.55f32]
+    let post1 = gpu_min(sd_cylinder(lp1, 0.06f32, 0.45f32), sd_sphere([lp1[0], lp1[1] - 0.52f32, lp1[2]], 0.15f32))
+    let post2 = gpu_min(sd_cylinder(lp2, 0.06f32, 0.45f32), sd_sphere([lp2[0], lp2[1] - 0.52f32, lp2[2]], 0.15f32))
+    let lanterns = gpu_min(post1, post2)
+
+    // Three lush multi-tiered evergreen pines framing the cottage & hillside
+    let t1p = [p[0] + 3.25f32, p[1] - 0.35f32, p[2] + 1.55f32]
+    let tree1 = smin(
+        smin(sd_cone_y([t1p[0], t1p[1] - 0.95f32, t1p[2]], 0.85f32, 0.14f32, 0.82f32),
+             sd_cone_y([t1p[0], t1p[1] - 1.72f32, t1p[2]], 0.66f32, 0.08f32, 0.74f32), 0.12f32),
+        sd_cone_y([t1p[0], t1p[1] - 2.40f32, t1p[2]], 0.44f32, 0.02f32, 0.58f32), 0.10f32,
+    )
+    let t2p = [p[0] - 2.85f32, p[1] - 0.42f32, p[2] + 2.35f32]
+    let tree2 = smin(
+        smin(sd_cone_y([t2p[0], t2p[1] - 0.95f32, t2p[2]], 0.92f32, 0.16f32, 0.86f32),
+             sd_cone_y([t2p[0], t2p[1] - 1.78f32, t2p[2]], 0.70f32, 0.08f32, 0.76f32), 0.12f32),
+        sd_cone_y([t2p[0], t2p[1] - 2.52f32, t2p[2]], 0.46f32, 0.02f32, 0.60f32), 0.10f32,
+    )
+    let t3p = [p[0] + 0.45f32, p[1] - 0.65f32, p[2] + 3.45f32]
+    let tree3 = smin(
+        smin(sd_cone_y([t3p[0], t3p[1] - 1.05f32, t3p[2]], 1.02f32, 0.16f32, 0.92f32),
+             sd_cone_y([t3p[0], t3p[1] - 1.92f32, t3p[2]], 0.76f32, 0.08f32, 0.82f32), 0.12f32),
+        sd_cone_y([t3p[0], t3p[1] - 2.72f32, t3p[2]], 0.50f32, 0.02f32, 0.64f32), 0.10f32,
+    )
+    let trees = gpu_min(gpu_min(tree1, tree2), tree3)
+
+    let scene = smin(gpu_min(terrain, water), gpu_min(cottage, bridge), 0.08f32)
+    gpu_min(scene, gpu_min(lanterns, trees))
+}
+
+pub fn world_material(p: [f32; 3], n: [f32; 3], t: f32) -> WorldMat {
+    let flicker = 0.92f32 + 0.10f32 * gpu_sin(t * 5.2f32) + 0.05f32 * gpu_cos(t * 11.7f32)
+
+    // Default: meadow grass with warm golden lantern pools painted directly onto the banks
+    let l1_pool = gpu_exp(-len3([p[0] + 0.12f32, p[1] - 0.8f32, p[2] - 1.65f32]) * 1.15f32)
+    let l2_pool = gpu_exp(-len3([p[0] - 2.38f32, p[1] - 0.8f32, p[2] - 0.55f32]) * 1.15f32)
+    let win_pool = gpu_exp(-len3([p[0] + 1.15f32, p[1] - 0.6f32, p[2] - 0.55f32]) * 0.85f32)
+    let grass_var = 0.5f32 + 0.5f32 * gpu_sin(p[0] * 1.4f32 + gpu_cos(p[2] * 1.2f32))
+    let grass = v3_mix([0.08f32, 0.20f32, 0.09f32], [0.18f32, 0.28f32, 0.11f32], grass_var)
+    let warm_spill = v3_scale([1.15f32, 0.58f32, 0.14f32], (l1_pool + l2_pool + win_pool * 0.65f32) * 0.45f32 * flicker)
+    let mat = WorldMat {
+        albedo: grass
+        roughness: 0.88f32
+        metallic: 0.0f32
+        emissive: warm_spill
+    }
+
+    // Evergreen pines
+    let d_pine = gpu_min(
+        gpu_min(len2(p[0] + 3.25f32, p[2] + 1.55f32), len2(p[0] - 2.85f32, p[2] + 2.35f32)),
+        len2(p[0] + 0.45f32, p[2] + 3.45f32),
+    )
+    if d_pine < 1.20f32 {
+        if p[1] > 0.48f32 {
+            let tip = gpu_smoothstep(0.2f32, 0.9f32, n[1])
+            mat = WorldMat {
+                albedo: v3_mix([0.04f32, 0.14f32, 0.08f32], [0.10f32, 0.24f32, 0.12f32], tip)
+                roughness: 0.88f32
+                metallic: 0.0f32
+                emissive: [0.0f32, 0.0f32, 0.0f32]
+            }
+        }
+    }
+
+    // Arched cobblestone bridge
+    let br_box = gpu_max(gpu_abs(p[0] - 1.10f32) - 1.65f32, gpu_abs(p[2] - 1.05f32) - 0.68f32)
+    if br_box < 0.0f32 {
+        if p[1] > 0.04f32 {
+            if p[1] < 0.95f32 {
+                let cob = 0.5f32 + 0.5f32 * gpu_sin(p[0] * 9.0f32) * gpu_cos(p[2] * 9.0f32)
+                mat = WorldMat {
+                    albedo: v3_mix([0.34f32, 0.32f32, 0.30f32], [0.52f32, 0.46f32, 0.40f32], cob)
+                    roughness: 0.82f32
+                    metallic: 0.0f32
+                    emissive: [0.0f32, 0.0f32, 0.0f32]
+                }
+            }
+        }
+    }
+
+    // Cottage local coordinates for walls, cedar roof, door, and glowing amber windows
+    let cp = rot_y([p[0] + 1.35f32, p[1] - 0.92f32, p[2] + 0.55f32], 0.22f32)
+    let cot_box = gpu_max(gpu_abs(cp[0]) - 1.35f32, gpu_abs(cp[2]) - 1.25f32)
+    if cot_box < 0.0f32 {
+        if cp[1] > -0.78f32 {
+            // Stone/plaster walls
+            let st = 0.5f32 + 0.5f32 * gpu_sin(cp[0] * 10.0f32) * gpu_cos(cp[1] * 12.0f32)
+            mat = WorldMat {
+                albedo: v3_mix([0.66f32, 0.58f32, 0.46f32], [0.78f32, 0.70f32, 0.56f32], st)
+                roughness: 0.84f32
+                metallic: 0.0f32
+                emissive: [0.04f32, 0.02f32, 0.005f32]
+            }
+            // Cedar shingle pitched roof (outside chimney footprint)
+            if cp[1] > 0.72f32 {
+                let chim_d = gpu_max(gpu_abs(cp[0] - 0.58f32) - 0.26f32, gpu_abs(cp[2] - 0.18f32) - 0.26f32)
+                if chim_d > 0.0f32 {
+                    let sh = 0.5f32 + 0.5f32 * gpu_sin(cp[1] * 26.0f32)
+                    mat = WorldMat {
+                        albedo: v3_mix([0.22f32, 0.12f32, 0.09f32], [0.34f32, 0.20f32, 0.13f32], sh)
+                        roughness: 0.85f32
+                        metallic: 0.0f32
+                        emissive: [0.0f32, 0.0f32, 0.0f32]
+                    }
+                }
+            }
+            // Timber front door
+            if cp[2] > 0.74f32 {
+                if gpu_abs(cp[0]) < 0.22f32 {
+                    if cp[1] < 0.12f32 {
+                        mat = WorldMat { albedo: [0.28f32, 0.14f32, 0.07f32], roughness: 0.72f32, metallic: 0.05f32, emissive: [0.0f32, 0.0f32, 0.0f32] }
+                    }
+                }
+                // Warm glowing front windows (left & right)
+                let win_x = gpu_min(gpu_abs(cp[0] + 0.52f32), gpu_abs(cp[0] - 0.52f32))
+                if win_x < 0.24f32 {
+                    if gpu_abs(cp[1] - 0.02f32) < 0.24f32 {
+                        if gpu_abs(cp[1] - 0.02f32) < 0.025f32 {
+                            mat = WorldMat { albedo: [0.14f32, 0.09f32, 0.06f32], roughness: 0.75f32, metallic: 0.0f32, emissive: [0.0f32, 0.0f32, 0.0f32] }
+                        } else {
+                            mat = WorldMat {
+                                albedo: [1.0f32, 0.85f32, 0.45f32]
+                                roughness: 0.12f32
+                                metallic: 0.0f32
+                                emissive: v3_scale([3.60f32, 1.80f32, 0.42f32], flicker)
+                            }
+                        }
+                    }
+                }
+            }
+            // Warm glowing side window facing the creek
+            if cp[0] > 0.96f32 {
+                if gpu_abs(cp[2]) < 0.26f32 {
+                    if gpu_abs(cp[1] - 0.04f32) < 0.24f32 {
+                        mat = WorldMat {
+                            albedo: [1.0f32, 0.85f32, 0.45f32]
+                            roughness: 0.12f32
+                            metallic: 0.0f32
+                            emissive: v3_scale([3.60f32, 1.80f32, 0.42f32], flicker)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Reflective twilight creek water
+    let wh = wave_height(p[0] * 1.4f32, p[2] * 1.4f32, t) * 0.45f32
+    if p[1] < wh + 0.025f32 {
+        mat = WorldMat {
+            albedo: [0.05f32, 0.10f32, 0.18f32]
+            roughness: 0.06f32
+            metallic: 0.18f32
+            emissive: [0.0f32, 0.0f32, 0.0f32]
+        }
+    }
+
+    // Path lantern glowing globes
+    let l_d = gpu_min(
+        len3([p[0] + 0.12f32, p[1] - 1.08f32, p[2] - 1.65f32]),
+        len3([p[0] - 2.38f32, p[1] - 1.08f32, p[2] - 0.55f32]),
+    )
+    if l_d < 0.18f32 {
+        mat = WorldMat {
+            albedo: [1.0f32, 0.88f32, 0.55f32]
+            roughness: 0.15f32
+            metallic: 0.0f32
+            emissive: v3_scale([3.80f32, 1.95f32, 0.52f32], flicker)
+        }
+    }
+    mat
+}
+
+pub fn world_env(t: f32) -> WorldEnv {
+    let _ = t
+    WorldEnv {
+        sun_dir: gpu_normalize([-0.46f32, 0.16f32, -0.87f32])
+        sun_color: [1.95f32, 0.92f32, 0.38f32]
+        sky_zenith: [0.035f32, 0.065f32, 0.22f32]
+        sky_horizon: [0.85f32, 0.38f32, 0.24f32]
+        fog_color: [0.22f32, 0.18f32, 0.28f32]
+        fog_density: 0.0010f32
+        ambient_up: [0.12f32, 0.16f32, 0.34f32]
+        ambient_down: [0.20f32, 0.12f32, 0.08f32]
+    }
+}

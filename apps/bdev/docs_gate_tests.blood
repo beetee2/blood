@@ -41,6 +41,8 @@ test "check 13 discovers compiler docs by git pathspec and design docs normative
     assert dg_compiler_doc("compiler/sub/deep/AGENTS.md") && dg_compiler_doc("compiler/README.md/x")
     assert !dg_compiler_doc("compiler/sub/readme.md") && !dg_compiler_doc("pkg/README.md")
     assert dg_design_doc("docs/design/a.md") && dg_design_doc("docs/design/sub/a.md")
+    assert dg_design_doc("docs/gpu/gpu-platform.md") && dg_design_doc("docs/gpu/sub/a.md")
+    assert !dg_design_doc("docs/gpu/a.txt") && !dg_design_doc("docs/gpu-other/a.md")
     assert !dg_design_doc("docs/design/a.txt") && !dg_design_doc("docs/a.md")
     assert dg_shipped_doc("docs/README.md") && dg_shipped_doc("docs/guide/perf.md") && dg_shipped_doc("docs/features/x.md") && dg_shipped_doc("pkg/README.md")
     assert !dg_shipped_doc("docs/identity.md") && !dg_shipped_doc("docs/features/sub/x.md") && !dg_shipped_doc("docs/guide/topics.tsv") && !dg_shipped_doc("pkg/ui/README.md")

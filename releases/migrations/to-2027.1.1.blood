@@ -4,6 +4,14 @@
 // `.Note` entries because fields are not top-level items.
 //
 // Other wire/behavioral changes without a single-symbol rewrite (for UPGRADE.md):
+// - The GPU fork adds shader entry attributes, `build --emit spirv` and
+//   `spirv-server`. Rebuild the compiler and std store together. The server
+//   uses the K2 build path and refuses to replace an existing Unix socket.
+//   Rotations and wrapping shifts now follow BIR semantics in shaders.
+// - Within compiler.spirv, remove the redundant Spirv prefix from SSA types
+//   (e.g. SpirvStage becomes Stage). FaultKind.None becomes NoFault.
+//   Layout, encoding, instrumentation and tracing report ShaderError with
+//   the original diagnostic in its message field.
 // - `f(cb) ?? d` and `try f(cb)` now catch failures raised by a direct closure
 //   argument when `f` is `@inline`, matching non-`@inline` calls (eager
 //   arguments and receivers still propagate outward; bare `f(cb)` and `f(cb)?`

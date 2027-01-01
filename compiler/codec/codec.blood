@@ -278,6 +278,7 @@ priv fn decode_plain_core(
             let end_of_value = r.at
             let budget = read_budget(bs, mut r, false)?
             let export_name = read_const_export(bs, mut r)?
+            let spec_const = read_const_spec(bs, mut r)?
             let est = if r.at >= 16 { r.at - 16 } else { r.at }
             full_stem.reserve(est)
             full_stem.push(tag)
@@ -290,7 +291,7 @@ priv fn decode_plain_core(
                 const_iface = Option.Some { value: digest_with_hasher(mut iface_h, full_stem.view_of()) }
                 project_span(bs, r.projected, r.uses, end_of_type, r.at, mut full_stem)?
             }
-            blood.DefKind.Const { origin, ty, value, budget, export_name }
+            blood.DefKind.Const { origin, ty, value, budget, export_name, spec_const }
         }
         DefTag.Struct | DefTag.Enum => read_nominal(kind_tag, bs, mut r, mut d)?
         DefTag.Test => {
@@ -511,6 +512,10 @@ priv const LANG_TRAILER: u8 = 76u8
 /// when present, so every const without one keeps its bytes; distinct from `LANG_TRAILER`.
 priv const CONST_EXPORT_TRAILER: u8 = 69u8
 
+/// The byte that opens a const's `@spec_const(ID)` row (`'S'`), after its export row. Written
+/// only when present, keeping every unannotated const byte-identical.
+priv const CONST_SPEC_TRAILER: u8 = 83u8
+
 /// Optional trailer byte (`'T'`) opening a test's `TestMeta` payload after `DefKind.Test`'s body
 /// expression. Written only when `meta` is non-empty, keeping unannotated tests byte-identical;
 /// distinct from `LANG_TRAILER` (76). Bits 4..7 of the leading presence mask carry additive
@@ -666,6 +671,13 @@ priv fn read_const_export(bs: [u8], mut r: Reader) -> Option<str> fails { Malfor
     Option.Some { value: ename }
 }
 
+priv fn read_const_spec(bs: [u8], mut r: Reader) -> Option<u32> fails { Malformed } {
+    if r.at >= bs.len || bs[r.at] != CONST_SPEC_TRAILER { return Option.None }
+    r.at = r.at + 1
+    let sid = read_le(bs, mut r, 4)?.to_u32()
+    Option.Some { value: sid }
+}
+
 /// Whether a definition of kind `tag` may carry the `@lang` word `lang`: one of `LANG_ITEMS`,
 /// on a `fn`, `struct` or `enum`, as `resolve` admits it. Bytes naming any other never decode,
 /// and a definition holding one never encodes.
@@ -717,12 +729,15 @@ pub fn encode_into(d: blood.Def, mut out: Vec<u8>) fails { Unsupported, Malforme
     let est = 64 + d.exprs.len() * 10 + d.types.len() * 4 + ref_wire_bytes(d)
     out.reserve(est)
     match d.kind {
-        blood.DefKind.Const { origin, ty, value, budget, export_name } => {
+        blood.DefKind.Const { origin, ty, value, budget, export_name, spec_const } => {
             out.push(def_tag_byte(DefTag.Const)); put_origin(mut out, origin); put_type(d, ty, mut out)?; put_expr(d, value, mut out)?
             put_budget(mut out, budget, false)?
             if export_name is Option.Some { value: ename } {
                 if !blood.export_name_ok(ename) { fail Malformed { at: out.len() } }
                 out.push(CONST_EXPORT_TRAILER); put_item_text(ename, mut out)?
+            }
+            if spec_const is Option.Some { value: sid } {
+                out.push(CONST_SPEC_TRAILER); put_le(mut out, sid.to_u64(), 4)
             }
         }
         blood.DefKind.Fn { func } => put_fn_at(d, func, mut out, 0)?

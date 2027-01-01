@@ -1,0 +1,162 @@
+/// Linux joydev input. Its device numbers and event indices change with the
+/// hardware, so resolve both maps before accepting any input.
+namespace vice_city_host
+
+priv const PAD_A: u32 = 1
+priv const PAD_B: u32 = 2
+priv const PAD_X: u32 = 4
+priv const PAD_Y: u32 = 8
+priv const PAD_LB: u32 = 16
+priv const PAD_RB: u32 = 32
+priv const PAD_VIEW: u32 = 64
+priv const PAD_MENU: u32 = 128
+priv const PAD_LS: u32 = 256
+priv const PAD_RS: u32 = 512
+priv const PAD_UP: u32 = 1024
+priv const PAD_DOWN: u32 = 2048
+priv const PAD_LEFT: u32 = 4096
+priv const PAD_RIGHT: u32 = 8192
+
+@derive(Copy)
+priv struct PadInput {
+    pub connected: bool = false
+    pub lx: f32 = 0.0
+    pub ly: f32 = 0.0
+    pub rx: f32 = 0.0
+    pub ry: f32 = 0.0
+    pub lt: f32 = 0.0
+    pub rt: f32 = 0.0
+    pub held: u32 = 0
+    pub pressed: u32 = 0
+}
+
+priv struct Gamepad {
+    priv fd: i32 = -1
+    priv retry_ns: u64 = 0
+    priv buttons: [u32; 64] = [0; 64]
+    priv axes: [u8; 64] = [0; 64]
+    priv input: PadInput = PadInput {}
+}
+
+/// BTN_* codes from linux/input-event-codes.h.
+priv fn pad_button(code: u16) -> u32 {
+    match code {
+        0x130 => PAD_A
+        0x131 => PAD_B
+        0x133 => PAD_X
+        0x134 => PAD_Y
+        0x136 => PAD_LB
+        0x137 => PAD_RB
+        0x13a => PAD_VIEW
+        0x13b => PAD_MENU
+        0x13d => PAD_LS
+        0x13e => PAD_RS
+        0x220 => PAD_UP
+        0x221 => PAD_DOWN
+        0x222 => PAD_LEFT
+        0x223 => PAD_RIGHT
+        _ => 0
+    }
+}
+
+priv fn pad_maps(mut pad: Gamepad, fd: i32) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    // linux/joystick.h JSIOCGBTNMAP (first 64 u16 codes), JSIOCGAXMAP (64 u8 codes).
+    let keys = std.os.SockValue { bytes: [0; 128] }
+    let axes = std.os.SockValue { bytes: [0; 128] }
+    let _ = std.os.Libc.ioctl(fd, 0x80806a34, mut keys)?
+    let _ = std.os.Libc.ioctl(fd, 0x80406a32, mut axes)?
+    let mask = 0u32
+    for i in 0u64..64u64 {
+        pad.buttons[i] = pad_button(std.bytes.load_u16_le(keys.bytes, 2 * i))
+        pad.axes[i] = axes.bytes[i]
+        mask = mask | pad.buttons[i]
+    }
+    let required = PAD_A | PAD_B | PAD_X | PAD_Y | PAD_MENU | PAD_VIEW
+    (mask & required) == required
+}
+
+priv fn pad_connect(mut pad: Gamepad) needs { std.os.Libc } {
+    for i in 0u64..32u64 {
+        let path = "/dev/input/js"
+        std.text.push_u64(mut path, i)
+        let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC
+        let fd = std.os.Libc.open(path, flags, 0) ?? -1
+        if fd >= 0 {
+            if pad_maps(mut pad, fd) ?? false {
+                pad.fd = fd
+                pad.input = PadInput { connected: true }
+                return
+            }
+            let _ = (try std.os.close(move std.os.from_raw(fd))).ok()
+        }
+    }
+}
+
+priv fn gamepad_close(pad: Gamepad) needs { std.os.Libc } {
+    if pad.fd >= 0 { let _ = (try std.os.close(move std.os.from_raw(pad.fd))).ok() }
+}
+
+/// Apply a small dead zone after joydev's own calibration, preserving full travel.
+priv fn pad_stick(v: f32) -> f32 {
+    let magnitude = std.f32.clamp((std.f32.abs(v) - 0.08) / 0.92, 0.0, 1.0)
+    if v < 0.0 { -magnitude } else { magnitude }
+}
+
+priv fn pad_event(mut pad: Gamepad, kind: u8, index: u64, value: i16) {
+    if index >= 64 { return }
+    let prev = pad.input.held
+    if (kind & 127) == 1 {
+        let button = pad.buttons[index]
+        if value == 0 { pad.input.held = prev & ~button } else { pad.input.held = prev | button }
+    } else if (kind & 127) == 2 {
+        let v = value.to_f32() / 32767.0f32
+        match pad.axes[index] {
+            0 => pad.input.lx = pad_stick(v)
+            1 => pad.input.ly = pad_stick(v)
+            2 | 10 => pad.input.lt = std.f32.clamp((v + 0.96) / 1.96, 0.0, 1.0)
+            3 => pad.input.rx = pad_stick(v)
+            4 => pad.input.ry = pad_stick(v)
+            5 | 9 => pad.input.rt = std.f32.clamp((v + 0.96) / 1.96, 0.0, 1.0)
+            16 => {
+                let dir = if value < 0 { PAD_LEFT } else if value > 0 { PAD_RIGHT } else { 0u32 }
+                pad.input.held = (prev & ~(PAD_LEFT | PAD_RIGHT)) | dir
+            }
+            17 => {
+                let dir = if value < 0 { PAD_UP } else if value > 0 { PAD_DOWN } else { 0u32 }
+                pad.input.held = (prev & ~(PAD_UP | PAD_DOWN)) | dir
+            }
+            _ => ()
+        }
+    }
+    // JS_EVENT_INIT seeds held state on connection or queue overflow.
+    if (kind & 128) == 0 { pad.input.pressed = pad.input.pressed | (pad.input.held & ~prev) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gamepad_poll(mut pad: Gamepad, now_ns: u64) -> PadInput needs { std.os.Libc } {
+    if pad.fd < 0 && now_ns >= pad.retry_ns {
+        pad.retry_ns = now_ns + 500_000_000
+        pad_connect(mut pad)
+    }
+    if pad.fd < 0 { return PadInput {} }
+    pad.input.pressed = 0
+    // A joydev queue holds 64 eight-byte js_event records. One nonblocking
+    // read captures short button taps even when both edges arrive in a frame.
+    let buf: [u8; 512] = [0; 512]
+    let n = try { std.os.Libc.read(pad.fd, mut buf)? } catch {
+        std.os.Errno { code } => {
+            if code == std.os.EAGAIN || code == std.os.EINTR { return pad.input }
+            0i64
+        }
+    }
+    if n == 0 {
+        gamepad_close(pad)
+        pad.fd = -1
+        pad.input = PadInput {}
+    }
+    for i in 0u64..(n.to_u64() / 8u64) {
+        let at = i * 8
+        pad_event(mut pad, buf[at + 6], buf[at + 7].to_u64(), std.bytes.load_i16_le(buf, at + 4))
+    }
+    pad.input
+}

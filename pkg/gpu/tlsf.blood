@@ -1,0 +1,616 @@
+/// Pure-Blood Two-Level Segregated Fit (`TlsfPool`) sub-allocator over a fixed byte slab.
+///
+/// Designed for sub-allocating large GPU `VkDeviceMemory` / `MTLHeap` / `ID3D12Heap` slabs with
+/// deterministic O(1) steady-state bin lookup, arbitrary power-of-two alignment, immediate
+/// left/right physical neighbor coalescing, and generation-checked double-free rejection.
+/// Only `TlsfPool.new` allocates; every steady-state operation carries `@budget(max_heap_allocs: 0)`.
+namespace gpu
+
+priv const TLSF_NONE: u32 = 0xFFFF_FFFFu32
+priv const TLSF_U64_MAX: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+priv const TLSF_SL_LOG2: u32 = 4u32
+priv const TLSF_SL_COUNT: u32 = 16u32
+priv const TLSF_FL_COUNT: u32 = 44u32
+priv const TLSF_MAX_SIZE: u64 = 1u64 << 46u64
+
+/// Handle to one live sub-allocation inside a `TlsfPool`.
+@derive(Copy, Eq, Show)
+pub struct TlsfBlock {
+    pub offset: u64
+    pub size: u64
+    priv node: u32
+    priv gen: u32
+}
+
+@derive(Copy, Eq)
+priv struct TlsfNode {
+    priv offset: u64
+    priv size: u64
+    priv prev_phys: u32
+    priv next_phys: u32
+    priv prev_free: u32
+    priv next_free: u32
+    priv gen: u32
+    priv used: bool
+    priv alive: bool
+}
+
+priv fn tlsf_empty_node() -> TlsfNode {
+    TlsfNode {
+        offset: 0u64
+        size: 0u64
+        prev_phys: TLSF_NONE
+        next_phys: TLSF_NONE
+        prev_free: TLSF_NONE
+        next_free: TLSF_NONE
+        gen: 0u32
+        used: false
+        alive: false
+    }
+}
+
+/// Preallocated Two-Level Segregated Fit sub-allocator over `[0, capacity)`.
+pub struct TlsfPool {
+    priv capacity: u64
+    priv used_bytes: u64
+    priv live_blocks: u32
+    priv total_blocks: u32
+    priv max_nodes: u32
+    priv next_gen: u32
+    priv fl_bitmap: u64
+    priv sl_bitmap: Vec<u16>
+    priv heads: Vec<u32>
+    priv nodes: Vec<TlsfNode>
+    priv free_nodes: Vec<u32>
+    priv free_node_top: u32
+}
+
+/// Creates a `TlsfPool` covering `[0, capacity)` with a preallocated pool of `max_blocks` nodes.
+/// Returns `.None` if `capacity == 0`, `capacity > TLSF_MAX_SIZE`, `max_blocks == 0`, or
+/// `max_blocks >= TLSF_NONE`.
+pub fn TlsfPool.new(capacity: u64, max_blocks: u32) -> Option<TlsfPool> {
+    if capacity == 0u64 || capacity > TLSF_MAX_SIZE || max_blocks == 0u32 || max_blocks >= TLSF_NONE {
+        return .None
+    }
+    let n = max_blocks.to_u64()
+    let nodes = Vec.filled<TlsfNode>(n, tlsf_empty_node())
+    let free_nodes = Vec.filled<u32>(n, 0u32)
+    // Node 0 is the initial free block covering [0, capacity); push nodes 1..max_blocks onto the stack.
+    let top: u32 = 0u32
+    let i: u32 = max_blocks
+    while i > 1u32 {
+        i -= 1u32
+        free_nodes[top.to_u64()] = i
+        top += 1u32
+    }
+    let p = TlsfPool {
+        capacity
+        used_bytes: 0u64
+        live_blocks: 0u32
+        total_blocks: 1u32
+        max_nodes: max_blocks
+        next_gen: 1u32
+        fl_bitmap: 0u64
+        sl_bitmap: Vec.filled<u16>(TLSF_FL_COUNT.to_u64(), 0u16)
+        heads: Vec.filled<u32>((TLSF_FL_COUNT * TLSF_SL_COUNT).to_u64(), TLSF_NONE)
+        nodes: move nodes
+        free_nodes: move free_nodes
+        free_node_top: top
+    }
+    p.nodes[0] = TlsfNode {
+        offset: 0u64
+        size: capacity
+        prev_phys: TLSF_NONE
+        next_phys: TLSF_NONE
+        prev_free: TLSF_NONE
+        next_free: TLSF_NONE
+        gen: 0u32
+        used: false
+        alive: true
+    }
+    tlsf_insert_free(mut p, 0u32)
+    .Some(move p)
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn tlsf_mapping_insert(size: u64) -> (u32, u32) {
+    if size < 16u64 {
+        return (0u32, size.to_u32())
+    }
+    let bit: u32 = (63u64 - std.u64.leading_zeros(size)).to_u32()
+    let fl = bit - 3u32
+    let sl = ((size >> (bit - TLSF_SL_LOG2).to_u64()) & 0xFu64).to_u32()
+    if fl >= TLSF_FL_COUNT {
+        return (TLSF_FL_COUNT - 1u32, TLSF_SL_COUNT - 1u32)
+    }
+    (fl, sl)
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn tlsf_mapping_search(size: u64) -> (u32, u32) {
+    let req = size
+    if req >= 32u64 {
+        let bit: u32 = (63u64 - std.u64.leading_zeros(req)).to_u32()
+        let step = 1u64 << (bit - TLSF_SL_LOG2).to_u64()
+        let mask = step - 1u64
+        if (req & mask) != 0u64 && req <= TLSF_U64_MAX - step {
+            req = (req + mask) & (TLSF_U64_MAX - mask)
+        }
+    }
+    tlsf_mapping_insert(req)
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn tlsf_bin_idx(fl: u32, sl: u32) -> u64 {
+    (fl * TLSF_SL_COUNT + sl).to_u64()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tlsf_insert_free(mut p: TlsfPool, idx: u32) {
+    let sz = p.nodes[idx.to_u64()].size
+    let (fl, sl) = tlsf_mapping_insert(sz)
+    let bin = tlsf_bin_idx(fl, sl)
+    let head = p.heads[bin]
+    let cur = p.nodes[idx.to_u64()]
+    p.nodes[idx.to_u64()] = TlsfNode {
+        offset: cur.offset
+        size: cur.size
+        prev_phys: cur.prev_phys
+        next_phys: cur.next_phys
+        prev_free: TLSF_NONE
+        next_free: head
+        gen: cur.gen
+        used: false
+        alive: true
+    }
+    if head != TLSF_NONE {
+        let h = p.nodes[head.to_u64()]
+        p.nodes[head.to_u64()] = TlsfNode {
+            offset: h.offset
+            size: h.size
+            prev_phys: h.prev_phys
+            next_phys: h.next_phys
+            prev_free: idx
+            next_free: h.next_free
+            gen: h.gen
+            used: h.used
+            alive: h.alive
+        }
+    }
+    p.heads[bin] = idx
+    p.fl_bitmap = p.fl_bitmap | (1u64 << fl.to_u64())
+    p.sl_bitmap[fl.to_u64()] = p.sl_bitmap[fl.to_u64()] | (1u16 << sl.to_u16())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tlsf_remove_free(mut p: TlsfPool, idx: u32) {
+    let cur = p.nodes[idx.to_u64()]
+    let (fl, sl) = tlsf_mapping_insert(cur.size)
+    let bin = tlsf_bin_idx(fl, sl)
+    let prev = cur.prev_free
+    let next = cur.next_free
+    if prev != TLSF_NONE {
+        let pn = p.nodes[prev.to_u64()]
+        p.nodes[prev.to_u64()] = TlsfNode {
+            offset: pn.offset
+            size: pn.size
+            prev_phys: pn.prev_phys
+            next_phys: pn.next_phys
+            prev_free: pn.prev_free
+            next_free: next
+            gen: pn.gen
+            used: pn.used
+            alive: pn.alive
+        }
+    } else {
+        p.heads[bin] = next
+    }
+    if next != TLSF_NONE {
+        let nn = p.nodes[next.to_u64()]
+        p.nodes[next.to_u64()] = TlsfNode {
+            offset: nn.offset
+            size: nn.size
+            prev_phys: nn.prev_phys
+            next_phys: nn.next_phys
+            prev_free: prev
+            next_free: nn.next_free
+            gen: nn.gen
+            used: nn.used
+            alive: nn.alive
+        }
+    }
+    p.nodes[idx.to_u64()] = TlsfNode {
+        offset: cur.offset
+        size: cur.size
+        prev_phys: cur.prev_phys
+        next_phys: cur.next_phys
+        prev_free: TLSF_NONE
+        next_free: TLSF_NONE
+        gen: cur.gen
+        used: cur.used
+        alive: cur.alive
+    }
+    if p.heads[bin] == TLSF_NONE {
+        let sl_mask = 0xFFFFu16 - (1u16 << sl.to_u16())
+        let updated = p.sl_bitmap[fl.to_u64()] & sl_mask
+        p.sl_bitmap[fl.to_u64()] = updated
+        if updated == 0u16 {
+            p.fl_bitmap = p.fl_bitmap & (TLSF_U64_MAX - (1u64 << fl.to_u64()))
+        }
+    }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn tlsf_alloc_node(mut p: TlsfPool) -> Option<u32> {
+    if p.free_node_top == 0u32 { return .None }
+    p.free_node_top -= 1u32
+    .Some(p.free_nodes[p.free_node_top.to_u64()])
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn tlsf_release_node(mut p: TlsfPool, idx: u32) {
+    let cur = p.nodes[idx.to_u64()]
+    p.nodes[idx.to_u64()] = TlsfNode {
+        offset: 0u64
+        size: 0u64
+        prev_phys: TLSF_NONE
+        next_phys: TLSF_NONE
+        prev_free: TLSF_NONE
+        next_free: TLSF_NONE
+        gen: cur.gen
+        used: false
+        alive: false
+    }
+    p.free_nodes[p.free_node_top.to_u64()] = idx
+    p.free_node_top += 1u32
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn tlsf_bump_gen(mut p: TlsfPool) -> u32 {
+    let g = p.next_gen
+    p.next_gen = if g == 0xFFFF_FFFEu32 { 1u32 } else { g + 1u32 }
+    g
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn tlsf_fits(offset: u64, block_size: u64, req_size: u64, align: u64) -> Option<u64> {
+    let aligned = align_up_u64(offset, align)?
+    if aligned < offset { return .None }
+    let pad = aligned - offset
+    if pad > block_size || req_size > block_size - pad { return .None }
+    .Some(aligned)
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn tlsf_needed_split_nodes(offset: u64, block_size: u64, aligned: u64, req_size: u64) -> u32 {
+    let front: u32 = if aligned > offset { 1u32 } else { 0u32 }
+    let tail_start = aligned + req_size
+    let tail: u32 = if tail_start < offset + block_size { 1u32 } else { 0u32 }
+    front + tail
+}
+
+/// Finds the first non-empty bin at or above `(fl_start, sl_start)` in O(1) via bitmaps.
+@budget(max_heap_allocs: 0)
+priv fn tlsf_find_bin_ge(p: TlsfPool, fl_start: u32, sl_start: u32) -> Option<(u32, u32)> {
+    if fl_start >= TLSF_FL_COUNT { return .None }
+    let sl_bits = (p.sl_bitmap[fl_start.to_u64()].to_u32()) & (0xFFFFu32 << sl_start)
+    if sl_bits != 0u32 {
+        let sl = std.u32.trailing_zeros(sl_bits)
+        return .Some((fl_start, sl))
+    }
+    let next_fl = fl_start + 1u32
+    if next_fl >= TLSF_FL_COUNT { return .None }
+    let fl_bits = p.fl_bitmap & (TLSF_U64_MAX << next_fl.to_u64())
+    if fl_bits == 0u64 { return .None }
+    let fl = std.u64.trailing_zeros(fl_bits).to_u32()
+    let sbits = p.sl_bitmap[fl.to_u64()].to_u32()
+    if sbits == 0u32 { return .None }
+    .Some((fl, std.u32.trailing_zeros(sbits)))
+}
+
+/// Searches for a free node that fits `(size, align)` and has enough spare pool nodes to split.
+@budget(max_heap_allocs: 0)
+priv fn tlsf_find_suitable(p: TlsfPool, size: u64, align: u64) -> Option<(u32, u64)> {
+    let pad = align - 1u64
+    let fast_need = if size <= TLSF_U64_MAX - pad { size + pad } else { TLSF_U64_MAX }
+    // 1. O(1) TLSF fast path: any block in the rounded-up bin for `size + align - 1` is guaranteed to fit.
+    if fast_need <= p.capacity {
+        let (sfl, ssl) = tlsf_mapping_search(fast_need)
+        if tlsf_find_bin_ge(p, sfl, ssl) is .Some((fl, sl)) {
+            let head = p.heads[tlsf_bin_idx(fl, sl)]
+            if head != TLSF_NONE {
+                let n = p.nodes[head.to_u64()]
+                if tlsf_fits(n.offset, n.size, size, align) is .Some(aligned) {
+                    let splits = tlsf_needed_split_nodes(n.offset, n.size, aligned, size)
+                    if p.free_node_top >= splits {
+                        return .Some((head, aligned))
+                    }
+                }
+            }
+        }
+    }
+    // 2. Exact-fit fallback for tight pools or already-aligned blocks whose size is in [size, size + align - 1].
+    let (mut_fl, mut_sl) = tlsf_mapping_insert(size)
+    let fl = mut_fl
+    let sl = mut_sl
+    loop {
+        let .Some((cfl, csl)) = tlsf_find_bin_ge(p, fl, sl) else { return .None }
+        let cur = p.heads[tlsf_bin_idx(cfl, csl)]
+        while cur != TLSF_NONE {
+            let n = p.nodes[cur.to_u64()]
+            if tlsf_fits(n.offset, n.size, size, align) is .Some(aligned) {
+                let splits = tlsf_needed_split_nodes(n.offset, n.size, aligned, size)
+                if p.free_node_top >= splits {
+                    return .Some((cur, aligned))
+                }
+            }
+            cur = n.next_free
+        }
+        if csl + 1u32 < TLSF_SL_COUNT {
+            fl = cfl
+            sl = csl + 1u32
+        } else {
+            fl = cfl + 1u32
+            sl = 0u32
+        }
+    }
+}
+
+/// Allocates `size` bytes aligned to `align` (non-zero power of two, `1..=65536` or larger pow2).
+/// Returns `.None` on `size == 0`, invalid `align`, OOM, or exhausted node capacity.
+@budget(max_heap_allocs: 0)
+pub fn TlsfPool.alloc(mut p: TlsfPool, size: u64, align: u64) -> Option<TlsfBlock> {
+    if size == 0u64 || !is_pow2_u64(align) || size > p.capacity - p.used_bytes {
+        return .None
+    }
+    let .Some((idx, aligned)) = tlsf_find_suitable(p, size, align) else { return .None }
+    tlsf_remove_free(mut p, idx)
+
+    let orig = p.nodes[idx.to_u64()]
+    let orig_end = orig.offset + orig.size
+    let alloc_end = aligned + size
+    let alloc_idx = idx
+
+    // Split front alignment padding into a free physical predecessor if needed.
+    if aligned > orig.offset {
+        let .Some(mid) = tlsf_alloc_node(mut p) else {
+            tlsf_insert_free(mut p, idx)
+            return .None
+        }
+        let front_size = aligned - orig.offset
+        let after_front_size = orig.size - front_size
+        let old_next = orig.next_phys
+
+        // Keep `idx` as the front free block and move the allocated region into `mid`.
+        p.nodes[idx.to_u64()] = TlsfNode {
+            offset: orig.offset
+            size: front_size
+            prev_phys: orig.prev_phys
+            next_phys: mid
+            prev_free: TLSF_NONE
+            next_free: TLSF_NONE
+            gen: orig.gen
+            used: false
+            alive: true
+        }
+        p.nodes[mid.to_u64()] = TlsfNode {
+            offset: aligned
+            size: after_front_size
+            prev_phys: idx
+            next_phys: old_next
+            prev_free: TLSF_NONE
+            next_free: TLSF_NONE
+            gen: 0u32
+            used: false
+            alive: true
+        }
+        if old_next != TLSF_NONE {
+            let on = p.nodes[old_next.to_u64()]
+            p.nodes[old_next.to_u64()] = TlsfNode {
+                offset: on.offset
+                size: on.size
+                prev_phys: mid
+                next_phys: on.next_phys
+                prev_free: on.prev_free
+                next_free: on.next_free
+                gen: on.gen
+                used: on.used
+                alive: on.alive
+            }
+        }
+        p.total_blocks += 1u32
+        tlsf_insert_free(mut p, idx)
+        alloc_idx = mid
+    }
+
+    // Split trailing remainder into a free physical successor if needed.
+    if alloc_end < orig_end {
+        let .Some(rem) = tlsf_alloc_node(mut p) else {
+            assert false
+            return .None
+        }
+        let cur = p.nodes[alloc_idx.to_u64()]
+        let old_next = cur.next_phys
+        let rem_size = orig_end - alloc_end
+        p.nodes[alloc_idx.to_u64()] = TlsfNode {
+            offset: aligned
+            size: size
+            prev_phys: cur.prev_phys
+            next_phys: rem
+            prev_free: TLSF_NONE
+            next_free: TLSF_NONE
+            gen: cur.gen
+            used: false
+            alive: true
+        }
+        p.nodes[rem.to_u64()] = TlsfNode {
+            offset: alloc_end
+            size: rem_size
+            prev_phys: alloc_idx
+            next_phys: old_next
+            prev_free: TLSF_NONE
+            next_free: TLSF_NONE
+            gen: 0u32
+            used: false
+            alive: true
+        }
+        if old_next != TLSF_NONE {
+            let on = p.nodes[old_next.to_u64()]
+            p.nodes[old_next.to_u64()] = TlsfNode {
+                offset: on.offset
+                size: on.size
+                prev_phys: rem
+                next_phys: on.next_phys
+                prev_free: on.prev_free
+                next_free: on.next_free
+                gen: on.gen
+                used: on.used
+                alive: on.alive
+            }
+        }
+        p.total_blocks += 1u32
+        tlsf_insert_free(mut p, rem)
+    }
+
+    let gen = tlsf_bump_gen(mut p)
+    let fin = p.nodes[alloc_idx.to_u64()]
+    p.nodes[alloc_idx.to_u64()] = TlsfNode {
+        offset: aligned
+        size: size
+        prev_phys: fin.prev_phys
+        next_phys: fin.next_phys
+        prev_free: TLSF_NONE
+        next_free: TLSF_NONE
+        gen
+        used: true
+        alive: true
+    }
+    p.used_bytes += size
+    p.live_blocks += 1u32
+    .Some(TlsfBlock { offset: aligned, size, node: alloc_idx, gen })
+}
+
+/// Frees `block` and coalesces immediately with any adjacent free physical neighbors.
+/// Returns `false` without mutating state on double-free, forged, or out-of-range blocks.
+@budget(max_heap_allocs: 0)
+pub fn TlsfPool.free(mut p: TlsfPool, block: TlsfBlock) -> bool {
+    if block.node >= p.max_nodes { return false }
+    let idx = block.node
+    let cur = p.nodes[idx.to_u64()]
+    if !cur.alive || !cur.used || cur.gen != block.gen || cur.offset != block.offset || cur.size != block.size {
+        return false
+    }
+    let next_gen = tlsf_bump_gen(mut p)
+    p.used_bytes -= cur.size
+    p.live_blocks -= 1u32
+    p.nodes[idx.to_u64()] = TlsfNode {
+        offset: cur.offset
+        size: cur.size
+        prev_phys: cur.prev_phys
+        next_phys: cur.next_phys
+        prev_free: TLSF_NONE
+        next_free: TLSF_NONE
+        gen: next_gen
+        used: false
+        alive: true
+    }
+
+    let merged_idx = idx
+    // Coalesce with left physical neighbor if free.
+    if cur.prev_phys != TLSF_NONE {
+        let lp = cur.prev_phys
+        let left = p.nodes[lp.to_u64()]
+        if left.alive && !left.used {
+            tlsf_remove_free(mut p, lp)
+            let right_next = p.nodes[merged_idx.to_u64()].next_phys
+            let merged_size = left.size + p.nodes[merged_idx.to_u64()].size
+            p.nodes[lp.to_u64()] = TlsfNode {
+                offset: left.offset
+                size: merged_size
+                prev_phys: left.prev_phys
+                next_phys: right_next
+                prev_free: TLSF_NONE
+                next_free: TLSF_NONE
+                gen: left.gen
+                used: false
+                alive: true
+            }
+            if right_next != TLSF_NONE {
+                let rn = p.nodes[right_next.to_u64()]
+                p.nodes[right_next.to_u64()] = TlsfNode {
+                    offset: rn.offset
+                    size: rn.size
+                    prev_phys: lp
+                    next_phys: rn.next_phys
+                    prev_free: rn.prev_free
+                    next_free: rn.next_free
+                    gen: rn.gen
+                    used: rn.used
+                    alive: rn.alive
+                }
+            }
+            tlsf_release_node(mut p, merged_idx)
+            p.total_blocks -= 1u32
+            merged_idx = lp
+        }
+    }
+
+    // Coalesce with right physical neighbor if free.
+    let mcur = p.nodes[merged_idx.to_u64()]
+    if mcur.next_phys != TLSF_NONE {
+        let rp = mcur.next_phys
+        let right = p.nodes[rp.to_u64()]
+        if right.alive && !right.used {
+            tlsf_remove_free(mut p, rp)
+            let after_right = right.next_phys
+            p.nodes[merged_idx.to_u64()] = TlsfNode {
+                offset: mcur.offset
+                size: mcur.size + right.size
+                prev_phys: mcur.prev_phys
+                next_phys: after_right
+                prev_free: TLSF_NONE
+                next_free: TLSF_NONE
+                gen: mcur.gen
+                used: false
+                alive: true
+            }
+            if after_right != TLSF_NONE {
+                let an = p.nodes[after_right.to_u64()]
+                p.nodes[after_right.to_u64()] = TlsfNode {
+                    offset: an.offset
+                    size: an.size
+                    prev_phys: merged_idx
+                    next_phys: an.next_phys
+                    prev_free: an.prev_free
+                    next_free: an.next_free
+                    gen: an.gen
+                    used: an.used
+                    alive: an.alive
+                }
+            }
+            tlsf_release_node(mut p, rp)
+            p.total_blocks -= 1u32
+        }
+    }
+
+    tlsf_insert_free(mut p, merged_idx)
+    true
+}
+
+@inline @budget(max_heap_allocs: 0) pub fn TlsfPool.capacity(p: TlsfPool) -> u64 { p.capacity }
+@inline @budget(max_heap_allocs: 0) pub fn TlsfPool.used_bytes(p: TlsfPool) -> u64 { p.used_bytes }
+@inline @budget(max_heap_allocs: 0) pub fn TlsfPool.free_bytes(p: TlsfPool) -> u64 { p.capacity - p.used_bytes }
+@inline @budget(max_heap_allocs: 0) pub fn TlsfPool.block_count(p: TlsfPool) -> u32 { p.live_blocks }
+@inline @budget(max_heap_allocs: 0) pub fn TlsfPool.total_blocks(p: TlsfPool) -> u32 { p.total_blocks }
+
+/// O(1) largest-free-block estimate from the highest populated TLSF bin (exact when unfragmented).
+@budget(max_heap_allocs: 0)
+pub fn TlsfPool.largest_free_approx(p: TlsfPool) -> u64 {
+    if p.fl_bitmap == 0u64 { return 0u64 }
+    let fl: u32 = (63u64 - std.u64.leading_zeros(p.fl_bitmap)).to_u32()
+    let sl_bits = p.sl_bitmap[fl.to_u64()].to_u32()
+    if sl_bits == 0u32 { return 0u64 }
+    let sl: u32 = 31u32 - std.u32.leading_zeros(sl_bits)
+    let head = p.heads[tlsf_bin_idx(fl, sl)]
+    if head == TLSF_NONE { 0u64 } else { p.nodes[head.to_u64()].size }
+}

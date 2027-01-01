@@ -1661,10 +1661,15 @@ priv fn checkout_edit_finish(
     }
     let lazy_test = cmd is .Test && demand is .LazySource &&
         std_backing.dir() is .Some(_) && !(std_backing.verify() is .Audit)
+    // A shader build selects a local entry and contributes no native runtime roots.
+    // Bind edits through the verified layered index, including the std base, but
+    // avoid decoding the entire standard library just to find the local entry.
+    let lazy_shader = cmd is .Build { emit_spirv: true, .. } && demand is .Check &&
+        std_backing.dir() is .Some(_) && !(std_backing.verify() is .Audit)
     let lazy_check = (qv2_bare_accept(cmd) || file is .Some(_) || scoped_sub is .Some(_)) &&
         demand is .Check
-    let lazy_ok = delta_files.ops.len() != 0 && added.len() == 0 && kept is .None &&
-        (lazy_check || lazy_test)
+    let lazy_ok = (delta_files.ops.len() != 0 || lazy_shader) && added.len() == 0 && kept is .None &&
+        (lazy_check || lazy_test || lazy_shader)
     let defer_test_base = false
     let catalog_t0 = qv2_sub_begin(prof)
     let raw: Vec<u8> = []
@@ -1813,8 +1818,23 @@ priv fn checkout_edit_finish(
         decls = move catalog.declarations
         has_full_decls = true
     }
+    let shader_decls: Option<Vec<V2Decl>> = if lazy_shader && !has_full_decls {
+        let .Build { entry, .. } = cmd else { return .Fallback }
+        let local = if has_lazy_cat {
+            let body = catalog_lazy_read_body(lazy_cat) ?? return .Fallback
+            checkout_catalog_unpack(body.view_of()) ?? return .Fallback
+        } else {
+            checkout_catalog_unpack(catalog_frame_body(raw.view_of())) ?? return .Fallback
+        }
+        if qv2_exact(local.declarations, entry) is .None { return .Fallback }
+        .Some(move local.declarations)
+    } else { .None }
     if delta_files.ops.len() == 0 {
         let fresh = ImportSites {}
+        if move shader_decls is .Some(local) {
+            fresh.registry_is_subset = true
+            decls = move local
+        }
         if (demand is .Source || demand is .LazySource) && !checkout_text_restore(request.cache_dir, old.policy, digest, demand, lib, std_cache, delta_files, files, mut fresh) { return .Fallback }
         sites = move fresh
         sites.sources = move state.sources
@@ -1958,6 +1978,13 @@ priv fn checkout_edit_finish(
         .Fallback => return .Fallback
     }
     let catalog_changed = born_decls.len() != 0 || removed_lins.len() != 0
+    if lazy_shader && !has_full_decls {
+        // Changed declarations need the complete registry for publication.
+        // Leave those edits and nonlocal lookups to the regular full stage.
+        if catalog_changed { return .Fallback }
+        let .Some(local) = move shader_decls else { return .Fallback }
+        decls = move local
+    }
     let refs_admitted = false
     let prior_refs: Option<Vec<u8>> = .None
     let edited_paths = Set.new<str>()
@@ -2076,7 +2103,7 @@ priv fn checkout_edit_finish(
             registry = []
             scoped_roots = .Some(move sub)
         } else {
-            if used_file_candidates && !saw_corrupt_index { sites.registry_is_subset = true }
+            if (used_file_candidates || (lazy_shader && !has_full_decls)) && !saw_corrupt_index { sites.registry_is_subset = true }
             registry = move decls
         }
         return .Patch(edits)

@@ -1,0 +1,2508 @@
+/// `vice-city`: Frozen Thin Native Vulkan 1.3 Host for Rung 2 (`MINI VICE CITY BLOCK`).
+///
+/// 90% GPU-Core / 10% Frozen Thin-Host:
+/// - Startup runs `cs_gen_city` on GPU, builds static city BLAS + vehicle BLAS from VRAM buffers,
+///   and creates an updatable 101-instance TLAS (`1` static city + `100` dynamic vehicles).
+/// - Every 1440p render frame executes in ONE zero-alloc Vulkan submission:
+///   Hi-Z clear + 5-mip pyramid -> `cs_update_tlas` + `Control.cmd_refit_tlas` ->
+///   `@task`/`@mesh`/`@fragment` 64-bit Visibility Buffer -> indirect `@compute` sub-pixel
+///   software rasterizer -> 8x8 tile material classifier -> 4 indirect tiny per-material
+///   `VK_KHR_ray_query` shading compute shaders (`mat_asphalt`, `mat_car_paint`, `mat_building`,
+///   `mat_sky_post`).
+///
+/// Live Window Controls (native Wayland + XCB):
+///   WASD / Arrows                 Drive hero sports coupe
+///   Space                         Handbrake drift
+///   Shift                         Turbo boost
+///   Left-drag / Wheel             Orbit camera / zoom distance
+///   1 / 2                         Chase camera / Aerial skyline camera
+///   N                             Toggle Miami twilight / neon night
+///   Tab                           Toggle GPU Autopilot
+///   R                             Reset world vehicles (`cs_init`)
+///   P                             Save PNG snapshot
+///   H / Xbox Menu                 Controls
+///   F11 / Xbox RB                 Toggle Wayland fullscreen
+///   Esc                           Quit
+namespace vice_city_host
+
+// Capacities matching `cartridges/vice-city/layout.blood`
+priv const CITY_VERT_COUNT: u32 = 52000u32
+priv const CITY_TRI_COUNT: u32 = 35200u32
+priv const CAR_VERT_BASE: u32 = 52000u32
+priv const CAR_TRI_BASE: u32 = 35200u32
+priv const CAR_VERT_COUNT: u32 = 128u32
+priv const CAR_TRI_COUNT: u32 = 80u32
+priv const TOTAL_VERT_COUNT: u32 = 52128u32
+priv const TOTAL_TRI_COUNT: u32 = 35280u32
+priv const VEHICLES_PER_WORLD: u32 = 100u32
+priv const TOTAL_MESHLETS: u32 = 1100u32
+priv const TLAS_INSTANCES: u32 = 101u32
+priv const TASK_GROUPS: u32 = 35u32       // ceil(1100 / 32)
+priv const NUM_BUCKETS: u32 = 4u32
+priv const MAX_PIXELS: u32 = 3686400u32   // 2560 x 1440
+priv const HIZ_OFF0: u32 = 0u32
+priv const HIZ_OFF1: u32 = 230400u32
+priv const HIZ_OFF2: u32 = 288000u32
+priv const HIZ_OFF3: u32 = 302400u32
+priv const HIZ_OFF4: u32 = 306000u32
+priv const HIZ_OFF5: u32 = 306880u32
+priv const HIZ_TOTAL_FLOATS: u32 = 307200u32
+priv const STATS_U32_COUNT: u32 = 64u32
+
+// Input bits matching `layout.blood`
+priv const IN_THROTTLE: u32 = 1u32 << 0u32
+priv const IN_BRAKE: u32 = 1u32 << 1u32
+priv const IN_LEFT: u32 = 1u32 << 2u32
+priv const IN_RIGHT: u32 = 1u32 << 3u32
+priv const IN_HANDBRAKE: u32 = 1u32 << 4u32
+priv const IN_BOOST: u32 = 1u32 << 5u32
+priv const IN_HELP: u32 = 1u32 << 6u32
+priv const IN_LIVE: u32 = 1u32 << 7u32
+priv const IN_AUTOPILOT: u32 = 1u32 << 8u32
+priv const IN_PAD: u32 = 1u32 << 10u32
+
+// Stats offsets matching `layout.blood`
+priv const S_FAIL_WORLDS: u64 = 0u64
+priv const S_FAIL_MASK_OR: u64 = 1u64
+priv const S_FIRST_FAIL_WORLD: u64 = 2u64
+priv const S_TOTAL_DIST_M: u64 = 3u64
+priv const S_TOTAL_CROSSES: u64 = 4u64
+priv const S_MAX_SPEED_X10: u64 = 5u64
+priv const S_MOVING_CARS: u64 = 6u64
+priv const S_WORLDS_OK: u64 = 7u64
+priv const S_CULL_DRAWN: u64 = 8u64
+priv const S_CULL_SMALL: u64 = 9u64
+priv const S_CULL_FRUSTUM: u64 = 10u64
+priv const S_CULL_HIZ: u64 = 11u64
+
+priv struct CliArgs {
+    pub cartridge_dir: str = "cartridges/vice-city"
+    pub live_dir: str = ".live/vice-city"
+    pub blood_bin: str = "toolchain/blood-release"
+    pub std_store: str = "toolchain/std-store"
+    pub shot_path: str = ""
+    pub width: u32 = 2560u32
+    pub height: u32 = 1440u32
+    pub width_set: bool = false
+    pub height_set: bool = false
+    pub worlds: u32 = 64u32
+    pub ticks: u32 = 600u32
+    pub seed: u32 = 1u32
+    pub render_world: u32 = 0u32
+    pub cam_mode: u32 = 0u32
+    pub rollout: bool = false
+    pub daemon: bool = false
+    pub profile_passes: bool = false
+    pub autopilot: bool = false
+    pub fullscreen: bool = false
+    pub mute: bool = false
+    pub night: bool = false
+    pub dev_faults: bool = false
+    pub validation: bool = false
+    pub software: bool = false
+}
+
+priv fn out_line(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.of_str("${s}\n")
+    let _ = try { std.sys.Stdio.write_out(b.view_of())?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn parse_u64_str(s: str) -> Option<u64> {
+    let b = std.bytes.of_str(s)
+    if b.len() == 0u64 { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..b.len() {
+        let ch = b[i]
+        if ch < '0' || ch > '9' { return .None }
+        let d = (ch - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+priv fn parse_args() -> Result<CliArgs, str> needs { std.sys.Env } {
+    let out = CliArgs {}
+    if std.sys.Env.var("BLOOD_STD_STORE") is .Some(v) && !v.is_empty() {
+        out.std_store = v
+    }
+    let i: u64 = 0u64
+    while std.sys.Env.arg(i) is .Some(arg) {
+        if arg == "--help" || arg == "-h" {
+            return .Err("usage: vice-city [--cartridge <dir>] [--live-dir <dir>] [--blood-bin <path>] [--std-store <path>] [--width N] [--height N] [--fullscreen] [--mute] [--worlds N] [--ticks N] [--seed N] [--rollout] [--daemon] [--profile-passes] [--shot <png>] [--world N] [--night] [--cam-mode 0|1] [--autopilot] [--dev-faults] [--validation] [--software]")
+        } else if arg == "--cartridge" {
+            i += 1u64
+            let .Some(v) = std.sys.Env.arg(i) else { return .Err("--cartridge requires a directory") }
+            out.cartridge_dir = v
+        } else if arg == "--live-dir" {
+            i += 1u64
+            let .Some(v) = std.sys.Env.arg(i) else { return .Err("--live-dir requires a directory") }
+            out.live_dir = v
+        } else if arg == "--blood-bin" {
+            i += 1u64
+            let .Some(v) = std.sys.Env.arg(i) else { return .Err("--blood-bin requires a path") }
+            out.blood_bin = v
+        } else if arg == "--std-store" {
+            i += 1u64
+            let .Some(v) = std.sys.Env.arg(i) else { return .Err("--std-store requires a path") }
+            out.std_store = v
+        } else if arg == "--shot" {
+            i += 1u64
+            let .Some(v) = std.sys.Env.arg(i) else { return .Err("--shot requires a PNG path") }
+            out.shot_path = v
+        } else if arg == "--width" {
+            i += 1u64
+            let .Some(raw) = std.sys.Env.arg(i) else { return .Err("--width requires an integer") }
+            let .Some(v) = parse_u64_str(raw) else { return .Err("invalid --width: ${raw}") }
+            if v < 64u64 || v > 2560u64 { return .Err("--width out of range (64..2560)") }
+            out.width = v.to_u32()
+            out.width_set = true
+        } else if arg == "--height" {
+            i += 1u64
+            let .Some(raw) = std.sys.Env.arg(i) else { return .Err("--height requires an integer") }
+            let .Some(v) = parse_u64_str(raw) else { return .Err("invalid --height: ${raw}") }
+            if v < 64u64 || v > 1440u64 { return .Err("--height out of range (64..1440)") }
+            out.height = v.to_u32()
+            out.height_set = true
+        } else if arg == "--worlds" {
+            i += 1u64
+            let .Some(raw) = std.sys.Env.arg(i) else { return .Err("--worlds requires an integer") }
+            let .Some(v) = parse_u64_str(raw) else { return .Err("invalid --worlds: ${raw}") }
+            if v < 1u64 || v > 256u64 { return .Err("--worlds out of range (1..256)") }
+            out.worlds = v.to_u32()
+        } else if arg == "--ticks" {
+            i += 1u64
+            let .Some(raw) = std.sys.Env.arg(i) else { return .Err("--ticks requires an integer") }
+            let .Some(v) = parse_u64_str(raw) else { return .Err("invalid --ticks: ${raw}") }
+            if v < 1u64 || v > 100000u64 { return .Err("--ticks out of range (1..100000)") }
+            out.ticks = v.to_u32()
+        } else if arg == "--seed" {
+            i += 1u64
+            let .Some(raw) = std.sys.Env.arg(i) else { return .Err("--seed requires an integer") }
+            let .Some(v) = parse_u64_str(raw) else { return .Err("invalid --seed: ${raw}") }
+            out.seed = v.to_u32()
+        } else if arg == "--world" {
+            i += 1u64
+            let .Some(raw) = std.sys.Env.arg(i) else { return .Err("--world requires an integer") }
+            let .Some(v) = parse_u64_str(raw) else { return .Err("invalid --world: ${raw}") }
+            out.render_world = v.to_u32()
+        } else if arg == "--cam-mode" {
+            i += 1u64
+            let .Some(raw) = std.sys.Env.arg(i) else { return .Err("--cam-mode requires 0 or 1") }
+            let .Some(v) = parse_u64_str(raw) else { return .Err("invalid --cam-mode: ${raw}") }
+            out.cam_mode = v.to_u32()
+        } else if arg == "--rollout" {
+            out.rollout = true
+        } else if arg == "--daemon" {
+            out.daemon = true
+        } else if arg == "--profile-passes" {
+            out.profile_passes = true
+        } else if arg == "--autopilot" {
+            out.autopilot = true
+        } else if arg == "--fullscreen" {
+            out.fullscreen = true
+        } else if arg == "--mute" {
+            out.mute = true
+        } else if arg == "--night" {
+            out.night = true
+        } else if arg == "--dev-faults" {
+            out.dev_faults = true
+        } else if arg == "--validation" {
+            out.validation = true
+        } else if arg == "--software" {
+            out.software = true
+        } else {
+            return .Err("unknown argument: ${arg}")
+        }
+        i += 1u64
+    }
+    if !out.rollout && !out.daemon && !out.profile_passes && out.shot_path.is_empty() {
+        if !out.width_set { out.width = 1280u32 }
+        if !out.height_set { out.height = 720u32 }
+    }
+    .Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Push-Constant & SceneTable LE Encoders (`@budget(max_heap_allocs: 0)`)
+// ---------------------------------------------------------------------------
+
+@inline @budget(max_heap_allocs: 0)
+priv fn store_u64_le(mut dst: [u8], off: u64, v: u64) {
+    std.bytes.store_u32_le_slice(mut dst, off, (v & 0xFFFF_FFFFu64).to_u32())
+    std.bytes.store_u32_le_slice(mut dst, off + 4u64, ((v >> 32u64) & 0xFFFF_FFFFu64).to_u32())
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn load_u32_le(src: [u8], off: u64) -> u32 {
+    src[off].to_u32()
+        | (src[off + 1u64].to_u32() << 8u32)
+        | (src[off + 2u64].to_u32() << 16u32)
+        | (src[off + 3u64].to_u32() << 24u32)
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn encode_desc(mut dst: [u8], off: u64, addr: u64, count: u32) {
+    store_u64_le(mut dst, off, addr)
+    std.bytes.store_u32_le_slice(mut dst, off + 8u64, count)
+    std.bytes.store_u32_le_slice(mut dst, off + 12u64, 0u32)
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn encode_gen_push(
+    verts_addr: u64,
+    prims_addr: u64,
+    blas_idx_addr: u64,
+    meshlets_addr: u64,
+    seed: u32,
+    mut dst: [u8; 80],
+) {
+    encode_desc(mut dst, 0u64, verts_addr, TOTAL_VERT_COUNT)
+    encode_desc(mut dst, 16u64, prims_addr, TOTAL_TRI_COUNT)
+    encode_desc(mut dst, 32u64, blas_idx_addr, TOTAL_TRI_COUNT * 3u32)
+    encode_desc(mut dst, 48u64, meshlets_addr, TOTAL_MESHLETS)
+    std.bytes.store_u32_le_slice(mut dst, 64u64, seed)
+    std.bytes.store_u32_le_slice(mut dst, 68u64, 0u32)
+    std.bytes.store_u32_le_slice(mut dst, 72u64, 0u32)
+    std.bytes.store_u32_le_slice(mut dst, 76u64, 0u32)
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn encode_sim_push(
+    vehicles_addr: u64,
+    vehicles_count: u32,
+    stats_addr: u64,
+    world_count: u32,
+    dt: f32,
+    input_bits: u32,
+    seed_base: u32,
+    tick_idx: u32,
+    mut dst: [u8; 64],
+) {
+    encode_desc(mut dst, 0u64, vehicles_addr, vehicles_count)
+    encode_desc(mut dst, 16u64, stats_addr, STATS_U32_COUNT)
+    std.bytes.store_u32_le_slice(mut dst, 32u64, world_count)
+    std.bytes.store_u32_le_slice(mut dst, 36u64, dt.to_bits())
+    std.bytes.store_u32_le_slice(mut dst, 40u64, input_bits)
+    std.bytes.store_u32_le_slice(mut dst, 44u64, seed_base)
+    std.bytes.store_u32_le_slice(mut dst, 48u64, tick_idx)
+    std.bytes.store_u32_le_slice(mut dst, 52u64, 0u32)
+    std.bytes.store_u32_le_slice(mut dst, 56u64, 0u32)
+    std.bytes.store_u32_le_slice(mut dst, 60u64, 0u32)
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn encode_update_push(
+    scene_addr: u64,
+    frame_addr: u64,
+    world_id: u32,
+    width: u32,
+    height: u32,
+    frame_idx: u32,
+    orbit_yaw: f32,
+    orbit_pitch: f32,
+    cam_dist: f32,
+    time: f32,
+    night_mode: f32,
+    hiz_valid: u32,
+    cam_mode: u32,
+    mut dst: [u8; 80],
+) {
+    encode_desc(mut dst, 0u64, scene_addr, 1u32)
+    encode_desc(mut dst, 16u64, frame_addr, 1u32)
+    std.bytes.store_u32_le_slice(mut dst, 32u64, world_id)
+    std.bytes.store_u32_le_slice(mut dst, 36u64, width)
+    std.bytes.store_u32_le_slice(mut dst, 40u64, height)
+    std.bytes.store_u32_le_slice(mut dst, 44u64, frame_idx)
+    std.bytes.store_u32_le_slice(mut dst, 48u64, orbit_yaw.to_bits())
+    std.bytes.store_u32_le_slice(mut dst, 52u64, orbit_pitch.to_bits())
+    std.bytes.store_u32_le_slice(mut dst, 56u64, cam_dist.to_bits())
+    std.bytes.store_u32_le_slice(mut dst, 60u64, time.to_bits())
+    std.bytes.store_u32_le_slice(mut dst, 64u64, night_mode.to_bits())
+    std.bytes.store_u32_le_slice(mut dst, 68u64, hiz_valid)
+    std.bytes.store_u32_le_slice(mut dst, 72u64, cam_mode)
+    std.bytes.store_u32_le_slice(mut dst, 76u64, 0u32)
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn encode_hiz_push(
+    scene_addr: u64,
+    width: u32,
+    height: u32,
+    src_off: u32,
+    dst_off: u32,
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    mut dst: [u8; 48],
+) {
+    encode_desc(mut dst, 0u64, scene_addr, 1u32)
+    std.bytes.store_u32_le_slice(mut dst, 16u64, width)
+    std.bytes.store_u32_le_slice(mut dst, 20u64, height)
+    std.bytes.store_u32_le_slice(mut dst, 24u64, src_off)
+    std.bytes.store_u32_le_slice(mut dst, 28u64, dst_off)
+    std.bytes.store_u32_le_slice(mut dst, 32u64, src_w)
+    std.bytes.store_u32_le_slice(mut dst, 36u64, src_h)
+    std.bytes.store_u32_le_slice(mut dst, 40u64, dst_w)
+    std.bytes.store_u32_le_slice(mut dst, 44u64, dst_h)
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn encode_vis_push(
+    scene_addr: u64,
+    frame_addr: u64,
+    width: u32,
+    height: u32,
+    world_id: u32,
+    flags: u32,
+    mut dst: [u8; 48],
+) {
+    encode_desc(mut dst, 0u64, scene_addr, 1u32)
+    encode_desc(mut dst, 16u64, frame_addr, 1u32)
+    std.bytes.store_u32_le_slice(mut dst, 32u64, width)
+    std.bytes.store_u32_le_slice(mut dst, 36u64, height)
+    std.bytes.store_u32_le_slice(mut dst, 40u64, world_id)
+    std.bytes.store_u32_le_slice(mut dst, 44u64, flags)
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn encode_shade_push(
+    scene_addr: u64,
+    frame_addr: u64,
+    out_slot: u32,
+    tlas_slot: u32,
+    bucket_id: u32,
+    world_id: u32,
+    mut dst: [u8; 48],
+) {
+    encode_desc(mut dst, 0u64, scene_addr, 1u32)
+    encode_desc(mut dst, 16u64, frame_addr, 1u32)
+    std.bytes.store_u32_le_slice(mut dst, 32u64, out_slot)
+    std.bytes.store_u32_le_slice(mut dst, 36u64, tlas_slot)
+    std.bytes.store_u32_le_slice(mut dst, 40u64, bucket_id)
+    std.bytes.store_u32_le_slice(mut dst, 44u64, world_id)
+}
+
+// ---------------------------------------------------------------------------
+// Incremental `blood spirv-server` Client & Isolated Tiny-Material Staging
+// ---------------------------------------------------------------------------
+
+priv struct SpirvReceipt {
+    pub bytes: Vec<u8>
+    pub cli_us: u64
+    pub bir_us: u64
+    pub cache_hit: bool = false
+}
+
+@derive(std.Json)
+priv struct SpirvServerReply {
+    pub schema_version: u32 = 1u32
+    pub ok: bool = false
+    pub cmd: str = ""
+    pub entry: str = ""
+    pub out: str = ""
+    pub bytes: u64 = 0u64
+    pub push_size: u64 = 0u64
+    pub fault_sites: u64 = 0u64
+    pub bir_spv_us: u64 = 0u64
+    pub total_us: u64 = 0u64
+    pub cache_hit: bool = false
+    pub error: str = ""
+}
+
+priv linear struct SpirvClient {
+    priv child: std.sys.IoChild
+    priv rx: std.bytes.Bytes
+    priv dev_faults: bool
+}
+
+priv fn first_error_line(raw: str) -> str {
+    let trimmed = raw.trim()
+    let b = std.bytes.of_str(trimmed)
+    let out = std.bytes.Bytes.with_capacity(240u64)
+    let i: u64 = 0u64
+    while i < b.len() && out.len() < 240u64 {
+        let ch = b[i]
+        if ch == '\n' || ch == '\r' {
+            if out.len() > 0u64 { break }
+        } else {
+            out.push_byte(ch)
+        }
+        i += 1u64
+    }
+    if out.len() == 0u64 { "shader compile failed" } else { std.text.from_utf8_lossy(out.view_of()) }
+}
+
+priv fn make_blood_cmd(args: CliArgs, work_dir: str) -> std.sys.Command {
+    if !args.std_store.is_empty() {
+        let cmd = std.sys.command("/usr/bin/env")
+        std.sys.arg(mut cmd, "BLOOD_STD_STORE=${args.std_store}")
+        std.sys.arg(mut cmd, args.blood_bin)
+        cmd.cwd = work_dir.clone()
+        cmd
+    } else {
+        let cmd = std.sys.command(args.blood_bin)
+        cmd.cwd = work_dir.clone()
+        cmd
+    }
+}
+
+priv fn spirv_client_read_line(mut c: SpirvClient) -> Result<str, str> {
+    while true {
+        let view = c.rx.view_of()
+        let nl: Option<u64> = .None
+        for i in 0u64..view.len() {
+            if view[i] == '\n' {
+                nl = .Some(i)
+                break
+            }
+        }
+        if nl is .Some(pos) {
+            let line = std.text.from_utf8_lossy(view[0u64..pos])
+            let rem_start = pos + 1u64
+            let rem_len = view.len() - rem_start
+            let next = std.bytes.Bytes.with_capacity(if rem_len > 256u64 { rem_len } else { 256u64 })
+            if rem_len > 0u64 {
+                for k in rem_start..view.len() {
+                    next.push_byte(view[k])
+                }
+            }
+            c.rx = move next
+            return .Ok(line)
+        }
+        let n = match try c.child.read_stdout_some(mut c.rx) {
+            .Ok(got) => got
+            .Err(std.sys.IoError { kind, .. }) => return .Err("spirv-server read failed: ${kind}")
+        }
+        if n == 0u64 {
+            return .Err("spirv-server closed stdout unexpectedly")
+        }
+    }
+    .Err("spirv-server read loop ended")
+}
+
+priv fn spirv_client_abort(move c: SpirvClient) needs { std.sys.Process } {
+    let SpirvClient { child, .. } = move c
+    std.sys.IoChild.abort(move child)
+}
+
+priv fn spirv_client_close(move c: SpirvClient) needs { std.sys.Process } {
+    let SpirvClient { child, .. } = move c
+    let quit_req = std.bytes.of_str("{\"cmd\":\"quit\"}\n")
+    let _ = (try child.write_all(quit_req.view_of())).ok()
+    let _ = (try std.sys.IoChild.close_exit(move child)).ok()
+}
+
+priv fn spirv_client_spawn(args: CliArgs) -> Result<SpirvClient, str> needs { std.sys.Process } {
+    let cmd = make_blood_cmd(args, args.live_dir)
+    std.sys.arg(mut cmd, "spirv-server")
+    std.sys.arg(mut cmd, "--stdio")
+    let child = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) {
+        .Ok(ch) => move ch
+        .Err(std.sys.IoError { kind, .. }) => return .Err("failed spawning blood spirv-server: ${kind}")
+    }
+    let client = SpirvClient {
+        child: move child
+        rx: std.bytes.Bytes.with_capacity(512u64)
+        dev_faults: args.dev_faults
+    }
+    let ping = std.bytes.of_str("{\"cmd\":\"ping\"}\n")
+    if (try client.child.write_all(ping.view_of())).is_err() {
+        spirv_client_abort(move client)
+        return .Err("spirv-server ping write failed")
+    }
+    match spirv_client_read_line(mut client) {
+        .Ok(_) => .Ok(move client)
+        .Err(msg) => {
+            spirv_client_abort(move client)
+            .Err(msg)
+        }
+    }
+}
+
+priv fn spirv_client_compile_in(
+    mut client: SpirvClient,
+    work_dir: str,
+    entry_sym: str,
+    out_name: str,
+) -> Result<SpirvReceipt, (u64, str)> needs { std.sys.Fs, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let dev_s = if client.dev_faults { "true" } else { "false" }
+    let req_str = "{\"cmd\":\"compile\",\"cwd\":${std.json.encode<str>(work_dir)},\"entry\":${std.json.encode<str>(entry_sym)},\"out\":${std.json.encode<str>(out_name)},\"dev\":${dev_s}}\n"
+    let req_bytes = std.bytes.of_str(req_str)
+    if try { client.child.write_all(req_bytes.view_of())?; false } catch { std.sys.IoError { .. } => true } {
+        let dt = (std.sys.Clock.now() - t0) / 1000u64
+        return .Err((dt, "spirv-server write failed"))
+    }
+    let line = match spirv_client_read_line(mut client) {
+        .Ok(l) => l
+        .Err(msg) => {
+            let dt = (std.sys.Clock.now() - t0) / 1000u64
+            return .Err((dt, msg))
+        }
+    }
+    let cli_us = (std.sys.Clock.now() - t0) / 1000u64
+    let reply = match try std.json.decode<SpirvServerReply>(line) {
+        .Ok(r) => r
+        .Err(_) => return .Err((cli_us, "invalid JSON reply from spirv-server"))
+    }
+    if !reply.ok {
+        return .Err((cli_us, first_error_line(reply.error)))
+    }
+    let out_spv = std.path.join(work_dir, out_name)
+    let bytes = try {
+        std.sys.Fs.read(out_spv)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err((cli_us, "failed reading ${out_spv}: ${kind}"))
+    }
+    .Ok(SpirvReceipt { bytes, cli_us, bir_us: reply.bir_spv_us, cache_hit: reply.cache_hit })
+}
+
+priv fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn copy_if_changed(src_dir: str, dst_dir: str, name: str) -> Result<(), str> needs { std.sys.Fs } {
+    let src = std.path.join(src_dir, name)
+    let dst = std.path.join(dst_dir, name)
+    let bytes = try {
+        std.sys.Fs.read(src)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("failed to read ${src}: ${kind}")
+    }
+    match try std.sys.Fs.read(dst) {
+        .Ok(existing) => {
+            if bytes_equal(bytes.view_of(), existing.view_of()) {
+                return .Ok(())
+            }
+        }
+        .Err(_) => ()
+    }
+    match try std.sys.Fs.write(dst, bytes) {
+        .Ok(()) => .Ok(())
+        .Err(std.sys.IoError { kind, .. }) => .Err("failed to write ${dst}: ${kind}")
+    }
+}
+
+priv fn sync_subset(src_dir: str, dst_dir: str, files: [str]) -> Result<(), str> needs { std.sys.Fs } {
+    match try std.sys.Fs.make_dir_all(dst_dir) {
+        .Ok(()) => ()
+        .Err(std.sys.IoError { kind, .. }) => return .Err("mkdir ${dst_dir} failed: ${kind}")
+    }
+    for i in 0u64..files.len() {
+        match copy_if_changed(src_dir, dst_dir, files[i]) {
+            .Ok(()) => ()
+            .Err(msg) => return .Err(msg)
+        }
+    }
+    .Ok(())
+}
+
+priv fn sub_dir(live_dir: str, name: str) -> str {
+    std.path.join(live_dir, name)
+}
+
+priv fn load_store_in(args: CliArgs, dir: str) -> Result<(), str> needs { std.sys.Process } {
+    let cmd = make_blood_cmd(args, dir)
+    std.sys.arg(mut cmd, "load")
+    std.sys.arg(mut cmd, ".")
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("blood load failed in ${dir}: ${kind}")
+    }
+    if !(out.status is .Code { code: 0u8 }) {
+        let txt = if !out.stderr.trim().is_empty() { out.stderr } else { out.stdout }
+        return .Err("blood load error: ${first_error_line(txt)}")
+    }
+    .Ok(())
+}
+
+priv fn sync_target_dir(args: CliArgs, target: str) -> Result<str, str> needs { std.sys.Fs } {
+    if target == "asphalt" {
+        let d = sub_dir(args.live_dir, "m_asphalt")
+        sync_subset(args.cartridge_dir, d, ["workspace.blood", "package.blood", "layout.blood", "mat_asphalt.blood"])?
+        return .Ok(d)
+    } else if target == "car_paint" {
+        let d = sub_dir(args.live_dir, "m_car_paint")
+        sync_subset(args.cartridge_dir, d, ["workspace.blood", "package.blood", "layout.blood", "mat_car_paint.blood"])?
+        return .Ok(d)
+    } else if target == "building" {
+        let d = sub_dir(args.live_dir, "m_building")
+        sync_subset(args.cartridge_dir, d, ["workspace.blood", "package.blood", "layout.blood", "mat_building.blood"])?
+        return .Ok(d)
+    } else if target == "sky" {
+        let d = sub_dir(args.live_dir, "m_sky")
+        sync_subset(args.cartridge_dir, d, ["workspace.blood", "package.blood", "layout.blood", "controls.blood", "mat_sky_post.blood"])?
+        return .Ok(d)
+    } else if target == "sim" || target == "handling" || target == "invariants" {
+        let d = sub_dir(args.live_dir, "m_sim")
+        sync_subset(args.cartridge_dir, d, ["workspace.blood", "package.blood", "layout.blood", "sim_handling.blood", "sim.blood", "invariants.blood"])?
+        return .Ok(d)
+    } else if target == "hiz" {
+        let d = sub_dir(args.live_dir, "m_hiz")
+        sync_subset(args.cartridge_dir, d, ["workspace.blood", "package.blood", "layout.blood", "hiz.blood"])?
+        return .Ok(d)
+    } else if target == "visbuf" {
+        let d = sub_dir(args.live_dir, "m_visbuf")
+        sync_subset(args.cartridge_dir, d, ["workspace.blood", "package.blood", "layout.blood", "visbuf.blood"])?
+        return .Ok(d)
+    } else if target == "classify" {
+        let d = sub_dir(args.live_dir, "m_classify")
+        sync_subset(args.cartridge_dir, d, ["workspace.blood", "package.blood", "layout.blood", "classify.blood"])?
+        return .Ok(d)
+    } else {
+        let d = sub_dir(args.live_dir, "m_city")
+        sync_subset(args.cartridge_dir, d, ["workspace.blood", "package.blood", "layout.blood", "city_gen.blood"])?
+        return .Ok(d)
+    }
+}
+
+priv fn sync_and_load_all(args: CliArgs, need_render: bool) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    let sim_dir = sync_target_dir(args, "sim")?
+    load_store_in(args, sim_dir)?
+    if need_render {
+        let targets: [str; 8] = ["city", "hiz", "visbuf", "classify", "asphalt", "car_paint", "building", "sky"]
+        for i in 0u64..targets.len() {
+            let d = sync_target_dir(args, targets[i])?
+            load_store_in(args, d)?
+        }
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Persistent GPU Scene Buffers & Acceleration Structures (0 per-frame allocs!)
+// ---------------------------------------------------------------------------
+
+priv linear struct SimArena {
+    pub vehicles_buf: gpu.Buffer
+    pub stats_u32_buf: gpu.Buffer
+    pub max_worlds: u32
+}
+
+priv fn sim_arena_create(max_worlds: u32) -> SimArena needs { gpu.Gpu } fails { gpu.Error } {
+    let rw_usage = gpu.BufferUsage.from_bits(
+        gpu.BUF_STORAGE | gpu.BUF_DEVICE_ADDR | gpu.BUF_MAP_READ | gpu.BUF_MAP_WRITE | gpu.BUF_COPY_SRC | gpu.BUF_COPY_DST
+    )
+    let veh_bytes = max_worlds.to_u64() * VEHICLES_PER_WORLD.to_u64() * 96u64
+    let vehicles_buf = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: veh_bytes
+        usage: rw_usage
+        memory: .HostReadback
+    })?
+    let stats_u32_buf = match try gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: STATS_U32_COUNT.to_u64() * 4u64
+        usage: rw_usage
+        memory: .HostReadback
+    }) {
+        .Ok(b) => move b
+        .Err(e) => { gpu.Gpu.destroy_buffer(move vehicles_buf); fail e }
+    }
+    SimArena { vehicles_buf, stats_u32_buf, max_worlds }
+}
+
+priv fn sim_arena_destroy(move a: SimArena) needs { gpu.Gpu } {
+    let SimArena { vehicles_buf, stats_u32_buf, .. } = move a
+    gpu.Gpu.destroy_buffer(move stats_u32_buf)
+    gpu.Gpu.destroy_buffer(move vehicles_buf)
+}
+
+priv fn zero_stats_buffer(mut a: SimArena) needs { gpu.Gpu } fails { gpu.Error } {
+    let zeros: [u8; 256] = [0u8; 256]
+    // Seed S_FIRST_FAIL_WORLD (`[2]`) with u32::MAX so `atomic_min_u32` captures exact min!
+    std.bytes.store_u32_le_slice(mut zeros, S_FIRST_FAIL_WORLD * 4u64, 0xFFFF_FFFFu32)
+    gpu.Gpu.write_buffer(mut a.stats_u32_buf, 0u64, zeros)?
+}
+
+priv linear struct RenderScene {
+    pub verts_buf: gpu.Buffer
+    pub prims_buf: gpu.Buffer
+    pub blas_idx_buf: gpu.Buffer
+    pub meshlets_buf: gpu.Buffer
+    pub vis_buf: gpu.Buffer
+    pub hiz_buf: gpu.Buffer
+    pub small_list_buf: gpu.Buffer
+    pub small_indirect_buf: gpu.Buffer
+    pub pixel_lists_buf: gpu.Buffer
+    pub mat_counts_buf: gpu.Buffer
+    pub mat_indirect_buf: gpu.Buffer
+    pub tlas_insts_buf: gpu.Buffer
+    pub frame_buf: gpu.Buffer
+    pub scene_table_buf: gpu.Buffer
+    pub city_blas: gpu.Blas
+    pub car_blas: gpu.Blas
+    pub tlas: gpu.Tlas
+}
+
+priv fn render_scene_destroy(move s: RenderScene) needs { gpu.Gpu } {
+    let RenderScene {
+        verts_buf, prims_buf, blas_idx_buf, meshlets_buf, vis_buf, hiz_buf,
+        small_list_buf, small_indirect_buf, pixel_lists_buf, mat_counts_buf,
+        mat_indirect_buf, tlas_insts_buf, frame_buf, scene_table_buf,
+        city_blas, car_blas, tlas,
+    } = move s
+    gpu.Gpu.destroy_tlas(move tlas)
+    gpu.Gpu.destroy_blas(move car_blas)
+    gpu.Gpu.destroy_blas(move city_blas)
+    gpu.Gpu.destroy_buffer(move scene_table_buf)
+    gpu.Gpu.destroy_buffer(move frame_buf)
+    gpu.Gpu.destroy_buffer(move tlas_insts_buf)
+    gpu.Gpu.destroy_buffer(move mat_indirect_buf)
+    gpu.Gpu.destroy_buffer(move mat_counts_buf)
+    gpu.Gpu.destroy_buffer(move pixel_lists_buf)
+    gpu.Gpu.destroy_buffer(move small_indirect_buf)
+    gpu.Gpu.destroy_buffer(move small_list_buf)
+    gpu.Gpu.destroy_buffer(move hiz_buf)
+    gpu.Gpu.destroy_buffer(move vis_buf)
+    gpu.Gpu.destroy_buffer(move meshlets_buf)
+    gpu.Gpu.destroy_buffer(move blas_idx_buf)
+    gpu.Gpu.destroy_buffer(move prims_buf)
+    gpu.Gpu.destroy_buffer(move verts_buf)
+}
+
+priv linear struct RenderSceneBuilder {
+    pub verts_buf: Option<gpu.Buffer> = .None
+    pub prims_buf: Option<gpu.Buffer> = .None
+    pub blas_idx_buf: Option<gpu.Buffer> = .None
+    pub meshlets_buf: Option<gpu.Buffer> = .None
+    pub vis_buf: Option<gpu.Buffer> = .None
+    pub hiz_buf: Option<gpu.Buffer> = .None
+    pub small_list_buf: Option<gpu.Buffer> = .None
+    pub small_indirect_buf: Option<gpu.Buffer> = .None
+    pub pixel_lists_buf: Option<gpu.Buffer> = .None
+    pub mat_counts_buf: Option<gpu.Buffer> = .None
+    pub mat_indirect_buf: Option<gpu.Buffer> = .None
+    pub tlas_insts_buf: Option<gpu.Buffer> = .None
+    pub frame_buf: Option<gpu.Buffer> = .None
+    pub scene_table_buf: Option<gpu.Buffer> = .None
+    pub city_blas: Option<gpu.Blas> = .None
+    pub car_blas: Option<gpu.Blas> = .None
+    pub tlas: Option<gpu.Tlas> = .None
+}
+
+priv fn drop_opt_buf(move b: Option<gpu.Buffer>) needs { gpu.Gpu } {
+    if move b is .Some(x) { gpu.Gpu.destroy_buffer(move x) }
+}
+
+priv fn render_scene_builder_drop(move sb: RenderSceneBuilder) needs { gpu.Gpu } {
+    let RenderSceneBuilder {
+        verts_buf, prims_buf, blas_idx_buf, meshlets_buf, vis_buf, hiz_buf,
+        small_list_buf, small_indirect_buf, pixel_lists_buf, mat_counts_buf,
+        mat_indirect_buf, tlas_insts_buf, frame_buf, scene_table_buf,
+        city_blas, car_blas, tlas,
+    } = move sb
+    if move tlas is .Some(x) { gpu.Gpu.destroy_tlas(move x) }
+    if move car_blas is .Some(x) { gpu.Gpu.destroy_blas(move x) }
+    if move city_blas is .Some(x) { gpu.Gpu.destroy_blas(move x) }
+    drop_opt_buf(move scene_table_buf)
+    drop_opt_buf(move frame_buf)
+    drop_opt_buf(move tlas_insts_buf)
+    drop_opt_buf(move mat_indirect_buf)
+    drop_opt_buf(move mat_counts_buf)
+    drop_opt_buf(move pixel_lists_buf)
+    drop_opt_buf(move small_indirect_buf)
+    drop_opt_buf(move small_list_buf)
+    drop_opt_buf(move hiz_buf)
+    drop_opt_buf(move vis_buf)
+    drop_opt_buf(move meshlets_buf)
+    drop_opt_buf(move blas_idx_buf)
+    drop_opt_buf(move prims_buf)
+    drop_opt_buf(move verts_buf)
+}
+
+priv fn sb_set_buf(mut slot: Option<gpu.Buffer>, move b: gpu.Buffer) needs { gpu.Gpu } {
+    drop_opt_buf(std.mem.replace(mut slot, .Some(move b)))
+}
+
+priv fn sb_set_blas(mut slot: Option<gpu.Blas>, move b: gpu.Blas) needs { gpu.Gpu } {
+    if std.mem.replace(mut slot, .Some(move b)) is .Some(old) { gpu.Gpu.destroy_blas(move old) }
+}
+
+priv fn sb_set_tlas(mut slot: Option<gpu.Tlas>, move t: gpu.Tlas) needs { gpu.Gpu } {
+    if std.mem.replace(mut slot, .Some(move t)) is .Some(old) { gpu.Gpu.destroy_tlas(move old) }
+}
+
+priv fn opt_buf_addr(b: Option<gpu.Buffer>) -> u64 {
+    match b { .Some(x) => x.device_addr(), .None => 0u64 }
+}
+
+priv fn render_scene_builder_finish(move sb: RenderSceneBuilder) -> RenderScene needs { gpu.Gpu } fails { gpu.Error } {
+    let RenderSceneBuilder {
+        verts_buf, prims_buf, blas_idx_buf, meshlets_buf, vis_buf, hiz_buf,
+        small_list_buf, small_indirect_buf, pixel_lists_buf, mat_counts_buf,
+        mat_indirect_buf, tlas_insts_buf, frame_buf, scene_table_buf,
+        city_blas, car_blas, tlas,
+    } = move sb
+    match (
+        move verts_buf, move prims_buf, move blas_idx_buf, move meshlets_buf,
+        move vis_buf, move hiz_buf, move small_list_buf, move small_indirect_buf,
+    ) {
+        (.Some(vb), .Some(pb), .Some(bib), .Some(mb), .Some(visb), .Some(hb), .Some(slb), .Some(sib)) => {
+            match (
+                move pixel_lists_buf, move mat_counts_buf, move mat_indirect_buf,
+                move tlas_insts_buf, move frame_buf, move scene_table_buf,
+                move city_blas, move car_blas, move tlas,
+            ) {
+                (.Some(plb), .Some(mcb), .Some(mib), .Some(tib), .Some(fb), .Some(stb), .Some(cb), .Some(carb), .Some(tl)) => {
+                    RenderScene {
+                        verts_buf: vb, prims_buf: pb, blas_idx_buf: bib, meshlets_buf: mb,
+                        vis_buf: visb, hiz_buf: hb, small_list_buf: slb, small_indirect_buf: sib,
+                        pixel_lists_buf: plb, mat_counts_buf: mcb, mat_indirect_buf: mib,
+                        tlas_insts_buf: tib, frame_buf: fb, scene_table_buf: stb,
+                        city_blas: cb, car_blas: carb, tlas: tl,
+                    }
+                }
+                (plb, mcb, mib, tib, fb, stb, cb, carb, tl) => {
+                    if move tl is .Some(x) { gpu.Gpu.destroy_tlas(move x) }
+                    if move carb is .Some(x) { gpu.Gpu.destroy_blas(move x) }
+                    if move cb is .Some(x) { gpu.Gpu.destroy_blas(move x) }
+                    drop_opt_buf(move stb); drop_opt_buf(move fb); drop_opt_buf(move tib)
+                    drop_opt_buf(move mib); drop_opt_buf(move mcb); drop_opt_buf(move plb)
+                    gpu.Gpu.destroy_buffer(move sib); gpu.Gpu.destroy_buffer(move slb)
+                    gpu.Gpu.destroy_buffer(move hb); gpu.Gpu.destroy_buffer(move visb)
+                    gpu.Gpu.destroy_buffer(move mb); gpu.Gpu.destroy_buffer(move bib)
+                    gpu.Gpu.destroy_buffer(move pb); gpu.Gpu.destroy_buffer(move vb)
+                    fail .InvalidHandle
+                }
+            }
+        }
+        (vb, pb, bib, mb, visb, hb, slb, sib) => {
+            if move tlas is .Some(x) { gpu.Gpu.destroy_tlas(move x) }
+            if move car_blas is .Some(x) { gpu.Gpu.destroy_blas(move x) }
+            if move city_blas is .Some(x) { gpu.Gpu.destroy_blas(move x) }
+            drop_opt_buf(move scene_table_buf); drop_opt_buf(move frame_buf); drop_opt_buf(move tlas_insts_buf)
+            drop_opt_buf(move mat_indirect_buf); drop_opt_buf(move mat_counts_buf); drop_opt_buf(move pixel_lists_buf)
+            drop_opt_buf(move sib); drop_opt_buf(move slb); drop_opt_buf(move hb); drop_opt_buf(move visb)
+            drop_opt_buf(move mb); drop_opt_buf(move bib); drop_opt_buf(move pb); drop_opt_buf(move vb)
+            fail .InvalidHandle
+        }
+    }
+}
+
+priv fn render_scene_populate(
+    mut sb: RenderSceneBuilder,
+    arena: SimArena,
+    hot_gen: gpu.vulkan.HotComputePipeline,
+    seed: u32,
+) needs { gpu.Gpu } fails { gpu.Error } {
+    let dev_st = gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_DEVICE_ADDR | gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC)
+    let accel_st = gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_DEVICE_ADDR | gpu.BUF_ACCEL_INPUT | gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC)
+    let ind_st = gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_DEVICE_ADDR | gpu.BUF_INDIRECT | gpu.BUF_COPY_DST)
+    let read_st = gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_DEVICE_ADDR | gpu.BUF_MAP_READ | gpu.BUF_MAP_WRITE | gpu.BUF_COPY_SRC | gpu.BUF_COPY_DST)
+
+    sb_set_buf(mut sb.verts_buf, gpu.Gpu.create_buffer(gpu.BufferDesc { size: TOTAL_VERT_COUNT.to_u64() * 24u64, usage: accel_st, memory: .DeviceLocal })?)
+    sb_set_buf(mut sb.prims_buf, gpu.Gpu.create_buffer(gpu.BufferDesc { size: TOTAL_TRI_COUNT.to_u64() * 4u64, usage: dev_st, memory: .DeviceLocal })?)
+    sb_set_buf(mut sb.blas_idx_buf, gpu.Gpu.create_buffer(gpu.BufferDesc { size: TOTAL_TRI_COUNT.to_u64() * 12u64, usage: accel_st, memory: .DeviceLocal })?)
+    sb_set_buf(mut sb.meshlets_buf, gpu.Gpu.create_buffer(gpu.BufferDesc { size: TOTAL_MESHLETS.to_u64() * 64u64, usage: dev_st, memory: .DeviceLocal })?)
+    sb_set_buf(mut sb.vis_buf, gpu.Gpu.create_buffer(gpu.BufferDesc { size: MAX_PIXELS.to_u64() * 8u64, usage: dev_st, memory: .DeviceLocal })?)
+    sb_set_buf(mut sb.hiz_buf, gpu.Gpu.create_buffer(gpu.BufferDesc { size: HIZ_TOTAL_FLOATS.to_u64() * 4u64, usage: dev_st, memory: .DeviceLocal })?)
+    sb_set_buf(mut sb.small_list_buf, gpu.Gpu.create_buffer(gpu.BufferDesc { size: TOTAL_MESHLETS.to_u64() * 4u64, usage: dev_st, memory: .DeviceLocal })?)
+    sb_set_buf(mut sb.small_indirect_buf, gpu.Gpu.create_buffer(gpu.BufferDesc { size: 16u64, usage: ind_st, memory: .DeviceLocal })?)
+    sb_set_buf(mut sb.pixel_lists_buf, gpu.Gpu.create_buffer(gpu.BufferDesc { size: NUM_BUCKETS.to_u64() * MAX_PIXELS.to_u64() * 4u64, usage: dev_st, memory: .DeviceLocal })?)
+    sb_set_buf(mut sb.mat_counts_buf, gpu.Gpu.create_buffer(gpu.BufferDesc { size: 16u64, usage: read_st, memory: .HostReadback })?)
+    sb_set_buf(mut sb.mat_indirect_buf, gpu.Gpu.create_buffer(gpu.BufferDesc { size: 48u64, usage: ind_st, memory: .DeviceLocal })?)
+    sb_set_buf(mut sb.tlas_insts_buf, gpu.Gpu.create_buffer(gpu.BufferDesc { size: TLAS_INSTANCES.to_u64() * 64u64, usage: accel_st, memory: .DeviceLocal })?)
+
+    let frame_tmp = gpu.Gpu.create_buffer(gpu.BufferDesc { size: 512u64, usage: read_st, memory: .HostUpload })?
+    let fzeros: [u8; 512] = [0u8; 512]
+    match try gpu.Gpu.write_buffer(mut frame_tmp, 0u64, fzeros) {
+        .Ok(()) => ()
+        .Err(e) => { gpu.Gpu.destroy_buffer(move frame_tmp); fail e }
+    }
+    sb_set_buf(mut sb.frame_buf, move frame_tmp)
+
+    let verts_addr = opt_buf_addr(sb.verts_buf)
+    let prims_addr = opt_buf_addr(sb.prims_buf)
+    let blas_idx_addr = opt_buf_addr(sb.blas_idx_buf)
+    let meshlets_addr = opt_buf_addr(sb.meshlets_buf)
+
+    // 1. Run GPU `@compute` procedural 1 km^2 city + vehicle meshlet generator ONCE!
+    let gpush: [u8; 80] = [0u8; 80]
+    encode_gen_push(verts_addr, prims_addr, blas_idx_addr, meshlets_addr, seed, mut gpush)
+    let enc = gpu.Gpu.begin_encoder(.Graphics)?
+    let gpass = gpu.Gpu.begin_compute(move enc, gpu.ComputePassDesc {})?
+    let gok: Result<(), gpu.Error> = try {
+        hot_gen.bind(mut gpass)?
+        gpu.Gpu.push_compute_constants(mut gpass, gpush)?
+        gpu.Gpu.dispatch(mut gpass, 2u32, 1u32, 1u32)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    let enc2 = gpu.Gpu.end_compute(move gpass)?
+    match gok {
+        .Ok(()) => ()
+        .Err(e) => { gpu.Gpu.discard_encoder(move enc2); fail e }
+    }
+    let gcmd = gpu.Gpu.finish(move enc2)?
+    let gfence = gpu.Gpu.submit(move gcmd, [])?
+    gpu.Gpu.wait_fence(gfence)?
+
+    // 2. Build static city BLAS + shared vehicle template BLAS directly from GPU-generated VRAM buffers!
+    let city_b = gpu.Gpu.build_blas(gpu.BlasTriangleDesc {
+        vertex_addr: verts_addr
+        vertex_count: CITY_VERT_COUNT
+        vertex_stride: 24u32
+        index_addr: blas_idx_addr
+        index_count: CITY_TRI_COUNT * 3u32
+        opaque: true
+        allow_update: false
+    })?
+    let city_blas_addr = city_b.device_addr()
+    sb_set_blas(mut sb.city_blas, move city_b)
+
+    let car_b = gpu.Gpu.build_blas(gpu.BlasTriangleDesc {
+        vertex_addr: verts_addr + CAR_VERT_BASE.to_u64() * 24u64
+        vertex_count: CAR_VERT_COUNT
+        vertex_stride: 24u32
+        index_addr: blas_idx_addr + CAR_TRI_BASE.to_u64() * 12u64
+        index_count: CAR_TRI_COUNT * 3u32
+        opaque: true
+        allow_update: false
+    })?
+    let car_blas_addr = car_b.device_addr()
+    sb_set_blas(mut sb.car_blas, move car_b)
+
+    // 3. Build initial updatable 101-instance TLAS (`1` static city + `100` dynamic vehicles)
+    let init_insts: Vec<gpu.TlasInstance> = Vec.with_capacity<gpu.TlasInstance>(TLAS_INSTANCES.to_u64())
+    init_insts.push(gpu.TlasInstance { blas_addr: city_blas_addr, custom_index: 0u32 })
+    for k in 0u32..VEHICLES_PER_WORLD {
+        init_insts.push(gpu.TlasInstance { blas_addr: car_blas_addr, custom_index: 1u32 + k })
+    }
+    sb_set_tlas(mut sb.tlas, gpu.Gpu.build_tlas(init_insts.view_of(), true)?)
+
+    // 4. Upload 224-byte `SceneTable` buffer directory once
+    let st: [u8; 224] = [0u8; 224]
+    encode_desc(mut st, 0u64, verts_addr, TOTAL_VERT_COUNT)
+    encode_desc(mut st, 16u64, prims_addr, TOTAL_TRI_COUNT)
+    encode_desc(mut st, 32u64, meshlets_addr, TOTAL_MESHLETS)
+    encode_desc(mut st, 48u64, arena.vehicles_buf.device_addr(), arena.max_worlds * VEHICLES_PER_WORLD)
+    encode_desc(mut st, 64u64, opt_buf_addr(sb.vis_buf), MAX_PIXELS)
+    encode_desc(mut st, 80u64, opt_buf_addr(sb.hiz_buf), HIZ_TOTAL_FLOATS)
+    encode_desc(mut st, 96u64, opt_buf_addr(sb.small_list_buf), TOTAL_MESHLETS)
+    encode_desc(mut st, 112u64, opt_buf_addr(sb.small_indirect_buf), 3u32)
+    encode_desc(mut st, 128u64, opt_buf_addr(sb.pixel_lists_buf), NUM_BUCKETS * MAX_PIXELS)
+    encode_desc(mut st, 144u64, opt_buf_addr(sb.mat_counts_buf), NUM_BUCKETS)
+    encode_desc(mut st, 160u64, opt_buf_addr(sb.mat_indirect_buf), NUM_BUCKETS * 3u32)
+    encode_desc(mut st, 176u64, arena.stats_u32_buf.device_addr(), STATS_U32_COUNT)
+    encode_desc(mut st, 192u64, opt_buf_addr(sb.tlas_insts_buf), TLAS_INSTANCES)
+    store_u64_le(mut st, 208u64, city_blas_addr)
+    store_u64_le(mut st, 216u64, car_blas_addr)
+
+    let st_buf = gpu.Gpu.create_buffer(gpu.BufferDesc { size: 224u64, usage: read_st, memory: .HostUpload })?
+    match try gpu.Gpu.write_buffer(mut st_buf, 0u64, st) {
+        .Ok(()) => ()
+        .Err(e) => { gpu.Gpu.destroy_buffer(move st_buf); fail e }
+    }
+    sb_set_buf(mut sb.scene_table_buf, move st_buf)
+}
+
+priv fn render_scene_create(
+    arena: SimArena,
+    hot_gen: gpu.vulkan.HotComputePipeline,
+    seed: u32,
+) -> RenderScene needs { gpu.Gpu } fails { gpu.Error } {
+    let sb = RenderSceneBuilder {}
+    match try render_scene_populate(mut sb, arena, hot_gen, seed) {
+        .Ok(()) => render_scene_builder_finish(move sb)?
+        .Err(e) => { render_scene_builder_drop(move sb); fail e }
+    }
+}
+
+priv linear struct RenderPipelines {
+    pub hiz_clear: gpu.vulkan.HotComputePipeline
+    pub hiz_down: gpu.vulkan.HotComputePipeline
+    pub update_tlas: gpu.vulkan.HotComputePipeline
+    pub vis_mesh: gpu.vulkan.HotMeshPipeline
+    pub raster_small: gpu.vulkan.HotComputePipeline
+    pub classify: gpu.vulkan.HotComputePipeline
+    pub finalize_indirect: gpu.vulkan.HotComputePipeline
+    pub mat_asphalt: gpu.vulkan.HotComputePipeline
+    pub mat_car_paint: gpu.vulkan.HotComputePipeline
+    pub mat_building: gpu.vulkan.HotComputePipeline
+    pub mat_sky_post: gpu.vulkan.HotComputePipeline
+}
+
+priv fn render_pipelines_destroy(move p: RenderPipelines) needs { gpu.Gpu } {
+    let RenderPipelines {
+        hiz_clear, hiz_down, update_tlas, vis_mesh, raster_small,
+        classify, finalize_indirect, mat_asphalt, mat_car_paint, mat_building, mat_sky_post,
+    } = move p
+    gpu.vulkan.HotComputePipeline.destroy(move mat_sky_post)
+    gpu.vulkan.HotComputePipeline.destroy(move mat_building)
+    gpu.vulkan.HotComputePipeline.destroy(move mat_car_paint)
+    gpu.vulkan.HotComputePipeline.destroy(move mat_asphalt)
+    gpu.vulkan.HotComputePipeline.destroy(move finalize_indirect)
+    gpu.vulkan.HotComputePipeline.destroy(move classify)
+    gpu.vulkan.HotComputePipeline.destroy(move raster_small)
+    gpu.vulkan.HotMeshPipeline.destroy(move vis_mesh)
+    gpu.vulkan.HotComputePipeline.destroy(move update_tlas)
+    gpu.vulkan.HotComputePipeline.destroy(move hiz_down)
+    gpu.vulkan.HotComputePipeline.destroy(move hiz_clear)
+}
+
+priv fn render_pipelines_collect_retired(mut p: RenderPipelines) needs { gpu.Gpu } {
+    let _ = p.hiz_clear.collect_retired()
+    let _ = p.hiz_down.collect_retired()
+    let _ = p.update_tlas.collect_retired()
+    let _ = p.vis_mesh.collect_retired()
+    let _ = p.raster_small.collect_retired()
+    let _ = p.classify.collect_retired()
+    let _ = p.finalize_indirect.collect_retired()
+    let _ = p.mat_asphalt.collect_retired()
+    let _ = p.mat_car_paint.collect_retired()
+    let _ = p.mat_building.collect_retired()
+    let _ = p.mat_sky_post.collect_retired()
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Steady-State GPU Dispatch & 1440p Render Frame Helpers
+// ---------------------------------------------------------------------------
+
+@inline @budget(max_heap_allocs: 0)
+priv fn div_ceil_u32(a: u32, b: u32) -> u32 {
+    (a + b - 1u32) / b
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn max_u32(a: u32, b: u32) -> u32 {
+    if a > b { a } else { b }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn submit_init_worlds(
+    hot_init: gpu.vulkan.HotComputePipeline,
+    arena: SimArena,
+    worlds: u32,
+    seed: u32,
+) -> gpu.Fence needs { gpu.Gpu } fails { gpu.Error } {
+    let push: [u8; 64] = [0u8; 64]
+    encode_sim_push(
+        arena.vehicles_buf.device_addr(), arena.max_worlds * VEHICLES_PER_WORLD,
+        arena.stats_u32_buf.device_addr(), worlds, 0.0166667f32, 0u32, seed, 0u32,
+        mut push,
+    )
+    let enc = gpu.Gpu.begin_encoder(.Graphics)?
+    let pass = gpu.Gpu.begin_compute(move enc, gpu.ComputePassDesc {})?
+    let ok: Result<(), gpu.Error> = try {
+        hot_init.bind(mut pass)?
+        gpu.Gpu.push_compute_constants(mut pass, push)?
+        gpu.Gpu.dispatch(mut pass, worlds, 1u32, 1u32)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    let enc2 = gpu.Gpu.end_compute(move pass)?
+    match ok {
+        .Ok(()) => ()
+        .Err(e) => { gpu.Gpu.discard_encoder(move enc2); fail e }
+    }
+    let cmd = gpu.Gpu.finish(move enc2)?
+    gpu.Gpu.submit(move cmd, [])?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn submit_step_worlds(
+    hot_tick: gpu.vulkan.HotComputePipeline,
+    arena: SimArena,
+    worlds: u32,
+    steps: u32,
+    dt: f32,
+    input_bits: u32,
+    seed: u32,
+    base_tick: u32,
+) -> gpu.Fence needs { gpu.Gpu } fails { gpu.Error } {
+    let enc_cur = gpu.Gpu.begin_encoder(.Graphics)?
+    let push: [u8; 64] = [0u8; 64]
+    let t: u32 = 0u32
+    while t < steps {
+        encode_sim_push(
+            arena.vehicles_buf.device_addr(), arena.max_worlds * VEHICLES_PER_WORLD,
+            arena.stats_u32_buf.device_addr(), worlds, dt, input_bits, seed, base_tick + t,
+            mut push,
+        )
+        let p_tick = gpu.Gpu.begin_compute(move enc_cur, gpu.ComputePassDesc {})?
+        let tok: Result<(), gpu.Error> = try {
+            hot_tick.bind(mut p_tick)?
+            gpu.Gpu.push_compute_constants(mut p_tick, push)?
+            gpu.Gpu.dispatch(mut p_tick, worlds, 1u32, 1u32)?
+            .Ok(())
+        } catch { e => .Err(e) }
+        enc_cur = gpu.Gpu.end_compute(move p_tick)?
+        match tok {
+            .Ok(()) => ()
+            .Err(e) => { gpu.Gpu.discard_encoder(move enc_cur); fail e }
+        }
+        t += 1u32
+    }
+    let cmd = gpu.Gpu.finish(move enc_cur)?
+    gpu.Gpu.submit(move cmd, [])?
+}
+
+/// Zero-alloc single-submission full Rung 2 render frame (optional sim tick + Hi-Z pyramid +
+/// VRAM TLAS refit + `@task`/`@mesh`/`@fragment` 64-bit Visibility Buffer + indirect sub-pixel
+/// compute rasterizer + tile classifier + 4 indirect per-material RT shading compute passes).
+@budget(max_heap_allocs: 0)
+priv fn submit_render_frame(
+    hot_tick: gpu.vulkan.HotComputePipeline,
+    pipes: RenderPipelines,
+    arena: SimArena,
+    mut scene: RenderScene,
+    color_tex: gpu.Texture,
+    depth_tex: gpu.Texture,
+    width: u32,
+    height: u32,
+    world_id: u32,
+    do_tick: bool,
+    dt: f32,
+    input_bits: u32,
+    seed: u32,
+    tick_idx: u32,
+    frame_idx: u32,
+    orbit_yaw: f32,
+    orbit_pitch: f32,
+    cam_dist: f32,
+    sim_time: f32,
+    night_mode: f32,
+    hiz_valid: u32,
+    cam_mode: u32,
+) -> gpu.Fence needs { gpu.Gpu, gpu.vulkan.Control } fails { gpu.Error } {
+    let sc_addr = scene.scene_table_buf.device_addr()
+    let fr_addr = scene.frame_buf.device_addr()
+    let out_slot = color_tex.storage_tex2d().slot
+    let tlas_slot = scene.tlas.id().slot
+
+    let enc = gpu.Gpu.begin_encoder(.Graphics)?
+
+    // Optional physics tick for world 0 in the same command buffer
+    if do_tick {
+        let spush: [u8; 64] = [0u8; 64]
+        encode_sim_push(
+            arena.vehicles_buf.device_addr(), arena.max_worlds * VEHICLES_PER_WORLD,
+            arena.stats_u32_buf.device_addr(), 1u32, dt, input_bits, seed, tick_idx,
+            mut spush,
+        )
+        let pt = gpu.Gpu.begin_compute(move enc, gpu.ComputePassDesc {})?
+        let ok: Result<(), gpu.Error> = try {
+            hot_tick.bind(mut pt)?
+            gpu.Gpu.push_compute_constants(mut pt, spush)?
+            gpu.Gpu.dispatch(mut pt, 1u32, 1u32, 1u32)?
+            .Ok(())
+        } catch { e => .Err(e) }
+        enc = gpu.Gpu.end_compute(move pt)?
+        match ok { .Ok(()) => (), .Err(e) => { gpu.Gpu.discard_encoder(move enc); fail e } }
+    }
+
+    // 1. Hi-Z mip 0 reduction + vis_buf clear + indirect/counter reset
+    let hw0 = div_ceil_u32(width, 4u32)
+    let hh0 = div_ceil_u32(height, 4u32)
+    let hpush: [u8; 48] = [0u8; 48]
+    encode_hiz_push(sc_addr, width, height, 0u32, HIZ_OFF0, hiz_valid, 0u32, hw0, hh0, mut hpush)
+    let ph0 = gpu.Gpu.begin_compute(move enc, gpu.ComputePassDesc {})?
+    let ok_h0: Result<(), gpu.Error> = try {
+        pipes.hiz_clear.bind(mut ph0)?
+        gpu.Gpu.push_compute_constants(mut ph0, hpush)?
+        gpu.Gpu.dispatch(mut ph0, div_ceil_u32(hw0, 8u32), div_ceil_u32(hh0, 8u32), 1u32)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    enc = gpu.Gpu.end_compute(move ph0)?
+    match ok_h0 { .Ok(()) => (), .Err(e) => { gpu.Gpu.discard_encoder(move enc); fail e } }
+
+    // 1b. Hi-Z downsample mips 1..5 (only needed when previous frame Hi-Z is valid!)
+    if hiz_valid != 0u32 {
+        let offs: [u32; 6] = [HIZ_OFF0, HIZ_OFF1, HIZ_OFF2, HIZ_OFF3, HIZ_OFF4, HIZ_OFF5]
+        let sw = hw0
+        let sh = hh0
+        let m: u64 = 1u64
+        while m < 6u64 {
+            let dw = max_u32(1u32, sw >> 1u32)
+            let dh = max_u32(1u32, sh >> 1u32)
+            encode_hiz_push(sc_addr, width, height, offs[m - 1u64], offs[m], sw, sh, dw, dh, mut hpush)
+            let pm = gpu.Gpu.begin_compute(move enc, gpu.ComputePassDesc {})?
+            let ok_m: Result<(), gpu.Error> = try {
+                pipes.hiz_down.bind(mut pm)?
+                gpu.Gpu.push_compute_constants(mut pm, hpush)?
+                gpu.Gpu.dispatch(mut pm, div_ceil_u32(dw, 8u32), div_ceil_u32(dh, 8u32), 1u32)?
+                .Ok(())
+            } catch { e => .Err(e) }
+            enc = gpu.Gpu.end_compute(move pm)?
+            match ok_m { .Ok(()) => (), .Err(e) => { gpu.Gpu.discard_encoder(move enc); fail e } }
+            sw = dw
+            sh = dh
+            m += 1u64
+        }
+    }
+
+    // 2. GPU TLAS instance matrix writer + FrameUniforms + encoder-recorded zero-alloc TLAS refit!
+    let upush: [u8; 80] = [0u8; 80]
+    encode_update_push(
+        sc_addr, fr_addr, world_id, width, height, frame_idx,
+        orbit_yaw, orbit_pitch, cam_dist, sim_time, night_mode, hiz_valid, cam_mode,
+        mut upush,
+    )
+    let pu = gpu.Gpu.begin_compute(move enc, gpu.ComputePassDesc {})?
+    let ok_u: Result<(), gpu.Error> = try {
+        pipes.update_tlas.bind(mut pu)?
+        gpu.Gpu.push_compute_constants(mut pu, upush)?
+        gpu.Gpu.dispatch(mut pu, 2u32, 1u32, 1u32)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    enc = gpu.Gpu.end_compute(move pu)?
+    match ok_u { .Ok(()) => (), .Err(e) => { gpu.Gpu.discard_encoder(move enc); fail e } }
+
+    let refit_ok: Result<(), gpu.Error> = try {
+        gpu.vulkan.Control.cmd_refit_tlas(mut enc, mut scene.tlas, scene.tlas_insts_buf, 0u64, TLAS_INSTANCES)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    match refit_ok { .Ok(()) => (), .Err(e) => { gpu.Gpu.discard_encoder(move enc); fail e } }
+
+    // 3. `@task`/`@mesh`/`@fragment` Visibility Buffer pass (reverse-Z Early-Z + `atomic_max_u64`)
+    let vpush: [u8; 48] = [0u8; 48]
+    encode_vis_push(sc_addr, fr_addr, width, height, world_id, 0u32, mut vpush)
+    let rpass = gpu.Gpu.begin_render_depth(move enc, color_tex, depth_tex, gpu.RenderPassDesc {
+        load: .DontCare
+        store: .DontCare
+        depth_load: .Clear
+        depth_store: .DontCare
+        depth_clear: 0.0f32
+    })?
+    let ok_r: Result<(), gpu.Error> = try {
+        pipes.vis_mesh.bind(mut rpass)?
+        gpu.Gpu.push_render_constants(mut rpass, vpush)?
+        gpu.vulkan.Control.draw_mesh_tasks(mut rpass, TASK_GROUPS, 1u32, 1u32)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    enc = gpu.Gpu.end_render(move rpass)?
+    match ok_r { .Ok(()) => (), .Err(e) => { gpu.Gpu.discard_encoder(move enc); fail e } }
+
+    // 4. Dedicated `@compute` 64-bit atomic sub-pixel software rasterizer (`dispatch_indirect`)
+    let ps = gpu.Gpu.begin_compute(move enc, gpu.ComputePassDesc {})?
+    let ok_s: Result<(), gpu.Error> = try {
+        pipes.raster_small.bind(mut ps)?
+        gpu.Gpu.push_compute_constants(mut ps, vpush)?
+        gpu.Gpu.dispatch_indirect(mut ps, scene.small_indirect_buf, 0u64)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    enc = gpu.Gpu.end_compute(move ps)?
+    match ok_s { .Ok(()) => (), .Err(e) => { gpu.Gpu.discard_encoder(move enc); fail e } }
+
+    // 5. Material tile classifier + indirect dispatch arg finalizer
+    let pc = gpu.Gpu.begin_compute(move enc, gpu.ComputePassDesc {})?
+    let ok_c: Result<(), gpu.Error> = try {
+        pipes.classify.bind(mut pc)?
+        gpu.Gpu.push_compute_constants(mut pc, vpush)?
+        gpu.Gpu.dispatch(mut pc, div_ceil_u32(width, 8u32), div_ceil_u32(height, 8u32), 1u32)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    enc = gpu.Gpu.end_compute(move pc)?
+    match ok_c { .Ok(()) => (), .Err(e) => { gpu.Gpu.discard_encoder(move enc); fail e } }
+
+    let pf = gpu.Gpu.begin_compute(move enc, gpu.ComputePassDesc {})?
+    let ok_f: Result<(), gpu.Error> = try {
+        pipes.finalize_indirect.bind(mut pf)?
+        gpu.Gpu.push_compute_constants(mut pf, vpush)?
+        gpu.Gpu.dispatch(mut pf, 1u32, 1u32, 1u32)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    enc = gpu.Gpu.end_compute(move pf)?
+    match ok_f { .Ok(()) => (), .Err(e) => { gpu.Gpu.discard_encoder(move enc); fail e } }
+
+    // 6. 4 Independent Per-Material RT Compute Shaders via `dispatch_indirect` (one compute pass!)
+    let shpush: [u8; 48] = [0u8; 48]
+    let psh = gpu.Gpu.begin_compute(move enc, gpu.ComputePassDesc {})?
+    let ok_sh: Result<(), gpu.Error> = try {
+        encode_shade_push(sc_addr, fr_addr, out_slot, tlas_slot, 0u32, world_id, mut shpush)
+        pipes.mat_asphalt.bind(mut psh)?
+        gpu.Gpu.push_compute_constants(mut psh, shpush)?
+        gpu.Gpu.dispatch_indirect(mut psh, scene.mat_indirect_buf, 0u64)?
+
+        encode_shade_push(sc_addr, fr_addr, out_slot, tlas_slot, 1u32, world_id, mut shpush)
+        pipes.mat_car_paint.bind(mut psh)?
+        gpu.Gpu.push_compute_constants(mut psh, shpush)?
+        gpu.Gpu.dispatch_indirect(mut psh, scene.mat_indirect_buf, 12u64)?
+
+        encode_shade_push(sc_addr, fr_addr, out_slot, tlas_slot, 2u32, world_id, mut shpush)
+        pipes.mat_building.bind(mut psh)?
+        gpu.Gpu.push_compute_constants(mut psh, shpush)?
+        gpu.Gpu.dispatch_indirect(mut psh, scene.mat_indirect_buf, 24u64)?
+
+        encode_shade_push(sc_addr, fr_addr, out_slot, tlas_slot, 3u32, world_id, mut shpush)
+        pipes.mat_sky_post.bind(mut psh)?
+        gpu.Gpu.push_compute_constants(mut psh, shpush)?
+        gpu.Gpu.dispatch_indirect(mut psh, scene.mat_indirect_buf, 36u64)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    enc = gpu.Gpu.end_compute(move psh)?
+    match ok_sh { .Ok(()) => (), .Err(e) => { gpu.Gpu.discard_encoder(move enc); fail e } }
+
+    let cmd = gpu.Gpu.finish(move enc)?
+    gpu.Gpu.submit(move cmd, [])?
+}
+
+// ---------------------------------------------------------------------------
+// Per-Pass Hardware Timestamp Profiler (exact GPU us per stage + 1440p frame ms)
+// ---------------------------------------------------------------------------
+
+priv struct ProfileReceipt {
+    pub width: u32
+    pub height: u32
+    pub frames_avg: u32
+    pub total_frame_us: u64
+    pub gpu_sum_us: u64
+    pub hiz_us: u64
+    pub tlas_update_us: u64
+    pub tlas_refit_us: u64
+    pub visbuf_mesh_us: u64
+    pub visbuf_small_us: u64
+    pub classify_us: u64
+    pub shade_asphalt_us: u64
+    pub shade_car_us: u64
+    pub shade_building_us: u64
+    pub shade_sky_us: u64
+    pub cull_drawn: u32
+    pub cull_small: u32
+    pub cull_frustum: u32
+    pub cull_hiz: u32
+    pub px_asphalt: u32
+    pub px_car: u32
+    pub px_building: u32
+    pub px_sky: u32
+    pub vram_live_mb: u64
+    pub vram_peak_mb: u64
+    pub gpu_faults: u32
+    pub val_errors: u64
+}
+
+priv fn submit_and_time_compute(
+    pipe: gpu.vulkan.HotComputePipeline,
+    push: [u8],
+    gx: u32,
+    gy: u32,
+    gz: u32,
+) -> u64 needs { gpu.Gpu } fails { gpu.Error } {
+    let enc = gpu.Gpu.begin_encoder(.Graphics)?
+    let p = gpu.Gpu.begin_compute(move enc, gpu.ComputePassDesc {})?
+    let ok: Result<(), gpu.Error> = try {
+        pipe.bind(mut p)?
+        gpu.Gpu.push_compute_constants(mut p, push)?
+        gpu.Gpu.dispatch(mut p, gx, gy, gz)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    let enc2 = gpu.Gpu.end_compute(move p)?
+    match ok { .Ok(()) => (), .Err(e) => { gpu.Gpu.discard_encoder(move enc2); fail e } }
+    let cmd = gpu.Gpu.finish(move enc2)?
+    let f = gpu.Gpu.submit(move cmd, [])?
+    gpu.Gpu.wait_fence(f)?
+    gpu.Gpu.last_pass_stats().gpu_ns / 1000u64
+}
+
+priv fn submit_and_time_indirect(
+    pipe: gpu.vulkan.HotComputePipeline,
+    push: [u8],
+    ind_buf: gpu.Buffer,
+    ind_off: u64,
+) -> u64 needs { gpu.Gpu } fails { gpu.Error } {
+    let enc = gpu.Gpu.begin_encoder(.Graphics)?
+    let p = gpu.Gpu.begin_compute(move enc, gpu.ComputePassDesc {})?
+    let ok: Result<(), gpu.Error> = try {
+        pipe.bind(mut p)?
+        gpu.Gpu.push_compute_constants(mut p, push)?
+        gpu.Gpu.dispatch_indirect(mut p, ind_buf, ind_off)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    let enc2 = gpu.Gpu.end_compute(move p)?
+    match ok { .Ok(()) => (), .Err(e) => { gpu.Gpu.discard_encoder(move enc2); fail e } }
+    let cmd = gpu.Gpu.finish(move enc2)?
+    let f = gpu.Gpu.submit(move cmd, [])?
+    gpu.Gpu.wait_fence(f)?
+    gpu.Gpu.last_pass_stats().gpu_ns / 1000u64
+}
+
+priv fn run_profile_passes(
+    hot_tick: gpu.vulkan.HotComputePipeline,
+    pipes: RenderPipelines,
+    arena: SimArena,
+    mut scene: RenderScene,
+    color_tex: gpu.Texture,
+    depth_tex: gpu.Texture,
+    width: u32,
+    height: u32,
+    world_id: u32,
+    night_mode: f32,
+    cam_mode: u32,
+    avg_frames: u32,
+) -> ProfileReceipt needs { gpu.Gpu, gpu.vulkan.Control, std.sys.Clock } fails { gpu.Error } {
+    gpu.vulkan.Control.reset_fault_buffer()?
+
+    // Warm up 3 frames so temporal Hi-Z pyramid and GPU clocks are steady-state
+    for w in 0u32..3u32 {
+        let f = submit_render_frame(
+            hot_tick, pipes, arena, mut scene, color_tex, depth_tex,
+            width, height, world_id, false, 0.0166667f32, IN_AUTOPILOT, 1u32, 0u32,
+            w, 0.0f32, 0.16f32, 8.6f32, 10.0f32, night_mode, if w == 0u32 { 0u32 } else { 1u32 }, cam_mode,
+        )?
+        gpu.Gpu.wait_fence(f)?
+    }
+
+    // Measure true single-submission steady-state 1440p frame time averaged over `avg_frames`
+    let n_frames = if avg_frames == 0u32 { 16u32 } else { avg_frames }
+    let t0 = std.sys.Clock.now()
+    for i in 0u32..n_frames {
+        let f = submit_render_frame(
+            hot_tick, pipes, arena, mut scene, color_tex, depth_tex,
+            width, height, world_id, false, 0.0166667f32, IN_AUTOPILOT, 1u32, 0u32,
+            3u32 + i, 0.0f32, 0.16f32, 8.6f32, 10.0f32, night_mode, 1u32, cam_mode,
+        )?
+        gpu.Gpu.wait_fence(f)?
+    }
+    let t1 = std.sys.Clock.now()
+    let total_frame_us = ((t1 - t0) / 1000u64) / n_frames.to_u64()
+
+    // Measure individual GPU hardware timestamps per pass
+    let sc_addr = scene.scene_table_buf.device_addr()
+    let fr_addr = scene.frame_buf.device_addr()
+    let out_slot = color_tex.storage_tex2d().slot
+    let tlas_slot = scene.tlas.id().slot
+
+    let hw0 = div_ceil_u32(width, 4u32)
+    let hh0 = div_ceil_u32(height, 4u32)
+    let hpush: [u8; 48] = [0u8; 48]
+    encode_hiz_push(sc_addr, width, height, 0u32, HIZ_OFF0, 1u32, 0u32, hw0, hh0, mut hpush)
+    let hiz_us = submit_and_time_compute(pipes.hiz_clear, hpush, div_ceil_u32(hw0, 8u32), div_ceil_u32(hh0, 8u32), 1u32)?
+    let offs: [u32; 6] = [HIZ_OFF0, HIZ_OFF1, HIZ_OFF2, HIZ_OFF3, HIZ_OFF4, HIZ_OFF5]
+    let sw = hw0
+    let sh = hh0
+    for m in 1u64..6u64 {
+        let dw = max_u32(1u32, sw >> 1u32)
+        let dh = max_u32(1u32, sh >> 1u32)
+        encode_hiz_push(sc_addr, width, height, offs[m - 1u64], offs[m], sw, sh, dw, dh, mut hpush)
+        hiz_us += submit_and_time_compute(pipes.hiz_down, hpush, div_ceil_u32(dw, 8u32), div_ceil_u32(dh, 8u32), 1u32)?
+        sw = dw; sh = dh
+    }
+
+    let upush: [u8; 80] = [0u8; 80]
+    encode_update_push(sc_addr, fr_addr, world_id, width, height, 20u32, 0.0f32, 0.16f32, 8.6f32, 10.0f32, night_mode, 1u32, cam_mode, mut upush)
+    let tlas_update_us = submit_and_time_compute(pipes.update_tlas, upush, 2u32, 1u32, 1u32)?
+
+    let enc_rt = gpu.Gpu.begin_encoder(.Graphics)?
+    let rok_rt: Result<(), gpu.Error> = try {
+        gpu.vulkan.Control.cmd_refit_tlas(mut enc_rt, mut scene.tlas, scene.tlas_insts_buf, 0u64, TLAS_INSTANCES)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    match rok_rt { .Ok(()) => (), .Err(e) => { gpu.Gpu.discard_encoder(move enc_rt); fail e } }
+    let cmd_rt = gpu.Gpu.finish(move enc_rt)?
+    let f_rt = gpu.Gpu.submit(move cmd_rt, [])?
+    gpu.Gpu.wait_fence(f_rt)?
+    let tlas_refit_us = gpu.Gpu.last_pass_stats().gpu_ns / 1000u64
+
+    let vpush: [u8; 48] = [0u8; 48]
+    encode_vis_push(sc_addr, fr_addr, width, height, world_id, 0u32, mut vpush)
+    let enc_m = gpu.Gpu.begin_encoder(.Graphics)?
+    let rpass = gpu.Gpu.begin_render_depth(move enc_m, color_tex, depth_tex, gpu.RenderPassDesc {
+        load: .DontCare, store: .DontCare, depth_load: .Clear, depth_store: .DontCare, depth_clear: 0.0f32,
+    })?
+    let ok_m: Result<(), gpu.Error> = try {
+        pipes.vis_mesh.bind(mut rpass)?
+        gpu.Gpu.push_render_constants(mut rpass, vpush)?
+        gpu.vulkan.Control.draw_mesh_tasks(mut rpass, TASK_GROUPS, 1u32, 1u32)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    let enc_m2 = gpu.Gpu.end_render(move rpass)?
+    match ok_m { .Ok(()) => (), .Err(e) => { gpu.Gpu.discard_encoder(move enc_m2); fail e } }
+    let cmd_m = gpu.Gpu.finish(move enc_m2)?
+    let f_m = gpu.Gpu.submit(move cmd_m, [])?
+    gpu.Gpu.wait_fence(f_m)?
+    let visbuf_mesh_us = gpu.Gpu.last_pass_stats().gpu_ns / 1000u64
+
+    let visbuf_small_us = submit_and_time_indirect(pipes.raster_small, vpush, scene.small_indirect_buf, 0u64)?
+    let classify_us = submit_and_time_compute(pipes.classify, vpush, div_ceil_u32(width, 8u32), div_ceil_u32(height, 8u32), 1u32)?
+        + submit_and_time_compute(pipes.finalize_indirect, vpush, 1u32, 1u32, 1u32)?
+
+    let shpush: [u8; 48] = [0u8; 48]
+    encode_shade_push(sc_addr, fr_addr, out_slot, tlas_slot, 0u32, world_id, mut shpush)
+    let shade_asphalt_us = submit_and_time_indirect(pipes.mat_asphalt, shpush, scene.mat_indirect_buf, 0u64)?
+    encode_shade_push(sc_addr, fr_addr, out_slot, tlas_slot, 1u32, world_id, mut shpush)
+    let shade_car_us = submit_and_time_indirect(pipes.mat_car_paint, shpush, scene.mat_indirect_buf, 12u64)?
+    encode_shade_push(sc_addr, fr_addr, out_slot, tlas_slot, 2u32, world_id, mut shpush)
+    let shade_building_us = submit_and_time_indirect(pipes.mat_building, shpush, scene.mat_indirect_buf, 24u64)?
+    encode_shade_push(sc_addr, fr_addr, out_slot, tlas_slot, 3u32, world_id, mut shpush)
+    let shade_sky_us = submit_and_time_indirect(pipes.mat_sky_post, shpush, scene.mat_indirect_buf, 36u64)?
+
+    let st_raw: [u8; 256] = [0u8; 256]
+    let _ = gpu.Gpu.read_buffer(arena.stats_u32_buf, 0u64, mut st_raw)?
+    let mc_raw: [u8; 16] = [0u8; 16]
+    let _ = gpu.Gpu.read_buffer(scene.mat_counts_buf, 0u64, mut mc_raw)?
+    let vram = gpu.vulkan.Control.vram_stats()
+    let fhdr = gpu.vulkan.Control.read_fault_buffer()?
+
+    let gpu_sum_us = hiz_us + tlas_update_us + tlas_refit_us + visbuf_mesh_us + visbuf_small_us
+        + classify_us + shade_asphalt_us + shade_car_us + shade_building_us + shade_sky_us
+
+    ProfileReceipt {
+        width, height, frames_avg: n_frames, total_frame_us, gpu_sum_us,
+        hiz_us, tlas_update_us, tlas_refit_us, visbuf_mesh_us, visbuf_small_us, classify_us,
+        shade_asphalt_us, shade_car_us, shade_building_us, shade_sky_us,
+        cull_drawn: load_u32_le(st_raw, S_CULL_DRAWN * 4u64),
+        cull_small: load_u32_le(st_raw, S_CULL_SMALL * 4u64),
+        cull_frustum: load_u32_le(st_raw, S_CULL_FRUSTUM * 4u64),
+        cull_hiz: load_u32_le(st_raw, S_CULL_HIZ * 4u64),
+        px_asphalt: load_u32_le(mc_raw, 0u64),
+        px_car: load_u32_le(mc_raw, 4u64),
+        px_building: load_u32_le(mc_raw, 8u64),
+        px_sky: load_u32_le(mc_raw, 12u64),
+        vram_live_mb: vram.live_bytes / (1024u64 * 1024u64),
+        vram_peak_mb: vram.peak_bytes / (1024u64 * 1024u64),
+        gpu_faults: fhdr.total_faults,
+        val_errors: gpu.vulkan.Control.validation_errors(),
+    }
+}
+
+priv fn profile_to_json(r: ProfileReceipt) -> str {
+    let fps = if r.total_frame_us > 0u64 { 1_000_000u64 / r.total_frame_us } else { 0u64 }
+    let ok_s = if r.gpu_faults == 0u32 && r.val_errors == 0u64 { "true" } else { "false" }
+    "{\"schema_version\":1,\"cmd\":\"profile\",\"ok\":${ok_s},\"width\":${r.width},\"height\":${r.height},\"frames_avg\":${r.frames_avg},\"total_frame_us\":${r.total_frame_us},\"gpu_sum_us\":${r.gpu_sum_us},\"fps\":${fps},\"hiz_us\":${r.hiz_us},\"tlas_update_us\":${r.tlas_update_us},\"tlas_refit_us\":${r.tlas_refit_us},\"visbuf_mesh_us\":${r.visbuf_mesh_us},\"visbuf_small_us\":${r.visbuf_small_us},\"classify_us\":${r.classify_us},\"shade_asphalt_us\":${r.shade_asphalt_us},\"shade_car_us\":${r.shade_car_us},\"shade_building_us\":${r.shade_building_us},\"shade_sky_us\":${r.shade_sky_us},\"cull_drawn\":${r.cull_drawn},\"cull_small\":${r.cull_small},\"cull_frustum\":${r.cull_frustum},\"cull_hiz\":${r.cull_hiz},\"px_asphalt\":${r.px_asphalt},\"px_car\":${r.px_car},\"px_building\":${r.px_building},\"px_sky\":${r.px_sky},\"vram_live_mb\":${r.vram_live_mb},\"vram_peak_mb\":${r.vram_peak_mb},\"gpu_faults\":${r.gpu_faults},\"val_errors\":${r.val_errors}}"
+}
+
+// ---------------------------------------------------------------------------
+// Batched Multi-World 100-Vehicle Rollout + GPU Invariant Verifier
+// ---------------------------------------------------------------------------
+
+priv struct RolloutReceipt {
+    pub worlds: u32
+    pub ticks: u32
+    pub simulated_world_frames: u64
+    pub simulated_vehicle_steps: u64
+    pub total_us: u64
+    pub submit_wait_us: u64
+    pub worlds_ok: u32
+    pub total_dist_m: u32
+    pub total_crosses: u32
+    pub max_speed_x10: u32
+    pub moving_cars: u32
+    pub inv_fail_worlds: u32
+    pub inv_fail_mask: u32
+    pub first_fail_world: u32
+    pub gpu_faults: u32
+    pub fault_site: u32
+    pub fault_kind: u32
+    pub val_errors: u64
+}
+
+priv fn run_batched_rollout(
+    hot_init: gpu.vulkan.HotComputePipeline,
+    hot_tick: gpu.vulkan.HotComputePipeline,
+    hot_inv: gpu.vulkan.HotComputePipeline,
+    mut arena: SimArena,
+    worlds_req: u32,
+    ticks: u32,
+    seed: u32,
+) -> RolloutReceipt needs { gpu.Gpu, gpu.vulkan.Control, std.sys.Clock } fails { gpu.Error } {
+    let worlds = if worlds_req > arena.max_worlds { arena.max_worlds } else if worlds_req == 0u32 { 1u32 } else { worlds_req }
+    let t_start = std.sys.Clock.now()
+
+    zero_stats_buffer(mut arena)?
+    gpu.vulkan.Control.reset_fault_buffer()?
+
+    let init_push: [u8; 64] = [0u8; 64]
+    encode_sim_push(
+        arena.vehicles_buf.device_addr(), arena.max_worlds * VEHICLES_PER_WORLD,
+        arena.stats_u32_buf.device_addr(), worlds, 0.0166667f32, 0u32, seed, 0u32,
+        mut init_push,
+    )
+    let tick_push: [u8; 64] = [0u8; 64]
+    let inv_push: [u8; 64] = [0u8; 64]
+    encode_sim_push(
+        arena.vehicles_buf.device_addr(), arena.max_worlds * VEHICLES_PER_WORLD,
+        arena.stats_u32_buf.device_addr(), worlds, 0.0166667f32, IN_AUTOPILOT, seed, ticks,
+        mut inv_push,
+    )
+
+    let enc = gpu.Gpu.begin_encoder(.Graphics)?
+
+    let p_init = gpu.Gpu.begin_compute(move enc, gpu.ComputePassDesc {})?
+    let ok_i: Result<(), gpu.Error> = try {
+        hot_init.bind(mut p_init)?
+        gpu.Gpu.push_compute_constants(mut p_init, init_push)?
+        gpu.Gpu.dispatch(mut p_init, worlds, 1u32, 1u32)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    let enc_cur = gpu.Gpu.end_compute(move p_init)?
+    match ok_i { .Ok(()) => (), .Err(e) => { gpu.Gpu.discard_encoder(move enc_cur); fail e } }
+
+    let t: u32 = 0u32
+    while t < ticks {
+        encode_sim_push(
+            arena.vehicles_buf.device_addr(), arena.max_worlds * VEHICLES_PER_WORLD,
+            arena.stats_u32_buf.device_addr(), worlds, 0.0166667f32, IN_AUTOPILOT, seed, t,
+            mut tick_push,
+        )
+        let p_tick = gpu.Gpu.begin_compute(move enc_cur, gpu.ComputePassDesc {})?
+        let ok_t: Result<(), gpu.Error> = try {
+            hot_tick.bind(mut p_tick)?
+            gpu.Gpu.push_compute_constants(mut p_tick, tick_push)?
+            gpu.Gpu.dispatch(mut p_tick, worlds, 1u32, 1u32)?
+            .Ok(())
+        } catch { e => .Err(e) }
+        enc_cur = gpu.Gpu.end_compute(move p_tick)?
+        match ok_t { .Ok(()) => (), .Err(e) => { gpu.Gpu.discard_encoder(move enc_cur); fail e } }
+        t += 1u32
+    }
+
+    let p_inv = gpu.Gpu.begin_compute(move enc_cur, gpu.ComputePassDesc {})?
+    let ok_v: Result<(), gpu.Error> = try {
+        hot_inv.bind(mut p_inv)?
+        gpu.Gpu.push_compute_constants(mut p_inv, inv_push)?
+        gpu.Gpu.dispatch(mut p_inv, worlds, 1u32, 1u32)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    let enc_done = gpu.Gpu.end_compute(move p_inv)?
+    match ok_v { .Ok(()) => (), .Err(e) => { gpu.Gpu.discard_encoder(move enc_done); fail e } }
+
+    let cmd = gpu.Gpu.finish(move enc_done)?
+    let t_sub = std.sys.Clock.now()
+    let fence = gpu.Gpu.submit(move cmd, [])?
+    gpu.Gpu.wait_fence(fence)?
+    let t_end = std.sys.Clock.now()
+
+    let raw: [u8; 256] = [0u8; 256]
+    let _ = gpu.Gpu.read_buffer(arena.stats_u32_buf, 0u64, mut raw)?
+    let fhdr = gpu.vulkan.Control.read_fault_buffer()?
+
+    let wf = worlds.to_u64() * ticks.to_u64()
+    RolloutReceipt {
+        worlds, ticks,
+        simulated_world_frames: wf,
+        simulated_vehicle_steps: wf * VEHICLES_PER_WORLD.to_u64(),
+        total_us: (t_end - t_start) / 1000u64,
+        submit_wait_us: (t_end - t_sub) / 1000u64,
+        worlds_ok: load_u32_le(raw, S_WORLDS_OK * 4u64),
+        total_dist_m: load_u32_le(raw, S_TOTAL_DIST_M * 4u64),
+        total_crosses: load_u32_le(raw, S_TOTAL_CROSSES * 4u64),
+        max_speed_x10: load_u32_le(raw, S_MAX_SPEED_X10 * 4u64),
+        moving_cars: load_u32_le(raw, S_MOVING_CARS * 4u64),
+        inv_fail_worlds: load_u32_le(raw, S_FAIL_WORLDS * 4u64),
+        inv_fail_mask: load_u32_le(raw, S_FAIL_MASK_OR * 4u64),
+        first_fail_world: load_u32_le(raw, S_FIRST_FAIL_WORLD * 4u64),
+        gpu_faults: fhdr.total_faults,
+        fault_site: fhdr.primary.site_id,
+        fault_kind: fhdr.primary.fault_kind,
+        val_errors: gpu.vulkan.Control.validation_errors(),
+    }
+}
+
+priv fn rollout_to_json(r: RolloutReceipt) -> str {
+    let eff_world_fps = if r.total_us > 0u64 { (r.simulated_world_frames * 1_000_000u64) / r.total_us } else { 0u64 }
+    let eff_veh_fps = if r.total_us > 0u64 { (r.simulated_vehicle_steps * 1_000_000u64) / r.total_us } else { 0u64 }
+    let gpu_veh_fps = if r.submit_wait_us > 0u64 { (r.simulated_vehicle_steps * 1_000_000u64) / r.submit_wait_us } else { 0u64 }
+    let ok_s = if r.inv_fail_worlds == 0u32 && r.gpu_faults == 0u32 && r.val_errors == 0u64 { "true" } else { "false" }
+    "{\"schema_version\":1,\"cmd\":\"rollout\",\"ok\":${ok_s},\"worlds\":${r.worlds},\"vehicles_per_world\":${VEHICLES_PER_WORLD},\"ticks\":${r.ticks},\"simulated_world_frames\":${r.simulated_world_frames},\"simulated_vehicle_steps\":${r.simulated_vehicle_steps},\"total_us\":${r.total_us},\"gpu_wait_us\":${r.submit_wait_us},\"effective_world_fps\":${eff_world_fps},\"effective_vehicle_fps\":${eff_veh_fps},\"gpu_vehicle_fps\":${gpu_veh_fps},\"worlds_ok\":${r.worlds_ok},\"total_dist_m\":${r.total_dist_m},\"total_crosses\":${r.total_crosses},\"max_speed_x10\":${r.max_speed_x10},\"moving_cars\":${r.moving_cars},\"inv_fail_worlds\":${r.inv_fail_worlds},\"inv_fail_mask\":${r.inv_fail_mask},\"first_fail_world\":${r.first_fail_world},\"gpu_faults\":${r.gpu_faults},\"fault_site\":${r.fault_site},\"fault_kind\":${r.fault_kind},\"val_errors\":${r.val_errors}}"
+}
+
+priv fn reload_json(target: str, ev: gpu.vulkan.ReloadEvent, cli_us: u64, cache_hit: bool) -> str {
+    let ok_s = if ev.ok { "true" } else { "false" }
+    let hit_s = if cache_hit { "true" } else { "false" }
+    let emsg = std.json.encode<str>(ev.error_message)
+    let total_reload_us = cli_us + ev.pso_swap_us
+    "{\"schema_version\":1,\"cmd\":\"reload\",\"target\":\"${target}\",\"ok\":${ok_s},\"generation\":${ev.generation},\"bir_spv_us\":${ev.compile_us},\"pso_swap_us\":${ev.pso_swap_us},\"cli_us\":${cli_us},\"total_reload_us\":${total_reload_us},\"cache_hit\":${hit_s},\"error_message\":${emsg}}"
+}
+
+// ---------------------------------------------------------------------------
+// Path Resolution, Daemon Stdin & Live Controls Helpers
+// ---------------------------------------------------------------------------
+
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.read(path) { .Ok(_) => true, .Err(_) => false }
+}
+
+priv fn dir_has_cartridge(dir: str) -> bool needs { std.sys.Fs } {
+    file_exists(std.path.join(dir, "workspace.blood"))
+}
+
+priv fn abs_path(p: str) -> str needs { std.sys.Env } {
+    if p.is_empty() || p.starts_with("/") { return p.clone() }
+    if std.sys.Env.var("PWD") is .Some(pwd) && pwd.starts_with("/") {
+        return std.path.join(pwd, p)
+    }
+    p.clone()
+}
+
+priv fn resolve_cartridge_dir(raw: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if dir_has_cartridge(raw) { return raw.clone() }
+    if raw == "cartridges/vice-city" {
+        if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
+            let sw = std.path.join(home, "dev/shader-world/cartridges/vice-city")
+            if dir_has_cartridge(sw) { return sw }
+        }
+    }
+    raw.clone()
+}
+
+priv fn resolve_blood_bin(raw: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if file_exists(raw) { return raw.clone() }
+    if raw == "toolchain/blood-release" {
+        if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
+            let sw = std.path.join(home, "dev/shader-world/toolchain/blood-release")
+            if file_exists(sw) { return sw }
+        }
+    }
+    raw.clone()
+}
+
+priv fn resolve_std_store(raw: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if file_exists(std.path.join(raw, "sysroot.k2")) { return raw.clone() }
+    if raw == "toolchain/std-store" {
+        if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
+            let sw = std.path.join(home, "dev/shader-world/toolchain/std-store")
+            if file_exists(std.path.join(sw, "sysroot.k2")) { return sw }
+        }
+    }
+    raw.clone()
+}
+
+priv fn read_stdin_line() -> Option<str> needs { std.sys.Stdio } {
+    let line = std.bytes.Bytes.with_capacity(128u64)
+    let tmp = std.bytes.Bytes.with_capacity(4u64)
+    let got_any = false
+    while true {
+        tmp.clear()
+        let n = match try std.sys.Stdio.read_in_max(mut tmp, 1u64) {
+            .Ok(k) => k
+            .Err(std.sys.IoError { .. }) => 0u64
+        }
+        if n == 0u64 {
+            if !got_any { return .None }
+            break
+        }
+        got_any = true
+        let ch = tmp.view_of()[0]
+        if ch == '\n' { break }
+        if ch != '\r' { line.push_byte(ch) }
+    }
+    .Some(std.text.from_utf8_lossy(line.view_of()))
+}
+
+priv fn split_tokens(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b = std.bytes.of_str(line)
+    let i: u64 = 0u64
+    while i < b.len() {
+        while i < b.len() && (b[i] == ' ' || b[i] == '\t') { i += 1u64 }
+        let start = i
+        while i < b.len() && b[i] != ' ' && b[i] != '\t' { i += 1u64 }
+        if i > start { out.push(line[start..i].clone()) }
+    }
+    out
+}
+
+priv fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn create_render_targets(w: u32, h: u32) -> (gpu.Texture, gpu.Texture) needs { gpu.Gpu } fails { gpu.Error } {
+    let color = gpu.Gpu.create_texture(gpu.TextureDesc {
+        width: w
+        height: h
+        format: .Rgba8Unorm
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_STORAGE | gpu.TEX_COPY_SRC)
+        memory: .DeviceLocal
+    })?
+    let depth = match try gpu.Gpu.create_texture(gpu.TextureDesc {
+        width: w
+        height: h
+        format: .Depth32Float
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT)
+        memory: .DeviceLocal
+    }) {
+        .Ok(d) => move d
+        .Err(e) => { gpu.Gpu.destroy_texture(move color); fail e }
+    }
+    (move color, move depth)
+}
+
+priv fn print_controls(cartridge_dir: str) needs { std.sys.Stdio } {
+    out_line("----------------------------------------------------------------------")
+    out_line("MINI VICE CITY BLOCK (Rung 2) — GPU-Driven Blood + Vulkan 1.3 City")
+    out_line("  Watched cartridge: ${cartridge_dir}  (edit mat_*.blood / sim_handling.blood live!)")
+    out_line("  Driving          : WASD / Arrows = drive | Space = handbrake | Shift = boost")
+    out_line("  Camera & Mood    : Left-drag = orbit | Wheel = zoom | 1/2 = chase/aerial | N = twilight/night")
+    out_line("  Tools            : Tab = autopilot | R = reset | P = PNG snap | H = controls | F11 = fullscreen | Esc = quit")
+    out_line("  Xbox             : Menu = controls | View = autopilot | RT / LT = gas / brake | Left stick = steer")
+    out_line("----------------------------------------------------------------------")
+}
+
+priv fn request_fullscreen(win: gpu.vulkan.Window, enabled: bool) needs { gpu.vulkan.Control, std.sys.Stdio } {
+    if !gpu.vulkan.Control.request_fullscreen(win, enabled) {
+        out_line("vice-city: Wayland fullscreen unavailable. Use your window manager's fullscreen shortcut.")
+    }
+}
+
+// Pack three 7-bit axes in the existing input word. Keep digital inputs
+// independent so keyboard and pad can be used together.
+@budget(max_heap_allocs: 0)
+priv fn pad_input_bits(pad: PadInput) -> u32 {
+    if !pad.connected { return 0u32 }
+    let lx = (pad.lx * 63.0f32 + 63.5f32).to_u32()
+    let rt = (pad.rt * 127.0f32 + 0.5f32).to_u32()
+    let lt = (pad.lt * 127.0f32 + 0.5f32).to_u32()
+    let bits = IN_PAD | (lx << 11u32) | (rt << 18u32) | (lt << 25u32)
+    if (pad.held & PAD_A) != 0u32 { bits = bits | IN_HANDBRAKE }
+    if (pad.held & PAD_B) != 0u32 { bits = bits | IN_BOOST }
+    if (pad.pressed & PAD_MENU) != 0u32 { bits = bits | IN_HELP }
+    bits
+}
+
+priv fn read_hero_car_json(arena: SimArena) -> str needs { gpu.Gpu } {
+    let raw: [u8; 96] = [0u8; 96]
+    let rd_res: Result<u64, gpu.Error> = try {
+        .Ok(gpu.Gpu.read_buffer(arena.vehicles_buf, 0u64, mut raw)?)
+    } catch { e => .Err(e) }
+    match rd_res {
+        .Ok(_) => ()
+        .Err(e) => return "{\"schema_version\":1,\"cmd\":\"car0\",\"ok\":false,\"error\":${std.json.encode<str>("${e}")}}"
+    }
+    let px = std.f32.from_bits(load_u32_le(raw, 0u64))
+    let py = std.f32.from_bits(load_u32_le(raw, 4u64))
+    let pz = std.f32.from_bits(load_u32_le(raw, 8u64))
+    let yaw = std.f32.from_bits(load_u32_le(raw, 12u64))
+    let dist = std.f32.from_bits(load_u32_le(raw, 72u64))
+    let spd = std.f32.from_bits(load_u32_le(raw, 76u64))
+    let crosses = load_u32_le(raw, 92u64)
+    "{\"schema_version\":1,\"cmd\":\"car0\",\"ok\":true,\"px_x100\":${(px * 100.0f32).to_i32()},\"py_x100\":${(py * 100.0f32).to_i32()},\"pz_x100\":${(pz * 100.0f32).to_i32()},\"yaw_x100\":${(yaw * 100.0f32).to_i32()},\"speed_x10\":${(spd * 10.0f32).to_u32()},\"dist_m\":${dist.to_u32()},\"crosses\":${crosses}}"
+}
+
+priv fn reload_single_compute(
+    mut spirv: SpirvClient,
+    args: CliArgs,
+    target: str,
+    entry: str,
+    spv_name: str,
+    mut pipe: gpu.vulkan.HotComputePipeline,
+    retire_fence: Option<gpu.Fence>,
+) -> str needs { gpu.Gpu, std.sys.Fs, std.sys.Clock } {
+    let dir = match sync_target_dir(args, target) {
+        .Ok(d) => d
+        .Err(smsg) => return "{\"schema_version\":1,\"cmd\":\"reload\",\"target\":${std.json.encode<str>(target)},\"ok\":false,\"error_message\":${std.json.encode<str>(smsg)}}"
+    }
+    match spirv_client_compile_in(mut spirv, dir, entry, spv_name) {
+        .Ok(rcp) => {
+            let ev = match retire_fence {
+                .Some(f) => pipe.try_reload_deferred(rcp.bytes.view_of(), rcp.bir_us, f)
+                .None => pipe.try_reload_timed(rcp.bytes.view_of(), rcp.bir_us)
+            }
+            reload_json(target, ev, rcp.cli_us, rcp.cache_hit)
+        }
+        .Err((err_us, msg)) => {
+            let ev = pipe.record_compile_error(err_us, msg)
+            reload_json(target, ev, err_us, false)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Main Engine Runner
+// ---------------------------------------------------------------------------
+
+priv fn run_vice_city(mut args: CliArgs) -> u8 needs { gpu.Gpu, gpu.vulkan.Control, Sound, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    args.cartridge_dir = abs_path(resolve_cartridge_dir(args.cartridge_dir))
+    args.blood_bin = abs_path(resolve_blood_bin(args.blood_bin))
+    args.std_store = abs_path(resolve_std_store(args.std_store))
+    args.live_dir = abs_path(args.live_dir)
+
+    let has_rt_mesh = gpu.Gpu.supports(.RayQuery) && gpu.Gpu.supports(.MeshShader)
+    let want_render = !args.rollout || !args.shot_path.is_empty() || args.profile_passes
+    if want_render && !has_rt_mesh {
+        std.sys.Stdio.eprintln("vice-city: render requires RayQuery + MeshShader capabilities (run with --rollout for compute-only physics)")
+        return 1u8
+    }
+
+    match sync_and_load_all(args, want_render) {
+        .Ok(()) => ()
+        .Err(msg) => { std.sys.Stdio.eprintln("vice-city: ${msg}"); return 1u8 }
+    }
+
+    let spirv = match spirv_client_spawn(args) {
+        .Ok(c) => move c
+        .Err(msg) => { std.sys.Stdio.eprintln("vice-city: ${msg}"); return 1u8 }
+    }
+    defer spirv_client_close(move spirv)
+
+    let sim_dir = sub_dir(args.live_dir, "m_sim")
+    let r_init = match spirv_client_compile_in(mut spirv, sim_dir, "vice_city.cs_init", "cs_init.spv") {
+        .Ok(r) => r
+        .Err((_, msg)) => { std.sys.Stdio.eprintln("vice-city: cs_init compile failed: ${msg}"); return 1u8 }
+    }
+    let r_tick = match spirv_client_compile_in(mut spirv, sim_dir, "vice_city.cs_tick", "cs_tick.spv") {
+        .Ok(r) => r
+        .Err((_, msg)) => { std.sys.Stdio.eprintln("vice-city: cs_tick compile failed: ${msg}"); return 1u8 }
+    }
+    let r_inv = match spirv_client_compile_in(mut spirv, sim_dir, "vice_city.cs_check_invariants", "cs_inv.spv") {
+        .Ok(r) => r
+        .Err((_, msg)) => { std.sys.Stdio.eprintln("vice-city: cs_check_invariants compile failed: ${msg}"); return 1u8 }
+    }
+
+    let pcache_path = std.path.join(args.live_dir, "vk_pipeline_cache.bin")
+    let arena_worlds = if args.rollout || args.daemon { args.worlds } else { 1u32 }
+
+    let rc: Result<u8, gpu.Error> = try {
+        let dev_name = gpu.vulkan.Control.device_name()
+        let pcache_loaded = gpu.vulkan.load_pipeline_cache_file(pcache_path)?
+        defer { let _ = (try gpu.vulkan.save_pipeline_cache_file(pcache_path)).ok() }
+
+        let arena = sim_arena_create(arena_worlds)?
+        defer sim_arena_destroy(move arena)
+
+        let hot_init = gpu.vulkan.HotComputePipeline.new(r_init.bytes.view_of(), "main", 64u32)?
+        defer gpu.vulkan.HotComputePipeline.destroy(move hot_init)
+        let hot_tick = gpu.vulkan.HotComputePipeline.new(r_tick.bytes.view_of(), "main", 64u32)?
+        defer gpu.vulkan.HotComputePipeline.destroy(move hot_tick)
+        let hot_inv = gpu.vulkan.HotComputePipeline.new(r_inv.bytes.view_of(), "main", 64u32)?
+        defer gpu.vulkan.HotComputePipeline.destroy(move hot_inv)
+
+        // Fast compute-only rollout path (works even on software Vulkan without RT/mesh render!)
+        if args.rollout && !want_render {
+            let rec = run_batched_rollout(hot_init, hot_tick, hot_inv, mut arena, args.worlds, args.ticks, args.seed)?
+            out_line(rollout_to_json(rec))
+            let _ = (try gpu.vulkan.save_pipeline_cache_file(pcache_path)).ok()
+            if rec.inv_fail_worlds > 0u32 || rec.gpu_faults > 0u32 { return 3u8 }
+            if args.validation && (gpu.vulkan.Control.validation_errors() > 0u64 || gpu.vulkan.Control.validation_warnings() > 0u64) { return 4u8 }
+            return 0u8
+        }
+
+        // Compile all Rung 2 GPU-driven render shaders from their isolated incremental dirs
+        let r_gen = match spirv_client_compile_in(mut spirv, sub_dir(args.live_dir, "m_city"), "vice_city.cs_gen_city", "cs_gen_city.spv") {
+            .Ok(r) => r
+            .Err((_, msg)) => { std.sys.Stdio.eprintln("vice-city: cs_gen_city failed: ${msg}"); return 1u8 }
+        }
+        let r_hiz0 = match spirv_client_compile_in(mut spirv, sub_dir(args.live_dir, "m_hiz"), "vice_city.cs_hiz_clear", "cs_hiz_clear.spv") {
+            .Ok(r) => r
+            .Err((_, msg)) => { std.sys.Stdio.eprintln("vice-city: cs_hiz_clear failed: ${msg}"); return 1u8 }
+        }
+        let r_hizd = match spirv_client_compile_in(mut spirv, sub_dir(args.live_dir, "m_hiz"), "vice_city.cs_hiz_down", "cs_hiz_down.spv") {
+            .Ok(r) => r
+            .Err((_, msg)) => { std.sys.Stdio.eprintln("vice-city: cs_hiz_down failed: ${msg}"); return 1u8 }
+        }
+        let vdir = sub_dir(args.live_dir, "m_visbuf")
+        let r_upd = match spirv_client_compile_in(mut spirv, vdir, "vice_city.cs_update_tlas", "cs_update_tlas.spv") {
+            .Ok(r) => r
+            .Err((_, msg)) => { std.sys.Stdio.eprintln("vice-city: cs_update_tlas failed: ${msg}"); return 1u8 }
+        }
+        let r_ts = match spirv_client_compile_in(mut spirv, vdir, "vice_city.ts_cull", "ts_cull.spv") {
+            .Ok(r) => r
+            .Err((_, msg)) => { std.sys.Stdio.eprintln("vice-city: ts_cull failed: ${msg}"); return 1u8 }
+        }
+        let r_ms = match spirv_client_compile_in(mut spirv, vdir, "vice_city.ms_vis", "ms_vis.spv") {
+            .Ok(r) => r
+            .Err((_, msg)) => { std.sys.Stdio.eprintln("vice-city: ms_vis failed: ${msg}"); return 1u8 }
+        }
+        let r_fs = match spirv_client_compile_in(mut spirv, vdir, "vice_city.fs_vis", "fs_vis.spv") {
+            .Ok(r) => r
+            .Err((_, msg)) => { std.sys.Stdio.eprintln("vice-city: fs_vis failed: ${msg}"); return 1u8 }
+        }
+        let r_sm = match spirv_client_compile_in(mut spirv, vdir, "vice_city.cs_raster_small", "cs_raster_small.spv") {
+            .Ok(r) => r
+            .Err((_, msg)) => { std.sys.Stdio.eprintln("vice-city: cs_raster_small failed: ${msg}"); return 1u8 }
+        }
+        let cdir = sub_dir(args.live_dir, "m_classify")
+        let r_cls = match spirv_client_compile_in(mut spirv, cdir, "vice_city.cs_classify", "cs_classify.spv") {
+            .Ok(r) => r
+            .Err((_, msg)) => { std.sys.Stdio.eprintln("vice-city: cs_classify failed: ${msg}"); return 1u8 }
+        }
+        let r_fin = match spirv_client_compile_in(mut spirv, cdir, "vice_city.cs_finalize_indirect", "cs_finalize_indirect.spv") {
+            .Ok(r) => r
+            .Err((_, msg)) => { std.sys.Stdio.eprintln("vice-city: cs_finalize_indirect failed: ${msg}"); return 1u8 }
+        }
+        let r_asp = match spirv_client_compile_in(mut spirv, sub_dir(args.live_dir, "m_asphalt"), "vice_city.cs_mat_asphalt", "cs_mat_asphalt.spv") {
+            .Ok(r) => r
+            .Err((_, msg)) => { std.sys.Stdio.eprintln("vice-city: cs_mat_asphalt failed: ${msg}"); return 1u8 }
+        }
+        let r_car = match spirv_client_compile_in(mut spirv, sub_dir(args.live_dir, "m_car_paint"), "vice_city.cs_mat_car_paint", "cs_mat_car_paint.spv") {
+            .Ok(r) => r
+            .Err((_, msg)) => { std.sys.Stdio.eprintln("vice-city: cs_mat_car_paint failed: ${msg}"); return 1u8 }
+        }
+        let r_bld = match spirv_client_compile_in(mut spirv, sub_dir(args.live_dir, "m_building"), "vice_city.cs_mat_building", "cs_mat_building.spv") {
+            .Ok(r) => r
+            .Err((_, msg)) => { std.sys.Stdio.eprintln("vice-city: cs_mat_building failed: ${msg}"); return 1u8 }
+        }
+        let r_sky = match spirv_client_compile_in(mut spirv, sub_dir(args.live_dir, "m_sky"), "vice_city.cs_mat_sky_post", "cs_mat_sky_post.spv") {
+            .Ok(r) => r
+            .Err((_, msg)) => { std.sys.Stdio.eprintln("vice-city: cs_mat_sky_post failed: ${msg}"); return 1u8 }
+        }
+
+        let hot_gen = gpu.vulkan.HotComputePipeline.new(r_gen.bytes.view_of(), "main", 80u32)?
+        defer gpu.vulkan.HotComputePipeline.destroy(move hot_gen)
+
+        let scene = render_scene_create(arena, hot_gen, args.seed)?
+        defer render_scene_destroy(move scene)
+
+        let pipes = RenderPipelines {
+            hiz_clear: gpu.vulkan.HotComputePipeline.new(r_hiz0.bytes.view_of(), "main", 48u32)?
+            hiz_down: gpu.vulkan.HotComputePipeline.new(r_hizd.bytes.view_of(), "main", 48u32)?
+            update_tlas: gpu.vulkan.HotComputePipeline.new(r_upd.bytes.view_of(), "main", 80u32)?
+            vis_mesh: gpu.vulkan.HotMeshPipeline.new(
+                r_ts.bytes.view_of(), "main",
+                r_ms.bytes.view_of(), "main",
+                r_fs.bytes.view_of(), "main",
+                gpu.RenderPipelineDesc {
+                    color_format: .Rgba8Unorm
+                    depth_format: .Some(.Depth32Float)
+                    push_bytes: 48u32
+                    cull: .Back
+                    depth_write: true
+                    depth_compare: .GreaterEqual
+                },
+            )?
+            raster_small: gpu.vulkan.HotComputePipeline.new(r_sm.bytes.view_of(), "main", 48u32)?
+            classify: gpu.vulkan.HotComputePipeline.new(r_cls.bytes.view_of(), "main", 48u32)?
+            finalize_indirect: gpu.vulkan.HotComputePipeline.new(r_fin.bytes.view_of(), "main", 48u32)?
+            mat_asphalt: gpu.vulkan.HotComputePipeline.new(r_asp.bytes.view_of(), "main", 48u32)?
+            mat_car_paint: gpu.vulkan.HotComputePipeline.new(r_car.bytes.view_of(), "main", 48u32)?
+            mat_building: gpu.vulkan.HotComputePipeline.new(r_bld.bytes.view_of(), "main", 48u32)?
+            mat_sky_post: gpu.vulkan.HotComputePipeline.new(r_sky.bytes.view_of(), "main", 48u32)?
+        }
+        defer render_pipelines_destroy(move pipes)
+        let _ = (try gpu.vulkan.save_pipeline_cache_file(pcache_path)).ok()
+
+        let night_f = if args.night { 1.0f32 } else { 0.0f32 }
+
+        // -------------------------------------------------------------------
+        // Mode 1: Headless Rollout + Optional 1440p Shot / Per-Pass Profile
+        // -------------------------------------------------------------------
+        if args.rollout || args.profile_passes || !args.shot_path.is_empty() {
+            let rec_ok = true
+            if args.rollout {
+                let rec = run_batched_rollout(hot_init, hot_tick, hot_inv, mut arena, args.worlds, args.ticks, args.seed)?
+                out_line(rollout_to_json(rec))
+                if rec.inv_fail_worlds > 0u32 || rec.gpu_faults > 0u32 { rec_ok = false }
+            } else {
+                // Initialize world 0 and step 45 ticks so traffic is dynamically cruising through intersections!
+                let f0 = submit_init_worlds(hot_init, arena, 1u32, args.seed)?
+                gpu.Gpu.wait_fence(f0)?
+                let fs = submit_step_worlds(hot_tick, arena, 1u32, 45u32, 0.0166667f32, IN_AUTOPILOT, args.seed, 0u32)?
+                gpu.Gpu.wait_fence(fs)?
+            }
+
+            if args.profile_passes || !args.shot_path.is_empty() {
+                let (color_tex, depth_tex) = create_render_targets(args.width, args.height)?
+                defer gpu.Gpu.destroy_texture(move depth_tex)
+                defer gpu.Gpu.destroy_texture(move color_tex)
+
+                let wid = if args.render_world < arena.max_worlds { args.render_world } else { 0u32 }
+                if args.profile_passes {
+                    let prof = run_profile_passes(
+                        hot_tick, pipes, arena, mut scene, color_tex, depth_tex,
+                        args.width, args.height, wid, night_f, args.cam_mode, 20u32,
+                    )?
+                    out_line(profile_to_json(prof))
+                    if prof.gpu_faults > 0u32 { rec_ok = false }
+                }
+
+                if !args.shot_path.is_empty() {
+                    gpu.vulkan.Control.reset_fault_buffer()?
+                    // Render 2 frames so frame 1 runs with valid temporal Hi-Z pyramid!
+                    let rf0 = submit_render_frame(
+                        hot_tick, pipes, arena, mut scene, color_tex, depth_tex,
+                        args.width, args.height, wid, false, 0.0166667f32, IN_AUTOPILOT, args.seed, args.ticks,
+                        0u32, 0.0f32, 0.16f32, 8.6f32, args.ticks.to_f32() * 0.0166667f32, night_f, 0u32, args.cam_mode,
+                    )?
+                    gpu.Gpu.wait_fence(rf0)?
+                    let t0 = std.sys.Clock.now()
+                    let rf1 = submit_render_frame(
+                        hot_tick, pipes, arena, mut scene, color_tex, depth_tex,
+                        args.width, args.height, wid, false, 0.0166667f32, IN_AUTOPILOT, args.seed, args.ticks,
+                        1u32, 0.0f32, 0.16f32, 8.6f32, args.ticks.to_f32() * 0.0166667f32, night_f, 1u32, args.cam_mode,
+                    )?
+                    gpu.Gpu.wait_fence(rf1)?
+                    let frame_us = (std.sys.Clock.now() - t0) / 1000u64
+                    let fhdr = gpu.vulkan.Control.read_fault_buffer()?
+                    let saved_opt: Option<()> = try gpu.vulkan.save_texture_png(color_tex, args.shot_path)
+                    if !(saved_opt is .Some(())) {
+                        std.sys.Stdio.eprintln("vice-city: failed saving ${args.shot_path}")
+                        return 1u8
+                    }
+                    out_line("{\"schema_version\":1,\"cmd\":\"shot\",\"ok\":true,\"world\":${wid},\"path\":${std.json.encode<str>(args.shot_path)},\"width\":${args.width},\"height\":${args.height},\"frame_us\":${frame_us},\"gpu_faults\":${fhdr.total_faults},\"val_errors\":${gpu.vulkan.Control.validation_errors()}}")
+                    if fhdr.total_faults > 0u32 { rec_ok = false }
+                }
+            }
+
+            if !rec_ok { return 3u8 }
+            if args.validation && (gpu.vulkan.Control.validation_errors() > 0u64 || gpu.vulkan.Control.validation_warnings() > 0u64) { return 4u8 }
+            return 0u8
+        }
+
+        // -------------------------------------------------------------------
+        // Mode 2: Persistent Agentic JSON-Lines Daemon (`--daemon`)
+        // -------------------------------------------------------------------
+        if args.daemon {
+            let (color_tex, depth_tex) = create_render_targets(args.width, args.height)?
+            defer gpu.Gpu.destroy_texture(move depth_tex)
+            defer gpu.Gpu.destroy_texture(move color_tex)
+
+            // Seed world 0..N at daemon start so `step` / `shot` / `car0` work immediately
+            let fi = submit_init_worlds(hot_init, arena, arena.max_worlds, args.seed)?
+            gpu.Gpu.wait_fence(fi)?
+
+            let vram0 = gpu.vulkan.Control.vram_stats()
+            out_line("{\"schema_version\":1,\"cmd\":\"ready\",\"device\":${std.json.encode<str>(dev_name)},\"width\":${args.width},\"height\":${args.height},\"max_worlds\":${arena.max_worlds},\"dev_faults\":${if args.dev_faults { "true" } else { "false" }},\"pcache_loaded\":${if pcache_loaded { "true" } else { "false" }},\"vram_live_mb\":${vram0.live_bytes / (1024u64 * 1024u64)},\"asphalt_bir_us\":${r_asp.bir_us},\"sim_bir_us\":${r_tick.bir_us}}")
+
+            let tick_ctr: u32 = 0u32
+            let frame_ctr: u32 = 0u32
+            while read_stdin_line() is .Some(line) {
+                let toks = split_tokens(line)
+                if toks.len() == 0u64 { continue }
+                let verb = toks[0]
+                if verb == "quit" || verb == "exit" {
+                    out_line("{\"schema_version\":1,\"cmd\":\"quit\",\"ok\":true,\"val_errors\":${gpu.vulkan.Control.validation_errors()}}")
+                    break
+                } else if verb == "reload" {
+                    let which = if toks.len() >= 2u64 { toks[1] } else { "asphalt" }
+                    if which == "asphalt" {
+                        out_line(reload_single_compute(mut spirv, args, "asphalt", "vice_city.cs_mat_asphalt", "cs_mat_asphalt.spv", mut pipes.mat_asphalt, .None))
+                    } else if which == "car_paint" {
+                        out_line(reload_single_compute(mut spirv, args, "car_paint", "vice_city.cs_mat_car_paint", "cs_mat_car_paint.spv", mut pipes.mat_car_paint, .None))
+                    } else if which == "building" {
+                        out_line(reload_single_compute(mut spirv, args, "building", "vice_city.cs_mat_building", "cs_mat_building.spv", mut pipes.mat_building, .None))
+                    } else if which == "sky" {
+                        out_line(reload_single_compute(mut spirv, args, "sky", "vice_city.cs_mat_sky_post", "cs_mat_sky_post.spv", mut pipes.mat_sky_post, .None))
+                    } else if which == "sim" || which == "handling" {
+                        out_line(reload_single_compute(mut spirv, args, "sim", "vice_city.cs_tick", "cs_tick.spv", mut hot_tick, .None))
+                    } else if which == "invariants" {
+                        out_line(reload_single_compute(mut spirv, args, "invariants", "vice_city.cs_check_invariants", "cs_inv.spv", mut hot_inv, .None))
+                    } else if which == "hiz" {
+                        let _ = reload_single_compute(mut spirv, args, "hiz", "vice_city.cs_hiz_clear", "cs_hiz_clear.spv", mut pipes.hiz_clear, .None)
+                        out_line(reload_single_compute(mut spirv, args, "hiz", "vice_city.cs_hiz_down", "cs_hiz_down.spv", mut pipes.hiz_down, .None))
+                    } else if which == "classify" {
+                        let _ = reload_single_compute(mut spirv, args, "classify", "vice_city.cs_classify", "cs_classify.spv", mut pipes.classify, .None)
+                        out_line(reload_single_compute(mut spirv, args, "classify", "vice_city.cs_finalize_indirect", "cs_finalize_indirect.spv", mut pipes.finalize_indirect, .None))
+                    } else if which == "visbuf" {
+                        match sync_target_dir(args, "visbuf") {
+                            .Err(smsg) => out_line("{\"schema_version\":1,\"cmd\":\"reload\",\"target\":\"visbuf\",\"ok\":false,\"error_message\":${std.json.encode<str>(smsg)}}")
+                            .Ok(vd) => {
+                                match spirv_client_compile_in(mut spirv, vd, "vice_city.ts_cull", "ts_cull.spv") {
+                                    .Err((eus, msg)) => out_line(reload_json("visbuf", pipes.vis_mesh.record_compile_error(eus, msg), eus, false))
+                                    .Ok(rts) => match spirv_client_compile_in(mut spirv, vd, "vice_city.ms_vis", "ms_vis.spv") {
+                                        .Err((eus, msg)) => out_line(reload_json("visbuf", pipes.vis_mesh.record_compile_error(eus, msg), eus, false))
+                                        .Ok(rms) => match spirv_client_compile_in(mut spirv, vd, "vice_city.fs_vis", "fs_vis.spv") {
+                                            .Err((eus, msg)) => out_line(reload_json("visbuf", pipes.vis_mesh.record_compile_error(eus, msg), eus, false))
+                                            .Ok(rfs) => {
+                                                let ev = pipes.vis_mesh.try_reload_timed(rts.bytes.view_of(), rms.bytes.view_of(), rfs.bytes.view_of(), rts.bir_us + rms.bir_us + rfs.bir_us)
+                                                out_line(reload_json("visbuf", ev, rts.cli_us + rms.cli_us + rfs.cli_us, rts.cache_hit && rms.cache_hit && rfs.cache_hit))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        out_line("{\"schema_version\":1,\"cmd\":\"reload\",\"ok\":false,\"error_message\":\"unknown target (asphalt|car_paint|building|sky|sim|handling|invariants|visbuf|hiz|classify)\"}")
+                    }
+                } else if verb == "rollout" {
+                    let w = if toks.len() >= 2u64 { (parse_u64_str(toks[1]) ?? args.worlds.to_u64()).to_u32() } else { args.worlds }
+                    let t = if toks.len() >= 3u64 { (parse_u64_str(toks[2]) ?? args.ticks.to_u64()).to_u32() } else { args.ticks }
+                    let s = if toks.len() >= 4u64 { (parse_u64_str(toks[3]) ?? args.seed.to_u64()).to_u32() } else { args.seed }
+                    tick_ctr = t
+                    let rec = run_batched_rollout(hot_init, hot_tick, hot_inv, mut arena, w, t, s)?
+                    out_line(rollout_to_json(rec))
+                } else if verb == "step" {
+                    let n = if toks.len() >= 2u64 { (parse_u64_str(toks[1]) ?? 10u64).to_u32() } else { 10u32 }
+                    let ib = if toks.len() >= 3u64 { (parse_u64_str(toks[2]) ?? IN_AUTOPILOT.to_u64()).to_u32() } else { IN_AUTOPILOT }
+                    let f = submit_step_worlds(hot_tick, arena, 1u32, n, 0.0166667f32, ib, args.seed, tick_ctr)?
+                    gpu.Gpu.wait_fence(f)?
+                    tick_ctr += n
+                    out_line(read_hero_car_json(arena))
+                } else if verb == "car0" {
+                    out_line(read_hero_car_json(arena))
+                } else if verb == "sound" {
+                    let state = sound_command(arena, 0u32)?
+                    out_line("{\"schema_version\":1,\"cmd\":\"sound\",\"ok\":true,\"cues\":${state & 65535u64},\"mix\":${state >> 32u64}}")
+                } else if verb == "shot" {
+                    let wid = if toks.len() >= 2u64 { (parse_u64_str(toks[1]) ?? 0u64).to_u32() } else { 0u32 }
+                    let path = if toks.len() >= 3u64 { toks[2].clone() } else { "captures/vice-city-daemon.png" }
+                    let n_mode = if toks.len() >= 4u64 && toks[3] == "night" { 1.0f32 } else { night_f }
+                    let cm = if toks.len() >= 5u64 { (parse_u64_str(toks[4]) ?? args.cam_mode.to_u64()).to_u32() } else { args.cam_mode }
+                    gpu.vulkan.Control.reset_fault_buffer()?
+                    let rf0 = submit_render_frame(
+                        hot_tick, pipes, arena, mut scene, color_tex, depth_tex,
+                        args.width, args.height, if wid < arena.max_worlds { wid } else { 0u32 },
+                        false, 0.0166667f32, IN_AUTOPILOT, args.seed, tick_ctr,
+                        frame_ctr, 0.0f32, 0.16f32, 8.6f32, tick_ctr.to_f32() * 0.0166667f32, n_mode, 0u32, cm,
+                    )?
+                    gpu.Gpu.wait_fence(rf0)?
+                    frame_ctr += 1u32
+                    let t0 = std.sys.Clock.now()
+                    let rf1 = submit_render_frame(
+                        hot_tick, pipes, arena, mut scene, color_tex, depth_tex,
+                        args.width, args.height, if wid < arena.max_worlds { wid } else { 0u32 },
+                        false, 0.0166667f32, IN_AUTOPILOT, args.seed, tick_ctr,
+                        frame_ctr, 0.0f32, 0.16f32, 8.6f32, tick_ctr.to_f32() * 0.0166667f32, n_mode, 1u32, cm,
+                    )?
+                    gpu.Gpu.wait_fence(rf1)?
+                    frame_ctr += 1u32
+                    let frame_us = (std.sys.Clock.now() - t0) / 1000u64
+                    let fhdr = gpu.vulkan.Control.read_fault_buffer()?
+                    let saved_opt: Option<()> = try gpu.vulkan.save_texture_png(color_tex, path)
+                    let saved = saved_opt is .Some(())
+                    out_line("{\"schema_version\":1,\"cmd\":\"shot\",\"ok\":${if saved { "true" } else { "false" }},\"world\":${wid},\"path\":${std.json.encode<str>(path)},\"frame_us\":${frame_us},\"gpu_faults\":${fhdr.total_faults},\"val_errors\":${gpu.vulkan.Control.validation_errors()}}")
+                } else if verb == "profile" {
+                    let nf = if toks.len() >= 2u64 { (parse_u64_str(toks[1]) ?? 20u64).to_u32() } else { 20u32 }
+                    let n_mode = if toks.len() >= 3u64 && toks[2] == "night" { 1.0f32 } else { night_f }
+                    let prof = run_profile_passes(
+                        hot_tick, pipes, arena, mut scene, color_tex, depth_tex,
+                        args.width, args.height, 0u32, n_mode, args.cam_mode, nf,
+                    )?
+                    out_line(profile_to_json(prof))
+                } else {
+                    out_line("{\"schema_version\":1,\"cmd\":\"error\",\"error_message\":\"unknown command (use reload|rollout|step|car0|shot|profile|quit)\"}")
+                }
+            }
+            if args.validation && (gpu.vulkan.Control.validation_errors() > 0u64 || gpu.vulkan.Control.validation_warnings() > 0u64) { return 4u8 }
+            return 0u8
+        }
+
+        // -------------------------------------------------------------------
+        // Mode 3: Interactive Live Wayland/XCB Driving + `pkg/watch` Hot-Reload
+        // -------------------------------------------------------------------
+        let wcfg = watch.Config {
+            ignore: [".blood", "*.spv", "*.json"]
+            coalesce_ms: 20u64
+            gitignore: false
+        }
+        let watcher = match try watch.Watch.open(move wcfg) {
+            .Ok(w) => move w
+            .Err(std.sys.IoError { kind, .. }) => {
+                std.sys.Stdio.eprintln("vice-city: watch open failed: ${kind}")
+                return 1u8
+            }
+        }
+        defer watch.Watch.close(move watcher)
+        if watcher.attach(args.cartridge_dir) is .None {
+            std.sys.Stdio.eprintln("vice-city: failed to watch ${args.cartridge_dir}")
+            return 1u8
+        }
+
+        let win = gpu.vulkan.Control.create_window("MINI VICE CITY BLOCK — GPU-Driven Blood Engine", args.width, args.height)?
+        defer gpu.vulkan.Control.destroy_window(move win)
+        let wsi_kind = gpu.vulkan.Control.window_wsi_kind(win)
+        if args.fullscreen { request_fullscreen(win, true) }
+        let pad = Gamepad {}
+        defer gamepad_close(pad)
+        let present_mode = gpu.vulkan.Control.window_present_mode(win)
+        let stream = if args.mute { 0u64 } else { open_audio(args.cartridge_dir) }
+        defer Sound.close(stream)
+
+        let f_init = submit_init_worlds(hot_init, arena, 1u32, args.seed)?
+        gpu.Gpu.wait_fence(f_init)?
+
+        let cur_w = args.width
+        let cur_h = args.height
+        let (color_tex, depth_tex) = create_render_targets(cur_w, cur_h)?
+
+        print_controls(args.cartridge_dir)
+        out_line("vice-city: device=${dev_name} wsi=${wsi_kind} present=${present_mode} asphalt_bir=${r_asp.bir_us}us sim_bir=${r_tick.bir_us}us")
+
+        let batch: Vec<watch.Event> = []
+        let over: Vec<watch.Overflow> = []
+        let sim_time = 0.0f32
+        let autopilot = args.autopilot
+        let night_live = args.night
+        let cam_mode_live = args.cam_mode
+        let orbit_yaw = 0.0f32
+        let orbit_pitch = 0.16f32
+        let cam_dist = 8.6f32
+        let last_fence = f_init
+        let t_prev = std.sys.Clock.now()
+        let t_title = t_prev
+        let frames_win: u64 = 0u64
+        let frame_idx: u32 = 0u32
+        let tick_idx: u32 = 0u32
+        let snap_idx: u32 = 1u32
+        let seed_ctr = args.seed + 1u32
+
+        let loop_res: Result<u8, gpu.Error> = try {
+            while gpu.vulkan.Control.poll_window(win) {
+                let t_now = std.sys.Clock.now()
+                let dt_s = (t_now - t_prev).to_f64().to_f32() * 1.0e-9f32
+                t_prev = t_now
+                sim_time += dt_s
+
+                let inp = gpu.vulkan.Control.window_input(win)
+                let gp = gamepad_poll(mut pad, t_now)
+                if inp.focused == 0u32 { gp = PadInput {} }
+                if (inp.keys_pressed & gpu.vulkan.WIN_PRESS_F11) != 0u32 || (gp.pressed & PAD_RB) != 0u32 {
+                    request_fullscreen(win, inp.fullscreen == 0u32)
+                }
+                // Fit the render targets to the preallocated capacity without
+                // stretching the view when the swapchain is larger than 1440p.
+                let rw = inp.width
+                let rh = inp.height
+                if rw > 2560u32 { rh = rh * 2560u32 / rw; rw = 2560u32 }
+                if rh > 1440u32 { rw = rw * 1440u32 / rh; rh = 1440u32 }
+                if rw >= 64u32 && rh >= 64u32 && (rw != cur_w || rh != cur_h) {
+                    cur_w = rw; cur_h = rh
+                    let (nc, nd) = create_render_targets(cur_w, cur_h)?
+                    let oc = std.mem.replace(mut color_tex, move nc)
+                    let od = std.mem.replace(mut depth_tex, move nd)
+                    gpu.Gpu.destroy_texture(move od)
+                    gpu.Gpu.destroy_texture(move oc)
+                    frame_idx = 0u32
+                }
+
+                if gp.rx != 0.0f32 || gp.ry != 0.0f32 {
+                    inp.drag_dx += gp.rx * 400.0f32 * dt_s
+                    inp.drag_dy += gp.ry * 240.0f32 * dt_s
+                    inp.buttons = inp.buttons | gpu.vulkan.WIN_BTN_LEFT
+                }
+                if (gp.held & PAD_UP) != 0u32 { inp.wheel_y += 16.0f32 * dt_s }
+                if (gp.held & PAD_DOWN) != 0u32 { inp.wheel_y -= 16.0f32 * dt_s }
+                if (inp.buttons & gpu.vulkan.WIN_BTN_LEFT) != 0u32 {
+                    orbit_yaw -= inp.drag_dx * 0.006f32
+                    orbit_pitch = clamp_f32(orbit_pitch + inp.drag_dy * 0.005f32, 0.06f32, 1.05f32)
+                }
+                if inp.wheel_y != 0.0f32 {
+                    cam_dist = clamp_f32(cam_dist - inp.wheel_y * 0.8f32, 5.0f32, 42.0f32)
+                }
+                if (inp.keys_pressed & gpu.vulkan.WIN_PRESS_TAB) != 0u32 || (gp.pressed & PAD_VIEW) != 0u32 {
+                    autopilot = !autopilot
+                    out_line("vice-city: GPU Autopilot -> ${if autopilot { "ON" } else { "OFF" }}")
+                }
+                if (inp.keys_pressed & gpu.vulkan.WIN_PRESS_N) != 0u32 || (gp.pressed & PAD_LB) != 0u32 {
+                    night_live = !night_live
+                    out_line("vice-city: Mood -> ${if night_live { "NEON NIGHT" } else { "MIAMI TWILIGHT" }}")
+                }
+                if (inp.keys_pressed & gpu.vulkan.WIN_PRESS_1) != 0u32 { cam_mode_live = 0u32 }
+                if (inp.keys_pressed & gpu.vulkan.WIN_PRESS_2) != 0u32 { cam_mode_live = 1u32 }
+                if (gp.pressed & PAD_X) != 0u32 { cam_mode_live = if cam_mode_live == 0u32 { 1u32 } else { 0u32 } }
+                if (inp.keys_pressed & gpu.vulkan.WIN_PRESS_R) != 0u32 || (gp.pressed & PAD_Y) != 0u32 {
+                    let fr = submit_init_worlds(hot_init, arena, 1u32, seed_ctr)?
+                    seed_ctr += 1u32
+                    gpu.Gpu.wait_fence(fr)?
+                    last_fence = fr
+                    out_line("vice-city: city traffic reset (seed=${seed_ctr - 1u32})")
+                }
+
+                // Poll `pkg/watch` for surgical per-shader live hot-reload (preserving all live vehicle positions!)
+                let _ = try { watcher.next_batch(mut batch, 0u64)?; true } catch { std.sys.IoError { .. } => false }
+                let _ = watcher.take_overflow(mut over)
+                let d_sim = false
+                let d_asp = false
+                let d_car = false
+                let d_bld = false
+                let d_sky = false
+                for ev in batch {
+                    if ev.path.ends_with("sim.blood") || ev.path.ends_with("sim_handling.blood") { d_sim = true }
+                    if ev.path.ends_with("mat_asphalt.blood") { d_asp = true }
+                    if ev.path.ends_with("mat_car_paint.blood") { d_car = true }
+                    if ev.path.ends_with("mat_building.blood") { d_bld = true }
+                    if ev.path.ends_with("mat_sky_post.blood") || ev.path.ends_with("controls.blood") { d_sky = true }
+                }
+                batch.clear()
+                over.clear()
+
+                if d_sim { out_line(reload_single_compute(mut spirv, args, "sim", "vice_city.cs_tick", "cs_tick.spv", mut hot_tick, .Some(last_fence))) }
+                if d_asp { out_line(reload_single_compute(mut spirv, args, "asphalt", "vice_city.cs_mat_asphalt", "cs_mat_asphalt.spv", mut pipes.mat_asphalt, .Some(last_fence))) }
+                if d_car { out_line(reload_single_compute(mut spirv, args, "car_paint", "vice_city.cs_mat_car_paint", "cs_mat_car_paint.spv", mut pipes.mat_car_paint, .Some(last_fence))) }
+                if d_bld { out_line(reload_single_compute(mut spirv, args, "building", "vice_city.cs_mat_building", "cs_mat_building.spv", mut pipes.mat_building, .Some(last_fence))) }
+                if d_sky { out_line(reload_single_compute(mut spirv, args, "sky", "vice_city.cs_mat_sky_post", "cs_mat_sky_post.spv", mut pipes.mat_sky_post, .Some(last_fence))) }
+
+                let _ = hot_tick.collect_retired()
+                render_pipelines_collect_retired(mut pipes)
+
+                let ibits = IN_LIVE | pad_input_bits(gp)
+                if autopilot { ibits = ibits | IN_AUTOPILOT }
+                if (inp.keys_pressed & gpu.vulkan.WIN_PRESS_H) != 0u32 { ibits = ibits | IN_HELP }
+                if (inp.keys_held & (gpu.vulkan.WIN_KEY_W | gpu.vulkan.WIN_KEY_UP)) != 0u32 { ibits = ibits | IN_THROTTLE }
+                if (inp.keys_held & (gpu.vulkan.WIN_KEY_S | gpu.vulkan.WIN_KEY_DOWN)) != 0u32 { ibits = ibits | IN_BRAKE }
+                if (inp.keys_held & (gpu.vulkan.WIN_KEY_A | gpu.vulkan.WIN_KEY_LEFT)) != 0u32 { ibits = ibits | IN_LEFT }
+                if (inp.keys_held & (gpu.vulkan.WIN_KEY_D | gpu.vulkan.WIN_KEY_RIGHT)) != 0u32 { ibits = ibits | IN_RIGHT }
+                if (inp.keys_held & gpu.vulkan.WIN_KEY_SPACE) != 0u32 { ibits = ibits | IN_HANDBRAKE }
+                if (inp.keys_held & gpu.vulkan.WIN_KEY_SHIFT) != 0u32 { ibits = ibits | IN_BOOST }
+
+                let f = submit_render_frame(
+                    hot_tick, pipes, arena, mut scene, color_tex, depth_tex,
+                    cur_w, cur_h, 0u32, true, dt_s, ibits, args.seed, tick_idx,
+                    frame_idx, orbit_yaw, orbit_pitch, cam_dist, sim_time,
+                    if night_live { 1.0f32 } else { 0.0f32 },
+                    if frame_idx == 0u32 { 0u32 } else { 1u32 },
+                    cam_mode_live,
+                )?
+                last_fence = f
+                frame_idx += 1u32
+                tick_idx += 1u32
+                frames_win += 1u64
+
+                if (inp.keys_pressed & gpu.vulkan.WIN_PRESS_P) != 0u32 || (gp.pressed & PAD_RIGHT) != 0u32 {
+                    gpu.Gpu.wait_fence(f)?
+                    let spath = std.path.join(args.live_dir, "vice-city-snap-${snap_idx}.png")
+                    snap_idx += 1u32
+                    let saved_opt: Option<()> = try gpu.vulkan.save_texture_png(color_tex, spath)
+                    if saved_opt is .Some(()) { out_line("vice-city: saved snapshot -> ${spath}") }
+                }
+
+                // The present submission already waits on the render timeline.
+                // Queue it while the GPU draws, then retire the render encoder.
+                let presented = try gpu.vulkan.Control.present_texture(win, color_tex)
+                gpu.Gpu.wait_fence(f)?
+                match presented { .Ok(()) => (), .Err(e) => fail e }
+                if stream != 0u64 {
+                    Sound.publish(stream, sound_command(arena, seed_ctr)?)
+                }
+
+                let title_dt = t_now - t_title
+                if title_dt >= 500_000_000u64 && frames_win > 0u64 {
+                    let fps = (frames_win * 1_000_000_000u64) / title_dt
+                    let vraw: [u8; 96] = [0u8; 96]
+                    let _ = gpu.Gpu.read_buffer(arena.vehicles_buf, 0u64, mut vraw)?
+                    let spd_kmh = (std.f32.from_bits(load_u32_le(vraw, 76u64)) * 3.6f32).to_u32()
+                    gpu.vulkan.Control.set_window_title(
+                        win,
+                        "MINI VICE CITY BLOCK | ${spd_kmh} km/h | 100 Cars | ${fps} FPS | sim #${hot_tick.generation()} asphalt #${pipes.mat_asphalt.generation()}",
+                    )
+                    t_title = t_now
+                    frames_win = 0u64
+                }
+            }
+            .Ok(0u8)
+        } catch { e => .Err(e) }
+        gpu.Gpu.destroy_texture(move depth_tex)
+        gpu.Gpu.destroy_texture(move color_tex)
+        match loop_res { .Ok(code) => .Ok(code), .Err(e) => fail e }
+    } catch { e => .Err(e) }
+    match rc {
+        .Ok(code) => code
+        .Err(e) => { std.sys.Stdio.eprintln("vice-city: Vulkan error: ${e}"); 1u8 }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, Sound } {
+        let args = match parse_args() {
+            .Ok(a) => a
+            .Err(msg) => {
+                std.sys.Stdio.eprintln(msg)
+                return 2u8
+            }
+        }
+        let vk_cfg = gpu.vulkan.Config {
+            enable_validation: args.validation
+            prefer_software: args.software
+            enable_fault_buffer: true
+            enable_mesh_shader: true
+            enable_subgroups: true
+            enable_ray_query: true
+            uncapped_present: true
+        }
+        let rc: Result<u8, gpu.Error> = try {
+            provide { gpu.vulkan.Sys, gpu.vulkan.Gpu.Vulkan(vk_cfg) } {
+                .Ok(run_vice_city(mut args))
+            }
+        } catch { e => .Err(e) }
+        match rc {
+            .Ok(code) => code
+            .Err(e) => {
+                std.sys.Stdio.eprintln("vice-city: Vulkan init failed: ${e}")
+                1u8
+            }
+        }
+    }
+}

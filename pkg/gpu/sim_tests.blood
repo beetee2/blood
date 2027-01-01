@@ -6,18 +6,23 @@ priv fn lru_set_gen(mut c: LruIndex, gen: u64) { c.gen = gen }
 priv fn run_copy_roundtrip() -> u32 needs { Gpu, SimGpuTape } fails { Error } {
     let src_u = BufferUsage.from_bits(BUF_COPY_DST | BUF_COPY_SRC)
     let dst_u = BufferUsage.from_bits(BUF_COPY_DST | BUF_MAP_READ)
-    let src = Gpu.create_buffer(BufferDesc { size: 16u64, usage: src_u, memory: .HostVisible })?
+    let src = Gpu.create_buffer(BufferDesc { size: 16u64, usage: src_u, memory: .HostUpload })?
     defer Gpu.destroy_buffer(move src)
-    let dst = Gpu.create_buffer(BufferDesc { size: 16u64, usage: dst_u, memory: .Readback })?
+    let dst = Gpu.create_buffer(BufferDesc { size: 16u64, usage: dst_u, memory: .HostReadback })?
     defer Gpu.destroy_buffer(move dst)
-    if src.size() != 16u64 || !(src.memory() is .HostVisible) { return 1u32 }
+    if src.size() != 16u64 || !(src.memory() is .HostUpload) || src.device_addr() == 0u64 { return 1u32 }
     if SimGpuTape.live_buffers() != 2u64 { return 2u32 }
+
+    // Bounds-checked BDA slice helpers.
+    if src.slice_bytes<u32>(0u64, 4u32, 4u64) is .None { return 21u32 }
+    if src.slice_bytes<u32>(4u64, 4u32, 4u64) is .Some(_) { return 22u32 }
+    if src.mut_slice_bytes<u32>(0u64, 4u32, 4u64) is .None { return 23u32 }
 
     let payload: [u8; 8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
     Gpu.write_buffer(mut src, 4u64, payload)?
 
     // Discarded encoder must not mutate dst.
-    let enc_drop = Gpu.begin_encoder()?
+    let enc_drop = Gpu.begin_encoder(.Transfer)?
     let drop_ok = (try { Gpu.copy_buffer(mut enc_drop, src, 4u64, dst, 0u64, 8u64)?; Option<Error>.None } catch { e => Option.Some(e) }) is .None
     Gpu.discard_encoder(move enc_drop)
     if !drop_ok { return 3u32 }
@@ -26,10 +31,10 @@ priv fn run_copy_roundtrip() -> u32 needs { Gpu, SimGpuTape } fails { Error } {
     if out[0] != 0u8 || out[7] != 0u8 { return 5u32 }
 
     // Submitted encoder copies bytes cleanly.
-    let enc = Gpu.begin_encoder()?
+    let enc = Gpu.begin_encoder(.Transfer)?
     let cp_ok = (try { Gpu.copy_buffer(mut enc, src, 4u64, dst, 0u64, 8u64)?; Option<Error>.None } catch { e => Option.Some(e) }) is .None
     let cmd = Gpu.finish(move enc)?
-    let fence = Gpu.submit(move cmd)?
+    let fence = Gpu.submit(move cmd, [])?
     if !cp_ok || !Gpu.poll_fence(fence) { return 6u32 }
     if Gpu.read_buffer(dst, 0u64, mut out)? != 8u64 { return 7u32 }
     for i in 0..8 { if out[i] != payload[i] { return 8u32 } }
@@ -45,13 +50,34 @@ test "Gpu.Sim copies buffer bytes only on submit and preserves zero-leak counts"
     }
 }
 
-priv fn run_validation_errors() -> u32 needs { Gpu } fails { Error } {
+priv fn run_validation_and_rebar() -> u32 needs { Gpu, SimGpuTape } fails { Error } {
     if !(try { let b = Gpu.create_buffer(BufferDesc { size: 0u64, usage: BufferUsage.from_bits(BUF_COPY_DST) })?; Gpu.destroy_buffer(move b); false } catch { e => e is .InvalidDesc }) { return 1u32 }
-    if !(try { let b = Gpu.create_buffer(BufferDesc { size: 16u64, usage: BufferUsage.from_bits(BUF_MAP_READ | BUF_UNIFORM) })?; Gpu.destroy_buffer(move b); false } catch { e => e is .InvalidUsage }) { return 2u32 }
     if !(try { let b = Gpu.create_buffer(BufferDesc { size: 16u64, usage: BufferUsage.from_bits(0x8000_0000u32) })?; Gpu.destroy_buffer(move b); false } catch { e => e is .InvalidDesc }) { return 3u32 }
     if !(try { let t = Gpu.create_texture(TextureDesc { width: 4u32, height: 4u32, format: .Bgra8UnormSrgb, usage: TextureUsage.from_bits(TEX_STORAGE) })?; Gpu.destroy_texture(move t); false } catch { e => e is .InvalidUsage }) { return 4u32 }
     if !(try { let t = Gpu.create_texture(TextureDesc { width: 4u32, height: 4u32, format: .Rgba8Unorm, usage: TextureUsage.from_bits(TEX_SAMPLED), samples: 4u32 })?; Gpu.destroy_texture(move t); false } catch { e => e is .InvalidUsage }) { return 5u32 }
-    if !(try { let s = Gpu.compile_shader(.Wgsl, [])?; Gpu.destroy_shader(move s); false } catch { e => e is .InvalidShader }) { return 6u32 }
+    if !(try { let s = Gpu.compile_shader(.Spirv, [])?; Gpu.destroy_shader(move s); false } catch { e => e is .InvalidShader }) { return 6u32 }
+    if !(try { let sm = Gpu.create_sampler(SamplerDesc { max_anisotropy: 0u8 })?; Gpu.destroy_sampler(move sm); false } catch { e => e is .InvalidDesc }) { return 61u32 }
+
+    // ReBAR / UMA: BUF_MAP_WRITE | BUF_STORAGE | BUF_DEVICE_ADDR IS ALLOWED and supports direct write_buffer!
+    let rebar = Gpu.create_buffer(BufferDesc {
+        size: 32u64
+        usage: BufferUsage.from_bits(BUF_MAP_WRITE | BUF_MAP_READ | BUF_STORAGE | BUF_DEVICE_ADDR)
+        memory: .HostUpload
+    })?
+    defer Gpu.destroy_buffer(move rebar)
+    if rebar.device_addr() == 0u64 { return 62u32 }
+    let wdata: [u8; 4] = [9u8, 8u8, 7u8, 6u8]
+    Gpu.write_buffer(mut rebar, 0u64, wdata)?
+    let rdata: [u8; 4] = [0u8; 4]
+    if Gpu.read_buffer(rebar, 0u64, mut rdata)? != 4u64 || rdata[0] != 9u8 || rdata[3] != 6u8 { return 63u32 }
+
+    // Samplers & bindless texture slots.
+    let smp = Gpu.create_sampler(SamplerDesc {})?
+    defer Gpu.destroy_sampler(move smp)
+    if !smp.id().is_valid() || SimGpuTape.live_samplers() != 1u64 { return 64u32 }
+    let stex = Gpu.create_texture(TextureDesc { width: 4u32, height: 4u32, format: .Rgba8Unorm, usage: TextureUsage.from_bits(TEX_SAMPLED | TEX_STORAGE) })?
+    defer Gpu.destroy_texture(move stex)
+    if !stex.tex2d().is_valid() || !stex.storage_tex2d().is_valid() { return 65u32 }
 
     let b = Gpu.create_buffer(BufferDesc { size: 16u64, usage: BufferUsage.from_bits(BUF_COPY_DST | BUF_COPY_SRC) })?
     defer Gpu.destroy_buffer(move b)
@@ -59,19 +85,19 @@ priv fn run_validation_errors() -> u32 needs { Gpu } fails { Error } {
     if !(try { Gpu.write_buffer(mut b, 2u64, four)?; false } catch { e => e is .Unaligned }) { return 7u32 }
     if !(try { Gpu.write_buffer(mut b, 16u64, four)?; false } catch { e => e is .OutOfBounds }) { return 8u32 }
 
-    let enc = Gpu.begin_encoder()?
+    let enc = Gpu.begin_encoder(.Graphics)?
     let self_err = try { Gpu.copy_buffer(mut enc, b, 0u64, b, 4u64, 4u64)?; false } catch { e => e is .InvalidUsage }
     Gpu.discard_encoder(move enc)
     if !self_err { return 9u32 }
     0u32
 }
 
-test "Gpu.Sim rejects invalid descriptors, usage, alignment, bounds, and self-copy" {
+test "Gpu.Sim allows ReBAR BUF_MAP_WRITE|BUF_STORAGE and validates descriptors, samplers, alignment, bounds" {
     provide { Gpu.Sim } {
         assert (TextureDesc { width: 4u32, height: 4u32, format: .Rgba8Unorm, usage: TextureUsage.from_bits(TEX_SAMPLED), mip_levels: 0xFFFF_FFFFu32 }).total_bytes() is .None
-        let res: Result<u32, Error> = try { Result.Ok(run_validation_errors()?) } catch { e => Result.Err(e) }
+        let res: Result<u32, Error> = try { Result.Ok(run_validation_and_rebar()?) } catch { e => Result.Err(e) }
         assert res == Result.Ok(0u32)
-        assert SimGpuTape.live_buffers() == 0u64 && SimGpuTape.live_textures() == 0u64 && SimGpuTape.live_shaders() == 0u64
+        assert SimGpuTape.live_buffers() == 0u64 && SimGpuTape.live_textures() == 0u64 && SimGpuTape.live_samplers() == 0u64 && SimGpuTape.live_shaders() == 0u64
     }
 }
 
@@ -93,12 +119,12 @@ priv fn run_tex_roundtrip() -> u32 needs { Gpu } fails { Error } {
     let _ = std.slice.copy_bytes(mut stage[256u64..264u64], r1)
     Gpu.write_buffer(mut up, 0u64, stage.view_of())?
 
-    let enc = Gpu.begin_encoder()?
+    let enc = Gpu.begin_encoder(.Transfer)?
     let bad_align = try { Gpu.copy_buf_to_tex(mut enc, up, 0u64, bad_lay, tex)?; false } catch { e => e is .Unaligned }
     let ok1 = (try { Gpu.copy_buf_to_tex(mut enc, up, 0u64, lay, tex)?; Option<Error>.None } catch { e => Option.Some(e) }) is .None
     let ok2 = (try { Gpu.copy_tex_to_buf(mut enc, tex, dn, 0u64, lay)?; Option<Error>.None } catch { e => Option.Some(e) }) is .None
     let cmd = Gpu.finish(move enc)?
-    let _ = Gpu.submit(move cmd)?
+    let _ = Gpu.submit(move cmd, [])?
     if !bad_align || !ok1 || !ok2 { return 3u32 }
 
     let got = Vec.filled(sz, 0u8)
@@ -119,33 +145,59 @@ priv fn run_fences_faults_loss() -> u32 needs { Gpu, SimGpuTape } fails { Error 
     SimGpuTape.set_auto_complete(false)
     SimGpuTape.inject_fault(.BeginCompute, 1u32, 1u32)
 
-    let sh = Gpu.compile_shader(.Wgsl, b"@compute @workgroup_size(1) fn main() {}")?
+    let sh = Gpu.compile_shader(.Spirv, b"spv_compute_bytes")?
     defer Gpu.destroy_shader(move sh)
-    let pipe = Gpu.create_compute_pipeline(sh, "main")?
+    let pipe = Gpu.create_compute_pipeline(sh, "main", 16u32)?
     defer Gpu.destroy_compute_pipeline(move pipe)
+    let ind = Gpu.create_buffer(BufferDesc { size: 32u64, usage: BufferUsage.from_bits(BUF_INDIRECT | BUF_STORAGE) })?
+    defer Gpu.destroy_buffer(move ind)
 
-    let e1 = Gpu.begin_encoder()?
-    let cp1 = Gpu.begin_compute(move e1)?
+    // Transfer queue rejects compute pass.
+    let e_xfer = Gpu.begin_encoder(.Transfer)?
+    let xfer_rej = try { let cp = Gpu.begin_compute(move e_xfer, ComputePassDesc {})?; let eb = Gpu.end_compute(move cp)?; Gpu.discard_encoder(move eb); false } catch { e => e is .InvalidUsage }
+    if !xfer_rej { return 99u32 }
+
+    // A rejected descriptor pool must release the consumed encoder without taking a fault.
+    SimGpuTape.set_caps(DeviceCaps { descriptor_indexing: false })
+    let limited = Gpu.begin_encoder(.AsyncCompute)?
+    let rejected = try {
+        let pass = Gpu.begin_compute(move limited, ComputePassDesc { dynamic_descriptor_pool: true })?
+        let encoder = Gpu.end_compute(move pass)?
+        Gpu.discard_encoder(move encoder)
+        false
+    } catch { e => e is .CapabilityUnsupported }
+    if !rejected || SimGpuTape.live_encoders() != 0 { return 98u32 }
+    SimGpuTape.set_caps(DeviceCaps {})
+
+    let e1 = Gpu.begin_encoder(.AsyncCompute)?
+    let cp1 = Gpu.begin_compute(move e1, ComputePassDesc {})?
     let no_pipe = try { Gpu.dispatch(mut cp1, 1u32, 1u32, 1u32)?; false } catch { e => e is .InvalidPipeline }
     let ok_p = (try { Gpu.set_compute_pipeline(mut cp1, pipe)?; Option<Error>.None } catch { e => Option.Some(e) }) is .None
+    let push_ok_bytes: [u8; 16] = [0u8; 16]
+    let push_big_bytes: [u8; 20] = [0u8; 20]
+    let ok_pc = (try { Gpu.push_compute_constants(mut cp1, push_ok_bytes)?; Option<Error>.None } catch { e => Option.Some(e) }) is .None
+    let big_pc = try { Gpu.push_compute_constants(mut cp1, push_big_bytes)?; false } catch { e => e is .PushTooLarge }
     let ok_d = (try { Gpu.dispatch(mut cp1, 4u32, 2u32, 1u32)?; Option<Error>.None } catch { e => Option.Some(e) }) is .None
+    let ok_di = (try { Gpu.dispatch_indirect(mut cp1, ind, 0u64)?; Option<Error>.None } catch { e => Option.Some(e) }) is .None
     let e1b = Gpu.end_compute(move cp1)?
     let c1 = Gpu.finish(move e1b)?
-    let f1 = Gpu.submit(move c1)?
-    if !no_pipe || !ok_p || !ok_d { return 1u32 }
+    let f1 = Gpu.submit(move c1, [])?
+    if !no_pipe || !ok_p || !ok_pc || !big_pc || !ok_d || !ok_di { return 1u32 }
     if Gpu.poll_fence(f1) || SimGpuTape.in_flight_fences() != 1u64 { return 2u32 }
+    if Gpu.last_pass_stats().compute_invocations != 9u64 { return 21u32 }
 
     // Second compute pass hits injected fault and consumes encoder cleanly.
-    let e2 = Gpu.begin_encoder()?
-    let faulted = try { let cp2 = Gpu.begin_compute(move e2)?; let e2b = Gpu.end_compute(move cp2)?; Gpu.discard_encoder(move e2b); false } catch { e => e is .EncoderFailed }
+    let e2 = Gpu.begin_encoder(.AsyncCompute)?
+    let faulted = try { let cp2 = Gpu.begin_compute(move e2, ComputePassDesc {})?; let e2b = Gpu.end_compute(move cp2)?; Gpu.discard_encoder(move e2b); false } catch { e => e is .EncoderFailed }
     if !faulted { return 3u32 }
 
     if !SimGpuTape.complete_fence(f1) { return 4u32 }
     if !Gpu.poll_fence(f1) || SimGpuTape.in_flight_fences() != 0u64 { return 5u32 }
 
-    let e3 = Gpu.begin_encoder()?
+    // Submit waiting on f1 succeeds.
+    let e3 = Gpu.begin_encoder(.Graphics)?
     let c3 = Gpu.finish(move e3)?
-    let f2 = Gpu.submit(move c3)?
+    let f2 = Gpu.submit(move c3, [f1])?
     let g0 = Gpu.device_gen()
     if SimGpuTape.recover_device() { return 60u32 }
     SimGpuTape.trigger_device_loss()
@@ -154,65 +206,104 @@ priv fn run_fences_faults_loss() -> u32 needs { Gpu, SimGpuTape } fails { Error 
     let lost_wait2 = try { Gpu.wait_fence(f2)?; false } catch { e => e is .DeviceLost }
     if !lost_wait1 || !lost_wait2 || Gpu.poll_fence(f2) { return 6u32 }
     if !SimGpuTape.recover_device() || Gpu.device_gen() != g0 + 1u64 { return 7u32 }
-    let stale_pipe = try { let p = Gpu.create_compute_pipeline(sh, "main")?; Gpu.destroy_compute_pipeline(move p); false } catch { e => e is .InvalidHandle }
+    let stale_pipe = try { let p = Gpu.create_compute_pipeline(sh, "main", 0u32)?; Gpu.destroy_compute_pipeline(move p); false } catch { e => e is .InvalidHandle }
     if !stale_pipe { return 8u32 }
     0u32
 }
 
-test "Gpu.Sim supports deferred fences, fault injection, and device loss recovery" {
+test "Gpu.Sim supports deferred fences, compute push constants, indirect dispatch, fault injection, and device loss" {
     provide { Gpu.Sim } {
         let res: Result<u32, Error> = try { Result.Ok(run_fences_faults_loss()?) } catch { e => Result.Err(e) }
+        assert SimGpuTape.live_encoders() == 0
         assert res == Result.Ok(0u32)
-        assert SimGpuTape.live_pipelines() == 0u64 && SimGpuTape.live_shaders() == 0u64
+        assert SimGpuTape.live_pipelines() == 0u64 && SimGpuTape.live_shaders() == 0u64 && SimGpuTape.live_buffers() == 0u64
     }
 }
 
 priv fn run_render_pass() -> u32 needs { Gpu, SimGpuTape } fails { Error } {
-    SimGpuTape.set_max_alloc_bytes(1024u64)
-    if !(try { let b = Gpu.create_buffer(BufferDesc { size: 2048u64, usage: BufferUsage.from_bits(BUF_STORAGE) })?; Gpu.destroy_buffer(move b); false } catch { e => e is .OutOfMemory }) { return 1u32 }
+    SimGpuTape.set_max_alloc_bytes(2048u64)
+    if !(try { let b = Gpu.create_buffer(BufferDesc { size: 4096u64, usage: BufferUsage.from_bits(BUF_STORAGE) })?; Gpu.destroy_buffer(move b); false } catch { e => e is .OutOfMemory }) { return 1u32 }
 
     let .Some(bad_sc) = DeviceBox.new(0u32, 0u32, 20u32, 16u32) else { return 2u32 }
     let vb = Gpu.create_buffer(BufferDesc { size: 64u64, usage: BufferUsage.from_bits(BUF_VERTEX | BUF_COPY_DST) })?
     defer Gpu.destroy_buffer(move vb)
     let ib = Gpu.create_buffer(BufferDesc { size: 32u64, usage: BufferUsage.from_bits(BUF_INDEX | BUF_COPY_DST) })?
     defer Gpu.destroy_buffer(move ib)
-    let ub = Gpu.create_buffer(BufferDesc { size: 64u64, usage: BufferUsage.from_bits(BUF_UNIFORM | BUF_COPY_DST) })?
-    defer Gpu.destroy_buffer(move ub)
+    let ind = Gpu.create_buffer(BufferDesc { size: 64u64, usage: BufferUsage.from_bits(BUF_INDIRECT | BUF_COPY_DST) })?
+    defer Gpu.destroy_buffer(move ind)
+    let cnt = Gpu.create_buffer(BufferDesc { size: 16u64, usage: BufferUsage.from_bits(BUF_INDIRECT | BUF_COPY_DST) })?
+    defer Gpu.destroy_buffer(move cnt)
     let rt = Gpu.create_texture(TextureDesc { width: 16u32, height: 16u32, format: .Bgra8UnormSrgb, usage: TextureUsage.from_bits(TEX_RENDER_ATTACHMENT) })?
     defer Gpu.destroy_texture(move rt)
-    let sh = Gpu.compile_shader(.Msl, b"vertex void vs() {} fragment void fs() {}")?
-    defer Gpu.destroy_shader(move sh)
-    let pipe = Gpu.create_render_pipeline(sh, "vs", "fs", RenderPipelineDesc { color_format: .Bgra8UnormSrgb, vertex_stride: 16u32 })?
+    let depth = Gpu.create_texture(TextureDesc { width: 16u32, height: 16u32, format: .Depth32Float, usage: TextureUsage.from_bits(TEX_RENDER_ATTACHMENT) })?
+    defer Gpu.destroy_texture(move depth)
+    let vs = Gpu.compile_shader(.Spirv, b"vs_spv")?
+    defer Gpu.destroy_shader(move vs)
+    let fs = Gpu.compile_shader(.Spirv, b"fs_spv")?
+    defer Gpu.destroy_shader(move fs)
+    let pipe = Gpu.create_render_pipeline(
+        vs, "vs", fs, "fs",
+        RenderPipelineDesc {
+            color_format: .Bgra8UnormSrgb
+            depth_format: .Some(.Depth32Float)
+            vertex_stride: 16u32
+            push_bytes: 32u32
+            depth_write: true
+            depth_compare: .GreaterEqual
+        },
+    )?
     defer Gpu.destroy_render_pipeline(move pipe)
 
-    let bgb = Gpu.begin_bind_group()?
-    let ok_bind = (try { Gpu.bind_buffer(mut bgb, 0u32, ub, 0u64, 64u64)?; Option<Error>.None } catch { e => Option.Some(e) }) is .None
-    let bg = Gpu.build_bind_group(move bgb)?
-    defer Gpu.destroy_bind_group(move bg)
-    if !ok_bind || SimGpuTape.live_bind_groups() != 1u64 { return 3u32 }
-
-    let enc = Gpu.begin_encoder()?
-    let rp = Gpu.begin_render(move enc, rt, .Clear, .Store, ClearColor {})?
+    let enc = Gpu.begin_encoder(.Graphics)?
+    let rp = Gpu.begin_render_depth(move enc, rt, depth, RenderPassDesc { depth_clear: 0.0f32 })?
     let c1 = try { Gpu.set_scissor(mut rp, bad_sc)?; false } catch { e => e is .OutOfBounds }
     let c2 = (try { Gpu.set_render_pipeline(mut rp, pipe)?; Option<Error>.None } catch { e => Option.Some(e) }) is .None
-    let c3 = (try { Gpu.set_render_bind_group(mut rp, 0u32, bg)?; Option<Error>.None } catch { e => Option.Some(e) }) is .None
+    let push_data: [u8; 32] = [0u8; 32]
+    let c3 = (try { Gpu.push_render_constants(mut rp, push_data)?; Option<Error>.None } catch { e => Option.Some(e) }) is .None
     let c4 = (try { Gpu.set_vertex_buffer(mut rp, 0u32, vb, 0u64, 64u64)?; Option<Error>.None } catch { e => Option.Some(e) }) is .None
     let c5 = try { Gpu.draw_indexed(mut rp, 6u32, 1u32, 0u32, 0i32, 0u32)?; false } catch { e => e is .InvalidPipeline }
     let c6 = (try { Gpu.set_index_buffer(mut rp, ib, .U32, 0u64, 32u64)?; Option<Error>.None } catch { e => Option.Some(e) }) is .None
     let c7 = (try { Gpu.draw(mut rp, 3u32, 1u32, 0u32, 0u32)?; Option<Error>.None } catch { e => Option.Some(e) }) is .None
     let c8 = (try { Gpu.draw_indexed(mut rp, 6u32, 2u32, 0u32, 0i32, 0u32)?; Option<Error>.None } catch { e => Option.Some(e) }) is .None
+    let c9 = (try { Gpu.draw_indirect(mut rp, ind, 0u64, 2u32, 16u32)?; Option<Error>.None } catch { e => Option.Some(e) }) is .None
+    let c10 = (try { Gpu.draw_indexed_indirect(mut rp, ind, 0u64, 2u32, 20u32)?; Option<Error>.None } catch { e => Option.Some(e) }) is .None
+    let c11 = (try { Gpu.draw_indexed_indirect_count(mut rp, ind, 0u64, cnt, 0u64, 2u32, 20u32)?; Option<Error>.None } catch { e => Option.Some(e) }) is .None
     let enc2 = Gpu.end_render(move rp)?
     let cmd = Gpu.finish(move enc2)?
-    let f = Gpu.submit(move cmd)?
-    if !(c1 && c2 && c3 && c4 && c5 && c6 && c7 && c8 && Gpu.poll_fence(f)) { return 4u32 }
+    let f = Gpu.submit(move cmd, [])?
+    let stats = Gpu.last_pass_stats()
+    if !(c1 && c2 && c3 && c4 && c5 && c6 && c7 && c8 && c9 && c10 && c11 && Gpu.poll_fence(f)) { return 4u32 }
+    if stats.input_vertices != 15u64 || stats.input_primitives != 5u64 || stats.gpu_ns == 0u64 { return 5u32 }
+
+    // Capability gating: disabling draw_indirect_count rejects draw_indexed_indirect_count with CapabilityUnsupported.
+    if !Gpu.supports(.DrawIndirectCount) || Gpu.supports(.MeshShader) { return 51u32 }
+    SimGpuTape.set_caps(DeviceCaps { draw_indirect_count: false, descriptor_indexing: false })
+    if Gpu.supports(.DrawIndirectCount) || Gpu.supports(.UnboundedDescriptorIndexing) { return 52u32 }
+    let enc_cap = Gpu.begin_encoder(.Graphics)?
+    let dyn_rej = try {
+        let rpx = Gpu.begin_render(move enc_cap, rt, RenderPassDesc { dynamic_descriptor_pool: true })?
+        let ex = Gpu.end_render(move rpx)?
+        Gpu.discard_encoder(move ex)
+        false
+    } catch { e => e is .CapabilityUnsupported }
+    if !dyn_rej { return 6u32 }
+
+    let enc_ind = Gpu.begin_encoder(.Graphics)?
+    let rp_ind = Gpu.begin_render_depth(move enc_ind, rt, depth, RenderPassDesc {})?
+    let _ = try Gpu.set_render_pipeline(mut rp_ind, pipe)
+    let _ = try Gpu.set_index_buffer(mut rp_ind, ib, .U32, 0u64, 32u64)
+    let ind_cap_rej = try { Gpu.draw_indexed_indirect_count(mut rp_ind, ind, 0u64, cnt, 0u64, 1u32, 20u32)?; false } catch { e => e is .CapabilityUnsupported }
+    let enc_ind2 = Gpu.end_render(move rp_ind)?
+    Gpu.discard_encoder(move enc_ind2)
+    if !ind_cap_rej { return 7u32 }
     0u32
 }
 
-test "Gpu.Sim exercises render pass, bind group builder, scissor, and OOM cap" {
+test "Gpu.Sim exercises depth render pass, push constants, indirect draws, caps gating, and pass stats" {
     provide { Gpu.Sim } {
         let res: Result<u32, Error> = try { Result.Ok(run_render_pass()?) } catch { e => Result.Err(e) }
         assert res == Result.Ok(0u32)
-        assert SimGpuTape.live_bind_groups() == 0u64 && SimGpuTape.live_bind_builders() == 0u64 && SimGpuTape.live_encoders() == 0u64 && SimGpuTape.live_buffers() == 0u64 && SimGpuTape.live_textures() == 0u64
+        assert SimGpuTape.live_encoders() == 0u64 && SimGpuTape.live_buffers() == 0u64 && SimGpuTape.live_textures() == 0u64
     }
 }
 
@@ -222,37 +313,22 @@ priv fn run_atomic_and_bounds() -> u32 needs { Gpu, SimGpuTape } fails { Error }
     defer Gpu.destroy_buffer(move src)
     let dst = Gpu.create_buffer(BufferDesc { size: 16u64, usage: BufferUsage.from_bits(BUF_COPY_DST | BUF_MAP_READ) })?
     defer Gpu.destroy_buffer(move dst)
-    let ub = Gpu.create_buffer(BufferDesc { size: 256u64, usage: BufferUsage.from_bits(BUF_UNIFORM) })?
-    defer Gpu.destroy_buffer(move ub)
     let rt = Gpu.create_texture(TextureDesc { width: 4u32, height: 4u32, format: .Rgba8Unorm, usage: TextureUsage.from_bits(TEX_RENDER_ATTACHMENT | TEX_SAMPLED) })?
     defer Gpu.destroy_texture(move rt)
-    let sh = Gpu.compile_shader(.Wgsl, b"fn vs() {} fn fs() {}")?
+    let sh = Gpu.compile_shader(.Spirv, b"spv_vs_fs")?
     defer Gpu.destroy_shader(move sh)
-    let pipe = Gpu.create_render_pipeline(sh, "vs", "fs", RenderPipelineDesc { color_format: .Rgba8Unorm, vertex_stride: 16u32 })?
+    let pipe = Gpu.create_render_pipeline(sh, "vs", sh, "fs", RenderPipelineDesc { color_format: .Rgba8Unorm, vertex_stride: 16u32 })?
     defer Gpu.destroy_render_pipeline(move pipe)
-    let bad_fmt_pipe = Gpu.create_render_pipeline(sh, "vs", "fs", RenderPipelineDesc { color_format: .Bgra8UnormSrgb })?
+    let bad_fmt_pipe = Gpu.create_render_pipeline(sh, "vs", sh, "fs", RenderPipelineDesc { color_format: .Bgra8UnormSrgb })?
     defer Gpu.destroy_render_pipeline(move bad_fmt_pipe)
-    let depth_pipe = Gpu.create_render_pipeline(sh, "vs", "fs", RenderPipelineDesc { color_format: .Rgba8Unorm, depth_format: .Some(.Depth32Float) })?
+    let depth_pipe = Gpu.create_render_pipeline(sh, "vs", sh, "fs", RenderPipelineDesc { color_format: .Rgba8Unorm, depth_format: .Some(.Depth32Float) })?
     defer Gpu.destroy_render_pipeline(move depth_pipe)
-    let fb_b = Gpu.begin_bind_group()?
-    let fb_ok = (try { Gpu.bind_texture(mut fb_b, 0u32, rt)?; Option<Error>.None } catch { e => Option.Some(e) }) is .None
-    let fb_g = Gpu.build_bind_group(move fb_b)?
-    defer Gpu.destroy_bind_group(move fb_g)
-    if !fb_ok { return 30u32 }
 
     let data: [u8; 4] = [42u8, 43u8, 44u8, 45u8]
     Gpu.write_buffer(mut src, 0u64, data)?
 
-    // Excess mip count, duplicate bind-group binding, and unaligned uniform offset rejected.
     if !(try { let t = Gpu.create_texture(TextureDesc { width: 4u32, height: 4u32, format: .Rgba8Unorm, usage: TextureUsage.from_bits(TEX_SAMPLED), mip_levels: 4u32 })?; Gpu.destroy_texture(move t); false } catch { e => e is .InvalidDesc }) { return 3u32 }
-    let bgb = Gpu.begin_bind_group()?
-    let b_ok = (try { Gpu.bind_buffer(mut bgb, 0u32, ub, 0u64, 16u64)?; Option<Error>.None } catch { e => Option.Some(e) }) is .None
-    let b_dup = try { Gpu.bind_buffer(mut bgb, 0u32, ub, 0u64, 16u64)?; false } catch { e => e is .InvalidUsage }
-    let b_aln = try { Gpu.bind_buffer(mut bgb, 1u32, ub, 16u64, 16u64)?; false } catch { e => e is .Unaligned }
-    Gpu.discard_bind_group(move bgb)
-    if !b_ok || !b_dup || !b_aln || SimGpuTape.live_bind_builders() != 0u64 { return 4u32 }
 
-    // Record copy + render referencing tmp, also verify pipeline/target mismatch and OOB draw, then destroy tmp before submit.
     let cp_ok = false
     let mm = false
     let sp = false
@@ -263,12 +339,11 @@ priv fn run_atomic_and_bounds() -> u32 needs { Gpu, SimGpuTape } fails { Error }
     let cmd = {
         let tmp = Gpu.create_buffer(BufferDesc { size: 16u64, usage: BufferUsage.from_bits(BUF_VERTEX | BUF_COPY_DST) })?
         defer Gpu.destroy_buffer(move tmp)
-        let enc = Gpu.begin_encoder()?
+        let enc = Gpu.begin_encoder(.Graphics)?
         cp_ok = (try { Gpu.copy_buffer(mut enc, src, 0u64, dst, 0u64, 4u64)?; Option<Error>.None } catch { e => Option.Some(e) }) is .None
-        let rp = Gpu.begin_render(move enc, rt, .Clear, .Store, ClearColor {})?
+        let rp = Gpu.begin_render(move enc, rt, RenderPassDesc {})?
         mm = (try { Gpu.set_render_pipeline(mut rp, bad_fmt_pipe)?; false } catch { e => e is .InvalidPipeline })
             && (try { Gpu.set_render_pipeline(mut rp, depth_pipe)?; false } catch { e => e is .InvalidPipeline })
-            && (try { Gpu.set_render_bind_group(mut rp, 0u32, fb_g)?; false } catch { e => e is .InvalidUsage })
         sp = (try { Gpu.set_render_pipeline(mut rp, pipe)?; Option<Error>.None } catch { e => Option.Some(e) }) is .None
         no_vb = try { Gpu.draw(mut rp, 1u32, 1u32, 0u32, 0u32)?; false } catch { e => e is .InvalidUsage }
         svb = (try { Gpu.set_vertex_buffer(mut rp, 0u32, tmp, 0u64, 16u64)?; Option<Error>.None } catch { e => Option.Some(e) }) is .None
@@ -277,13 +352,11 @@ priv fn run_atomic_and_bounds() -> u32 needs { Gpu, SimGpuTape } fails { Error }
         let enc2 = Gpu.end_render(move rp)?
         Gpu.finish(move enc2)?
     }
-    let sub_err = try { let _ = Gpu.submit(move cmd)?; false } catch { e => e is .InvalidHandle }
+    let sub_err = try { let _ = Gpu.submit(move cmd, [])?; false } catch { e => e is .InvalidHandle }
     if !(cp_ok && mm && sp && no_vb && svb && oob_v && ok_v && sub_err) { return 5u32 }
-    // Earlier copy in the same failed submission must NOT have mutated dst.
     let out: [u8; 4] = [0xAAu8; 4]
     let _ = Gpu.read_buffer(dst, 0u64, mut out)?
     if out[0] != 0u8 || SimGpuTape.live_encoders() != 0u64 { return 6u32 }
-    // Foreign-epoch fence is rejected.
     let foreign = Fence { epoch: 99u64, device_gen: 1u64, serial: 1u64 }
     if Gpu.poll_fence(foreign) || SimGpuTape.complete_fence(foreign) { return 7u32 }
     if !(try { Gpu.wait_fence(foreign)?; false } catch { e => e is .InvalidHandle }) { return 8u32 }
@@ -294,10 +367,10 @@ test "Gpu.Sim enforces atomic submit rollback, epoch isolation, mip bounds, and 
     provide { Gpu.Sim } {
         let res: Result<u32, Error> = try { Result.Ok(run_atomic_and_bounds()?) } catch { e => Result.Err(e) }
         assert res == Result.Ok(0u32)
-        assert SimGpuTape.live_buffers() == 0u64 && SimGpuTape.live_textures() == 0u64 && SimGpuTape.live_pipelines() == 0u64
-        assert SimGpuTape.live_bind_builders() == 0u64 && SimGpuTape.live_bind_groups() == 0u64 && SimGpuTape.live_encoders() == 0u64
+        assert SimGpuTape.live_buffers() == 0u64 && SimGpuTape.live_textures() == 0u64 && SimGpuTape.live_pipelines() == 0u64 && SimGpuTape.live_encoders() == 0u64
     }
 }
+
 priv fn run_nested_scope_isolation() -> u32 needs { Gpu, SimGpuTape } fails { Error } {
     let outer_id = SimGpuTape.issuer_id()
     if (outer_id & SIM_ISSUER_TAG) == 0u64 { return 1u32 }
@@ -306,13 +379,13 @@ priv fn run_nested_scope_isolation() -> u32 needs { Gpu, SimGpuTape } fails { Er
     if (outer_buf.raw & SIM_HANDLE_TAG) == 0u64 || outer_buf.issuer != outer_id { return 2u32 }
     let outer_tex = Gpu.create_texture(TextureDesc { width: 4u32, height: 4u32, format: .Rgba8Unorm, usage: TextureUsage.from_bits(TEX_RENDER_ATTACHMENT) })?
     defer Gpu.destroy_texture(move outer_tex)
-    let outer_sh = Gpu.compile_shader(.Wgsl, b"@compute @workgroup_size(1) fn main() {}")?
+    let outer_sh = Gpu.compile_shader(.Spirv, b"outer_spv")?
     defer Gpu.destroy_shader(move outer_sh)
     let seed: [u8; 4] = [11u8, 22u8, 33u8, 44u8]
     Gpu.write_buffer(mut outer_buf, 0u64, seed)?
-    let oe = Gpu.begin_encoder()?
+    let oe = Gpu.begin_encoder(.Graphics)?
     let oc = Gpu.finish(move oe)?
-    let outer_fence = Gpu.submit(move oc)?
+    let outer_fence = Gpu.submit(move oc, [])?
 
     let inner_code = provide { Gpu.Sim } {
         let inner_id = SimGpuTape.issuer_id()
@@ -329,10 +402,10 @@ priv fn run_nested_scope_isolation() -> u32 needs { Gpu, SimGpuTape } fails { Er
             let w_rej = try { Gpu.write_buffer(mut outer_buf, 0u64, seed)?; false } catch { e => e is .InvalidHandle }
             let scratch: [u8; 4] = [0u8; 4]
             let r_rej = try { let _ = Gpu.read_buffer(outer_buf, 0u64, mut scratch)?; false } catch { e => e is .InvalidHandle }
-            let p_rej = try { let p = Gpu.create_compute_pipeline(outer_sh, "main")?; Gpu.destroy_compute_pipeline(move p); false } catch { e => e is .InvalidHandle }
-            let ie = Gpu.begin_encoder()?
+            let p_rej = try { let p = Gpu.create_compute_pipeline(outer_sh, "main", 0u32)?; Gpu.destroy_compute_pipeline(move p); false } catch { e => e is .InvalidHandle }
+            let ie = Gpu.begin_encoder(.Graphics)?
             let c_rej = try { Gpu.copy_buffer(mut ie, outer_buf, 0u64, ib, 0u64, 4u64)?; false } catch { e => e is .InvalidHandle }
-            let br_rej = try { let rp = Gpu.begin_render(move ie, outer_tex, .Clear, .Store, ClearColor {})?; let ie2 = Gpu.end_render(move rp)?; Gpu.discard_encoder(move ie2); false } catch { e => e is .InvalidHandle }
+            let br_rej = try { let rp = Gpu.begin_render(move ie, outer_tex, RenderPassDesc {})?; let ie2 = Gpu.end_render(move rp)?; Gpu.discard_encoder(move ie2); false } catch { e => e is .InvalidHandle }
             let f_poll = Gpu.poll_fence(outer_fence)
             let f_cmp = SimGpuTape.complete_fence(outer_fence)
             let f_wait = try { Gpu.wait_fence(outer_fence)?; false } catch { e => e is .InvalidHandle }
@@ -344,7 +417,6 @@ priv fn run_nested_scope_isolation() -> u32 needs { Gpu, SimGpuTape } fails { Er
         }
     }
     if inner_code != 0u32 { return inner_code }
-    // Outer scope's resource, bytes, and fence remain intact.
     if SimGpuTape.live_buffers() != 1u64 || !Gpu.poll_fence(outer_fence) { return 20u32 }
     let check: [u8; 4] = [0u8; 4]
     let _ = Gpu.read_buffer(outer_buf, 0u64, mut check)?
@@ -364,22 +436,18 @@ test "Gpu.Sim isolates nested and sequential scopes with unique tagged issuers" 
 }
 
 priv fn drain_buffer_handles(move xs: Vec<Buffer>) needs { Gpu } {
-    for b in move xs {
-        Gpu.destroy_buffer(move b)
-    }
+    for b in move xs { Gpu.destroy_buffer(move b) }
 }
 
 priv fn drain_texture_handles(move xs: Vec<Texture>) needs { Gpu } {
-    for t in move xs {
-        Gpu.destroy_texture(move t)
-    }
+    for t in move xs { Gpu.destroy_texture(move t) }
 }
 
 priv fn run_indexed_lookup_scale() -> u32 needs { Gpu, SimGpuTape } fails { Error } {
     let .Some(lay) = RowLayout.new(2u32, 2u32, 4u32, WEBGPU_ROW_ALIGN) else { return 1u32 }
     let sz = lay.total_bytes()
     let buf_desc = BufferDesc { size: sz, usage: BufferUsage.from_bits(BUF_COPY_SRC | BUF_COPY_DST) }
-    let tex_desc = TextureDesc { width: 2u32, height: 2u32, format: .Rgba8Unorm, usage: TextureUsage.from_bits(TEX_COPY_SRC | TEX_COPY_DST) }
+    let tex_desc = TextureDesc { width: 2u32, height: 2u32, format: .Rgba8Unorm, usage: TextureUsage.from_bits(TEX_COPY_SRC | TEX_COPY_DST | TEX_RENDER_ATTACHMENT) }
 
     let cleanup_bufs: Vec<Buffer> = Vec.with_capacity<Buffer>(998u64)
     defer drain_buffer_handles(move cleanup_bufs)
@@ -414,11 +482,11 @@ priv fn run_indexed_lookup_scale() -> u32 needs { Gpu, SimGpuTape } fails { Erro
     if w0 != 8u64 || w1 != 8u64 { return 3u32 }
     Gpu.write_buffer(mut src, 0u64, stage.view_of())?
 
-    let enc1 = Gpu.begin_encoder()?
+    let enc1 = Gpu.begin_encoder(.Transfer)?
     let ok1 = (try { Gpu.copy_buf_to_tex(mut enc1, src, 0u64, lay, tex)?; Option<Error>.None } catch { e => Option.Some(e) }) is .None
     let ok2 = (try { Gpu.copy_tex_to_buf(mut enc1, tex, dst, 0u64, lay)?; Option<Error>.None } catch { e => Option.Some(e) }) is .None
     let cmd1 = Gpu.finish(move enc1)?
-    let fence1 = Gpu.submit(move cmd1)?
+    let fence1 = Gpu.submit(move cmd1, [])?
     if !(ok1 && ok2 && Gpu.poll_fence(fence1)) { return 4u32 }
     let got1 = Vec.filled(sz, 0u8)
     if Gpu.read_buffer(dst, 0u64, mut got1)? != sz { return 5u32 }
@@ -450,11 +518,11 @@ priv fn run_indexed_lookup_scale() -> u32 needs { Gpu, SimGpuTape } fails { Erro
     if w2 != 8u64 || w3 != 8u64 { return 10u32 }
     Gpu.write_buffer(mut src, 0u64, stage.view_of())?
 
-    let enc2 = Gpu.begin_encoder()?
+    let enc2 = Gpu.begin_encoder(.Transfer)?
     let ok3 = (try { Gpu.copy_buf_to_tex(mut enc2, src, 0u64, lay, tex)?; Option<Error>.None } catch { e => Option.Some(e) }) is .None
     let ok4 = (try { Gpu.copy_tex_to_buf(mut enc2, tex, dst, 0u64, lay)?; Option<Error>.None } catch { e => Option.Some(e) }) is .None
     let cmd2 = Gpu.finish(move enc2)?
-    let fence2 = Gpu.submit(move cmd2)?
+    let fence2 = Gpu.submit(move cmd2, [])?
     if !(ok3 && ok4 && Gpu.poll_fence(fence2)) { return 11u32 }
     let got2 = Vec.filled(sz, 0u8)
     if Gpu.read_buffer(dst, 0u64, mut got2)? != sz { return 12u32 }
@@ -465,19 +533,19 @@ priv fn run_indexed_lookup_scale() -> u32 needs { Gpu, SimGpuTape } fails { Erro
     if !SimGpuTape.recover_device() || Gpu.device_gen() != gen0 + 1u64 { return 14u32 }
 
     let stale_write = try { Gpu.write_buffer(mut src, 0u64, stage.view_of())?; false } catch { e => e is .InvalidHandle }
-    let enc_stale = Gpu.begin_encoder()?
+    let enc_stale = Gpu.begin_encoder(.Transfer)?
     let stale_copy = try { Gpu.copy_buffer(mut enc_stale, src, 0u64, dst, 0u64, sz)?; false } catch { e => e is .InvalidHandle }
     Gpu.discard_encoder(move enc_stale)
-    let bgb_stale = Gpu.begin_bind_group()?
-    let stale_tex = try { Gpu.bind_texture(mut bgb_stale, 0u32, tex)?; false } catch { e => e is .InvalidHandle }
-    Gpu.discard_bind_group(move bgb_stale)
+    let enc_stex = Gpu.begin_encoder(.Graphics)?
+    let stale_tex = try { let rp = Gpu.begin_render(move enc_stex, tex, RenderPassDesc {})?; let e = Gpu.end_render(move rp)?; Gpu.discard_encoder(move e); false } catch { e => e is .InvalidHandle }
 
     let fake_buf = Buffer {
         issuer: SimGpuTape.issuer_id()
         raw: SIM_HANDLE_TAG | 0x0BAD_CAFEu64
         size: sz
         usage: BufferUsage.from_bits(BUF_COPY_SRC | BUF_COPY_DST)
-        memory: .DevicePrivate
+        memory: .DeviceLocal
+        device_addr: 0x1000u64
     }
     defer Gpu.destroy_buffer(move fake_buf)
     let unknown_write = try { Gpu.write_buffer(mut fake_buf, 0u64, stage.view_of())?; false } catch { e => e is .InvalidHandle }
@@ -485,11 +553,12 @@ priv fn run_indexed_lookup_scale() -> u32 needs { Gpu, SimGpuTape } fails { Erro
         issuer: SimGpuTape.issuer_id()
         raw: SIM_HANDLE_TAG | 0x0BAD_CAFFu64
         desc: tex_desc
+        sampled_slot: INVALID_BINDLESS_SLOT
+        storage_slot: INVALID_BINDLESS_SLOT
     }
     defer Gpu.destroy_texture(move fake_tex)
-    let bgb_unknown = Gpu.begin_bind_group()?
-    let unknown_tex = try { Gpu.bind_texture(mut bgb_unknown, 0u32, fake_tex)?; false } catch { e => e is .InvalidHandle }
-    Gpu.discard_bind_group(move bgb_unknown)
+    let enc_utex = Gpu.begin_encoder(.Graphics)?
+    let unknown_tex = try { let rp = Gpu.begin_render(move enc_utex, fake_tex, RenderPassDesc {})?; let e = Gpu.end_render(move rp)?; Gpu.discard_encoder(move e); false } catch { e => e is .InvalidHandle }
 
     if !stale_write || !stale_copy || !stale_tex || !unknown_write || !unknown_tex { return 15u32 }
     0u32
@@ -504,8 +573,8 @@ test "Gpu.Sim indexed lookups scale to 1,000 buffers and textures across swap-re
 }
 
 priv fn rejects_bad_clear(rt: Texture, clear: ClearColor) -> bool needs { Gpu, SimGpuTape } fails { Error } {
-    let enc = Gpu.begin_encoder()?
-    let rej = try { let rp = Gpu.begin_render(move enc, rt, .Clear, .Store, clear)?; let enc2 = Gpu.end_render(move rp)?; Gpu.discard_encoder(move enc2); false } catch { e => e is .InvalidDesc }
+    let enc = Gpu.begin_encoder(.Graphics)?
+    let rej = try { let rp = Gpu.begin_render(move enc, rt, RenderPassDesc { load: .Clear, store: .Store, clear })?; let enc2 = Gpu.end_render(move rp)?; Gpu.discard_encoder(move enc2); false } catch { e => e is .InvalidDesc }
     rej && SimGpuTape.live_encoders() == 0u64
 }
 
@@ -518,21 +587,21 @@ priv fn run_clear_color_validation() -> u32 needs { Gpu, SimGpuTape } fails { Er
     if !rejects_bad_clear(rt, ClearColor { b: std.f32.NEG_INFINITY })? { return 3u32 }
     if !rejects_bad_clear(rt, ClearColor { a: std.f32.NAN })? { return 4u32 }
 
-    let enc_load = Gpu.begin_encoder()?
-    let rp_load = Gpu.begin_render(move enc_load, rt, .Load, .Store, ClearColor { r: std.f32.NAN })?
+    let enc_load = Gpu.begin_encoder(.Graphics)?
+    let rp_load = Gpu.begin_render(move enc_load, rt, RenderPassDesc { load: .Load, store: .Store, clear: ClearColor { r: std.f32.NAN } })?
     let enc_load2 = Gpu.end_render(move rp_load)?
     Gpu.discard_encoder(move enc_load2)
     if SimGpuTape.live_encoders() != 0u64 { return 5u32 }
 
-    let enc_ok = Gpu.begin_encoder()?
-    let rp_ok = Gpu.begin_render(move enc_ok, rt, .Clear, .Discard, ClearColor { r: 0.25f32, g: -0.5f32, b: 2.0f32, a: 0.75f32 })?
+    let enc_ok = Gpu.begin_encoder(.Graphics)?
+    let rp_ok = Gpu.begin_render(move enc_ok, rt, RenderPassDesc { load: .Clear, store: .DontCare, clear: ClearColor { r: 0.25f32, g: -0.5f32, b: 2.0f32, a: 0.75f32 } })?
     let enc_ok2 = Gpu.end_render(move rp_ok)?
     Gpu.discard_encoder(move enc_ok2)
     if SimGpuTape.live_encoders() != 0u64 { return 6u32 }
 
-    let enc_lost = Gpu.begin_encoder()?
+    let enc_lost = Gpu.begin_encoder(.Graphics)?
     SimGpuTape.trigger_device_loss()
-    let lost_nan = try { let rp = Gpu.begin_render(move enc_lost, rt, .Clear, .Store, ClearColor { r: std.f32.NAN })?; let enc_lost2 = Gpu.end_render(move rp)?; Gpu.discard_encoder(move enc_lost2); false } catch { e => e is .DeviceLost }
+    let lost_nan = try { let rp = Gpu.begin_render(move enc_lost, rt, RenderPassDesc { load: .Clear, store: .Store, clear: ClearColor { r: std.f32.NAN } })?; let enc_lost2 = Gpu.end_render(move rp)?; Gpu.discard_encoder(move enc_lost2); false } catch { e => e is .DeviceLost }
     if !lost_nan || SimGpuTape.live_encoders() != 0u64 { return 7u32 }
     0u32
 }
@@ -552,9 +621,64 @@ test "SimDepList deduplicates accurately before, across, and past the 16-entry S
         assert !sim_try_push_unique(mut d, i)
     }
     assert d.items.len() == 99u64
-    // Duplicates of early entries (< 16) inserted before promotion must still be rejected.
     for i in 1u64..17u64 {
         assert !sim_try_push_unique(mut d, i)
     }
     assert d.items.len() == 99u64
+}
+
+priv fn run_blas_tlas_sim() -> u32 needs { Gpu, SimGpuTape } fails { Error } {
+    // Default DeviceCaps has ray_query == false -> must fail closed with CapabilityUnsupported.
+    if Gpu.supports(.RayQuery) { return 1u32 }
+    let vb = Gpu.create_buffer(BufferDesc {
+        size: 64u64
+        usage: BufferUsage.from_bits(BUF_STORAGE | BUF_DEVICE_ADDR | BUF_ACCEL_INPUT)
+    })?
+    defer Gpu.destroy_buffer(move vb)
+    let bdesc = BlasTriangleDesc { vertex_addr: vb.device_addr(), vertex_count: 3u32, vertex_stride: 12u32, allow_update: true }
+    let rej_blas = try { let b = Gpu.build_blas(bdesc)?; Gpu.destroy_blas(move b); false } catch { e => e is .CapabilityUnsupported }
+    if !rej_blas { return 2u32 }
+    let rej_tlas = try { let t = Gpu.build_tlas([], true)?; Gpu.destroy_tlas(move t); false } catch { e => e is .CapabilityUnsupported }
+    if !rej_tlas { return 3u32 }
+
+    // Enable RayQuery capability and verify build/refit/destroy + validation invariants.
+    SimGpuTape.set_caps(DeviceCaps { ray_query: true })
+    if !Gpu.supports(.RayQuery) { return 4u32 }
+
+    let blas = Gpu.build_blas(bdesc)?
+    defer Gpu.destroy_blas(move blas)
+    if blas.device_addr() == 0u64 || blas.triangle_count() != 1u32 || !blas.allow_update() { return 5u32 }
+    if SimGpuTape.live_blases() != 1u64 { return 6u32 }
+    Gpu.refit_blas(mut blas, bdesc)?
+
+    // Non-updatable BLAS must reject refit with InvalidUsage.
+    let static_desc = BlasTriangleDesc { vertex_addr: vb.device_addr(), vertex_count: 3u32, vertex_stride: 12u32, allow_update: false }
+    let sblas = Gpu.build_blas(static_desc)?
+    defer Gpu.destroy_blas(move sblas)
+    let rej_refit = try { Gpu.refit_blas(mut sblas, static_desc)?; false } catch { e => e is .InvalidUsage }
+    if !rej_refit { return 7u32 }
+
+    let inst = TlasInstance { blas_addr: blas.device_addr(), custom_index: 7u32 }
+    let tlas = Gpu.build_tlas([inst], true)?
+    defer Gpu.destroy_tlas(move tlas)
+    if tlas.device_addr() == 0u64 || !tlas.id().is_valid() || tlas.instance_count() != 1u32 || !tlas.allow_update() { return 8u32 }
+    if SimGpuTape.live_tlases() != 1u64 { return 9u32 }
+
+    let inst2 = TlasInstance {
+        blas_addr: blas.device_addr()
+        transform: [1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 3.0f32]
+        custom_index: 7u32
+    }
+    Gpu.refit_tlas(mut tlas, [inst2])?
+    let rej_count = try { Gpu.refit_tlas(mut tlas, [])?; false } catch { e => e is .InvalidDesc }
+    if !rej_count { return 10u32 }
+    0u32
+}
+
+test "Gpu.Sim validates BLAS/TLAS build, refit, capability gating, and zero-leak counts" {
+    provide { Gpu.Sim } {
+        let res: Result<u32, Error> = try { Result.Ok(run_blas_tlas_sim()?) } catch { e => Result.Err(e) }
+        assert res == Result.Ok(0u32)
+        assert SimGpuTape.live_blases() == 0u64 && SimGpuTape.live_tlases() == 0u64 && SimGpuTape.live_buffers() == 0u64
+    }
 }

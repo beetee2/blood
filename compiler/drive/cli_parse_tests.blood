@@ -1475,6 +1475,10 @@ priv fn sample_argv_for_flag(verb: str, flag: str) -> Vec<str> {
         if flag == "--max-gb" { return ["cache", "prune", "--max-gb", "1"] }
         return ["cache", "prune", flag.clone()]
     }
+    if verb == "spirv-server" {
+        if flag == "--socket" { return ["spirv-server", "--socket", "/tmp/spv.sock"] }
+        return ["spirv-server", flag.clone()]
+    }
     if verb == "test" {
         if flag == "--timeout" { return ["test", "--timeout", "5", "app.t"] }
         if flag == "-k" { return ["test", "-k", "foo", "app.t"] }
@@ -2818,6 +2822,16 @@ test "cli_parse: build --emit selects output kind, conflicts with legacy flags, 
         _ => assert false
     }
 
+    assert pa(["build", "gpu.cs", "--emit", "spirv", "--dev", "-o", "out.spv"])?.cmd is Command.Build { emit_spirv: true, emit_ir: false, dev: true, .. }
+    let bad_spirv: Vec<Vec<str>> = [
+        ["build", "gpu.cs", "--emit=spirv"],
+        ["build", "--emit=spirv", "-o", "out.spv"],
+        ["build", "gpu.cs", "--emit=spirv", "--emit-ir", "-o", "out.spv"],
+        ["build", "gpu.cs", "--emit=spirv", "--opt", "2", "-o", "out.spv"],
+    ]
+    for args in bad_spirv {
+        assert try { let _ = pa(args)?; false } catch { e => e is CliError.BadOperand { refusal: true, .. } }
+    }
     // `--emit=ir` writes an IR directory like `--emit-ir`: requires `-o DIR`, leaves the link kind alone.
     match pa(["build", "app.main", "--emit=ir", "-o", "ir-out"])?.cmd {
         Command.Build { kind, emit_ir, out, .. } => assert kind is blood.drive_core.LinkKind.Executable && emit_ir && out == "ir-out"
@@ -2855,7 +2869,7 @@ test "cli_parse: build --emit selects output kind, conflicts with legacy flags, 
 
     // Invalid and repeated `--emit` values.
     assert try { let _ = pa(["build", "app.main", "-o", "out", "--emit=wasm"])?; false } catch {
-        CliError.BadOperand { verb: "build", arg: "wasm", want, .. } => want == "exe, dylib, cdylib, staticlib or ir"
+        CliError.BadOperand { verb: "build", arg: "wasm", want, .. } => want == "exe, dylib, cdylib, staticlib, ir or spirv"
         _ => ?
     }
     assert try { let _ = pa(["build", "app.main", "-o", "out", "--emit", "exe", "--emit", "dylib"])?; false } catch {
@@ -2912,7 +2926,7 @@ test "cli_parse: build --emit selects output kind, conflicts with legacy flags, 
     let build_flags = help_line_for_verb(bh, "flags:")
     assert has_flag_token(bh, "--emit") && has_flag_token(all, "--emit")
     assert bh.contains("--emit exe|dylib|cdylib|staticlib|ir") && all.contains("--emit exe|dylib|cdylib|staticlib|ir")
-    assert build_usage.contains("[--emit exe|dylib|cdylib|staticlib|ir | --export-rt]")
+    assert build_usage.contains("[--emit exe|dylib|cdylib|staticlib|ir|spirv | --export-rt]")
     assert has_flag_token(build_flags, "--export-rt")
     assert !build_flags.contains("--export-rt=")
     assert !build_flags.contains("--export-rt[")
@@ -3440,6 +3454,7 @@ test "cli_parse: verbs without JSON output refuse --json/--format=json and omit 
         let expected_reason: str = match spec.kind {
             CommandVerb.Run => "the child process owns stdout"
             CommandVerb.Lsp => "the JSON-RPC server owns stdout"
+            CommandVerb.SpirvServer => "the SPIR-V JSON-lines server owns stdout"
             _ => "it emits plain text only"
         }
         let cases: Vec<(Vec<str>, str)> = [
@@ -3463,7 +3478,7 @@ test "cli_parse: verbs without JSON output refuse --json/--format=json and omit 
             }
         }
     }
-    assert count == 2u64
+    assert count == 3u64
     // `toolchain` and `update` now wrap their output in JSON, so they advertise `--json`.
     assert verb_help("update").contains("--json") && has_flag_token(help_global_line(verb_help("update")), "--json")
     assert verb_help("toolchain").contains("--json") && has_flag_token(help_global_line(verb_help("toolchain")), "--json")

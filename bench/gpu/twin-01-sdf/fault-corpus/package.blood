@@ -1,0 +1,15 @@
+/// `twin_01_faults`: Deterministic GPU fault corpus (`NormalizeZero` + `SliceOob`) verifying
+/// `--dev --emit spirv` `OpAtomicUMin` fault instrumentation on RTX 3080 and Mesa `llvmpipe`.
+Package {
+    name: "twin_01_faults"
+    src: "."
+    entry: "twin_01_faults.main"
+    caps: [.Env, .Fs, .Stdio, .Clock]
+    deps: [
+        Dep { name: "gpu" },
+        Dep { name: "gpu.vulkan", allow_ffi: true },
+    ]
+    batches: [
+        Batch { name: "twin_01_faults", include: ["bench/gpu/twin-01-sdf/fault-corpus/*.blood"] }
+    ]
+}

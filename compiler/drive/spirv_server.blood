@@ -1,0 +1,539 @@
+/// Resident incremental SPIR-V 1.6 shader compiler (`blood spirv-server [--stdio | --socket PATH]`).
+///
+/// The process retains the compiler identity and a bounded artifact cache. Each miss runs
+/// the same leased, one-shot K2 build as the CLI, with the request's workspace and output paths.
+///
+/// Protocol (one JSON object per line, `\n`-terminated):
+///   `{"cmd":"ping"}`
+///   `{"cmd":"compile","entry":"pkg.fn_name","out":"path/to/out.spv","dev":false,"cwd":""}`
+///   `{"cmd":"quit"}`
+namespace blood.drive;
+
+priv const SPIRV_SERVER_SCHEMA_VERSION: u32 = 1u32
+priv const SPIRV_SERVER_MAX_LINE_BYTES: u64 = 1_048_576u64
+priv const SPIRV_SERVER_MAX_CACHE_FILES: u64 = 128u64
+priv const SPIRV_SERVER_MAX_CACHE_BYTES: u64 = 4_194_304u64
+priv const SPIRV_SERVER_MAX_CACHE_ENTRIES: u64 = 256u64
+
+@derive(std.Json)
+priv struct SpirvServerReq {
+    cmd: str
+    entry: str = ""
+    out: str = ""
+    dev: bool = false
+    cwd: str = ""
+}
+
+@derive(std.Json)
+priv struct SpirvServerPingReply {
+    schema_version: u32 = SPIRV_SERVER_SCHEMA_VERSION
+    ok: bool = true
+    cmd: str = "ping"
+    pid: u32
+    requests: u64
+    cache_entries: u64
+}
+
+@derive(std.Json)
+priv struct SpirvServerQuitReply {
+    schema_version: u32 = SPIRV_SERVER_SCHEMA_VERSION
+    ok: bool = true
+    cmd: str = "quit"
+}
+
+@derive(std.Json)
+priv struct SpirvServerCompileOkReply {
+    schema_version: u32 = SPIRV_SERVER_SCHEMA_VERSION
+    ok: bool = true
+    cmd: str = "compile"
+    entry: str
+    out: str
+    bytes: u64
+    push_size: u64
+    fault_sites: u64
+    bir_spv_us: u64
+    total_us: u64
+    cache_hit: bool
+}
+
+@derive(std.Json)
+priv struct SpirvServerErrReply {
+    schema_version: u32 = SPIRV_SERVER_SCHEMA_VERSION
+    ok: bool = false
+    cmd: str
+    entry: str = ""
+    out: str = ""
+    total_us: u64 = 0u64
+    error: str
+}
+
+/// Entry paths are interpreted relative to the launch directory, which can be a workspace member.
+@derive(Eq, std.Hash)
+priv struct SpirvCacheKey {
+    priv root: str
+    priv launch_dir: str
+    priv entry: str
+    priv dev: bool
+}
+
+priv struct SpirvCachedArtifact {
+    priv digest: blood_core.ContentDigest
+    priv spv_bytes: Vec<u8>
+    priv access_bytes: Vec<u8>
+    priv faults_bytes: Vec<u8>
+    priv push_size: u64
+    priv fault_sites: u64
+    priv bir_spv_us: u64
+}
+
+priv struct SpirvServerState {
+    priv invocation: CliInvocation
+    priv identity: blood.emit.BinaryIdentity
+    priv default_cwd: str
+    priv requests: u64 = 0u64
+    priv cache: Map<SpirvCacheKey, SpirvCachedArtifact> = Map.new()
+}
+
+priv fn spirv_server_state_new(
+    inv: CliInvocation,
+    identity: blood.emit.BinaryIdentity,
+) -> SpirvServerState needs { std.os.Libc } {
+    SpirvServerState {
+        invocation: inv.clone(),
+        identity: identity.clone(),
+        default_cwd: blood.drive_core.call_cwd() ?? ".",
+    }
+}
+
+priv fn spirv_collect_blood_files(
+    dir: str,
+    rel_prefix: str,
+    mut out: Vec<(str, str)>,
+) -> bool needs { std.os.Libc } {
+    if out.len() > SPIRV_SERVER_MAX_CACHE_FILES { return false }
+    let entries = match (try std.os.list_dir(dir)) {
+        .Ok(es) => es
+        .Err(_) => return false
+    }
+    for entry in entries {
+        if entry.name == "." || entry.name == ".." { continue }
+        if entry.name.starts_with(".") || entry.name == "target" { continue }
+        let full = "$dir/${entry.name}"
+        let rel = if rel_prefix == "" { entry.name.clone() } else { "$rel_prefix/${entry.name}" }
+        match entry.kind {
+            std.sys.FileKind.Dir => {
+                if !spirv_collect_blood_files(full, rel, mut out) { return false }
+            }
+            std.sys.FileKind.File => {
+                if entry.name.ends_with(".blood") {
+                    out.push((rel, full))
+                    if out.len() > SPIRV_SERVER_MAX_CACHE_FILES { return false }
+                }
+            }
+            _ => ()
+        }
+    }
+    true
+}
+
+/// Content digest of every `.blood` file under `abs_root` when the workspace is a
+/// self-contained small shader project (no external `path:` package deps, `<= 128` files,
+/// `<= 4 MiB` total). Returns `.None` to fall through to K2's full workspace check otherwise.
+priv fn spirv_workspace_digest(abs_root: str) -> Option<blood_core.ContentDigest> needs { std.os.Libc } {
+    let pairs: Vec<(str, str)> = []
+    if !spirv_collect_blood_files(abs_root, "", mut pairs) { return .None }
+    if pairs.len() == 0u64 { return .None }
+    pairs.sort_by(|a: (str, str), b: (str, str)| -> Ordering { a.0.cmp(b.0) })
+
+    let packed: Vec<u8> = []
+    let total_bytes: u64 = 0u64
+    provide { std.sys.SystemFs } {
+        for pair in pairs {
+            let (rel, full) = pair
+            let bytes = match (try std.sys.Fs.read_regular_bounded_nofollow(full, SPIRV_SERVER_MAX_CACHE_BYTES - total_bytes)) {
+                .Ok(b) => b
+                .Err(_) => return .None
+            }
+            total_bytes += bytes.len()
+            if rel == "package.blood" || rel.ends_with("/package.blood") {
+                let .Ok(txt) = (try std.bytes.to_str(bytes.view_of())) else { return .None }
+                if txt.contains("path") { return .None }
+            }
+            bind.Pack.pack(rel, mut packed.items)
+            bind.Pack.pack(checkout_text_digest(bytes.view_of()), mut packed.items)
+        }
+    }
+    .Some(checkout_text_digest(packed.view_of()))
+}
+
+priv fn spirv_parse_u64_after(text: str, needle: str) -> u64 {
+    let at = match (try std.text.rfind(text, needle)) {
+        .Ok(p) => p + needle.len()
+        .Err(_) => return 0u64
+    }
+    let acc: u64 = 0u64
+    let p = at
+    while p < text.len() {
+        let ch = text.byte(p)
+        if ch < '0' || ch > '9' { break }
+        acc = acc * 10u64 + (ch - '0').to_u64()
+        p += 1u64
+    }
+    acc
+}
+
+priv fn spirv_parse_u64_before(text: str, needle: str) -> u64 {
+    let end = match (try std.text.rfind(text, needle)) {
+        .Ok(p) => p
+        .Err(_) => return 0u64
+    }
+    let start = end
+    while start > 0u64 {
+        let ch = text.byte(start - 1u64)
+        if ch < '0' || ch > '9' { break }
+        start -= 1u64
+    }
+    if start == end { return 0u64 }
+    let acc: u64 = 0u64
+    for i in start..end {
+        acc = acc * 10u64 + (text.byte(i) - '0').to_u64()
+    }
+    acc
+}
+
+priv fn spirv_first_error_line(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed == "" { return "SPIR-V compilation failed" }
+    let out = std.bytes.Bytes.with_capacity(320u64)
+    let i: u64 = 0u64
+    while i < trimmed.len() && out.len() < 320u64 {
+        let ch = trimmed.byte(i)
+        if ch == '\n' || ch == '\r' {
+            if out.len() > 0u64 { break }
+        } else {
+            out.push_byte(ch)
+        }
+        i += 1u64
+    }
+    if out.len() == 0u64 { "SPIR-V compilation failed" } else { std.text.from_utf8_lossy(out.view_of()) }
+}
+
+/// Keep identical files untouched. A matching length alone does not prove that the module or
+/// either sidecar belongs to this entry, even if the last compile used the same output path.
+priv fn spirv_restore_file(
+    mut disk: blood.drive_core.Disk,
+    path: str,
+    expected: Vec<u8>,
+) needs { std.sys.Fs } fails { blood.drive_core.IoFailed } {
+    if (try std.sys.Fs.read_regular_bounded_nofollow(path, expected.len())) is .Ok(found)
+        && std.bytes.eq(found.view_of(), expected.view_of()) {
+        return
+    }
+    blood.drive_core.disk_replace(mut disk, path, expected)?
+}
+
+priv fn spirv_write_cached_artifact(
+    mut disk: blood.drive_core.Disk,
+    out: str,
+    art: SpirvCachedArtifact,
+) -> Result<(), str> needs { std.os.Libc } {
+    try {
+        provide { std.sys.SystemFs } {
+            spirv_restore_file(mut disk, "${out}.access.json", art.access_bytes)?
+            spirv_restore_file(mut disk, "${out}.faults.json", art.faults_bytes)?
+            spirv_restore_file(mut disk, out, art.spv_bytes)?
+        }
+        Result<(), str>.Ok(())
+    } catch {
+        blood.drive_core.IoFailed { path, code } => .Err("cannot write SPIR-V artifact: ${blood.drive_core.io_code_text(path, code)}")
+    }
+}
+
+priv fn spirv_build(
+    mut disk: blood.drive_core.Disk,
+    inv: CliInvocation,
+    identity: blood.emit.BinaryIdentity,
+    root: str,
+    launch_dir: str,
+) -> blood.diag.Rendered needs { std.os.Libc } {
+    let access: blood.host.CacheAccess = if inv.read_only_store { .ReadOnly } else { .ReadWrite }
+    let opened = cli_resolve_invocation_db_leased(mut disk, inv, access, .Require, .Suppress, .Some(root.clone()))
+    let (resolved, lease) = match move opened {
+        .Ok(pair) => move pair
+        .Err(refusal) => return refusal
+    }
+    defer release_cli_store_lease(move lease)
+    let cmd = match qv2_resolve_build_cmd(mut disk, root, inv.cmd, launch_dir) {
+        .Ok(value) => value
+        .Err(error) => return cli_usage_refusal(error, inv.format)
+    }
+    let build = CliInvocation { db: resolved.db, cmd, ..inv.clone() }
+    let prof = blood.drive_core.RunProfile.off()
+    try {
+        let lib = qv2_load_std(mut disk, build, root, identity.image)?
+        provide { std.sys.SystemFs, std.sys.SystemProcess } {
+            qv2_run_in(build, root, mut lib, identity, mut prof, true)?
+        }
+    } catch {
+        blood.drive_core.BackingRefused { dir, fault } => {
+            blood.diag.render_store_error(.StdStoreRefused { refused: blood.drive_core.BackingRefused { dir, fault } }, .Compact)
+        }
+        blood.drive_core.IoFailed { path, code } => {
+            blood.diag.render_store_error(.Io { path, code }, .Compact)
+        }
+    }
+}
+
+priv fn spirv_server_compile(mut st: SpirvServerState, req: SpirvServerReq) -> str needs { std.os.Libc } {
+    let t0 = std.rt.monotonic_ns()
+    let entry = req.entry.trim()
+    let out = req.out.trim()
+    if entry == "" {
+        return std.json.encode(SpirvServerErrReply {
+            cmd: "compile", entry, out, total_us: (std.rt.monotonic_ns() - t0) / 1000u64,
+            error: "compile request requires non-empty `entry`",
+        })
+    }
+    if out == "" {
+        return std.json.encode(SpirvServerErrReply {
+            cmd: "compile", entry, out, total_us: (std.rt.monotonic_ns() - t0) / 1000u64,
+            error: "compile request requires non-empty `out`",
+        })
+    }
+    // Resolve request-relative paths without changing the process working directory.
+    let disk = blood.drive_core.system_disk()
+    let flavor = std.path.host_flavor()
+    let work_cwd = std.path.join_in(flavor, st.default_cwd, req.cwd.trim())
+    let .Ok(launch_dir) = (try std.os.physical_path(std.path.join_in(flavor, work_cwd, "."))) else {
+        return std.json.encode(SpirvServerErrReply {
+            cmd: "compile", entry, out, total_us: (std.rt.monotonic_ns() - t0) / 1000u64,
+            error: "cannot resolve working directory '$work_cwd'",
+        })
+    }
+    let artifact_path = std.path.join_in(flavor, launch_dir, out)
+    let inv = CliInvocation {
+        db: if st.invocation.db == "" { "" } else { std.path.join_in(flavor, launch_dir, st.invocation.db) },
+        format: .Compact,
+        cmd: Command.Build { entry: entry.clone(), out: artifact_path.clone(), dev: req.dev, emit_spirv: true },
+        verb: "build",
+        argv: ["build", "--emit", "spirv", entry.clone(), "-o", artifact_path.clone()],
+        ..st.invocation.clone()
+    }
+    let abs_root = try {
+        query_v2_resolve_root_from(mut disk, inv.cmd, inv.db, inv.branch, inv.db_explicit, query_v2_db_label(inv), launch_dir)?.0
+    } catch {
+        CheckoutRootMismatch { text, .. } => return std.json.encode(SpirvServerErrReply {
+            cmd: "compile", entry, out, total_us: (std.rt.monotonic_ns() - t0) / 1000u64,
+            error: text,
+        })
+    }
+
+    // Trace requests must run the emitter to publish the additional trace output.
+    let digest_opt: Option<blood_core.ContentDigest> = if blood.drive_core.env_text("BLOOD_SPIRV_TRACE").trim() == "" {
+        spirv_workspace_digest(abs_root)
+    } else { .None }
+    let ckey = SpirvCacheKey { root: abs_root.clone(), launch_dir: launch_dir.clone(), entry: entry.clone(), dev: req.dev }
+    if digest_opt is .Some(cur_digest)
+        && st.cache.get_view(ckey) is .Some(cached)
+        && cached.digest == cur_digest {
+        if spirv_write_cached_artifact(mut disk, artifact_path, cached) is .Err(msg) {
+            return std.json.encode(SpirvServerErrReply {
+                cmd: "compile", entry, out, total_us: (std.rt.monotonic_ns() - t0) / 1000u64,
+                error: msg,
+            })
+        }
+        return std.json.encode(SpirvServerCompileOkReply {
+            entry, out, bytes: cached.spv_bytes.len(), push_size: cached.push_size,
+            fault_sites: cached.fault_sites, bir_spv_us: cached.bir_spv_us,
+            total_us: (std.rt.monotonic_ns() - t0) / 1000u64, cache_hit: true,
+        })
+    }
+
+    let rendered = spirv_build(mut disk, inv, st.identity, abs_root, launch_dir)
+    let total_us = (std.rt.monotonic_ns() - t0) / 1000u64
+    if rendered.code != 0u8 {
+        return std.json.encode(SpirvServerErrReply {
+            cmd: "compile", entry, out, total_us,
+            error: spirv_first_error_line(rendered.text),
+        })
+    }
+
+    let bytes_count = spirv_parse_u64_before(rendered.text, " bytes")
+    let push_size = spirv_parse_u64_after(rendered.text, "push ")
+    let fault_sites = spirv_parse_u64_before(rendered.text, " fault sites")
+    let bir_spv_us = spirv_parse_u64_after(rendered.text, "bir->spv ")
+
+    // A save racing the build must not seed the previous source digest with the new module.
+    if digest_opt is .Some(cur_digest) && spirv_workspace_digest(abs_root) == digest_opt {
+        provide { std.sys.SystemFs } {
+            if (try std.sys.Fs.read(artifact_path)) is .Ok(spv_bytes)
+                && (try std.sys.Fs.read("${artifact_path}.access.json")) is .Ok(access_bytes)
+                && (try std.sys.Fs.read("${artifact_path}.faults.json")) is .Ok(faults_bytes) {
+                if st.cache.len() >= SPIRV_SERVER_MAX_CACHE_ENTRIES {
+                    st.cache.clear()
+                }
+                let actual_bytes = spv_bytes.len()
+                st.cache.insert(ckey, SpirvCachedArtifact {
+                    digest: cur_digest,
+                    spv_bytes: move spv_bytes,
+                    access_bytes: move access_bytes,
+                    faults_bytes: move faults_bytes,
+                    push_size,
+                    fault_sites,
+                    bir_spv_us,
+                })
+                return std.json.encode(SpirvServerCompileOkReply {
+                    entry, out, bytes: actual_bytes, push_size, fault_sites, bir_spv_us,
+                    total_us: (std.rt.monotonic_ns() - t0) / 1000u64, cache_hit: false,
+                })
+            }
+        }
+    }
+
+    std.json.encode(SpirvServerCompileOkReply {
+        entry, out, bytes: bytes_count, push_size, fault_sites, bir_spv_us,
+        total_us, cache_hit: false,
+    })
+}
+
+/// Processes one JSON-lines request against `st`, returning `(reply_json, should_quit)`.
+priv fn spirv_server_handle_line(mut st: SpirvServerState, raw_line: str) -> (str, bool) needs { std.os.Libc } {
+    let trimmed = raw_line.trim()
+    let req = match (try std.json.decode<SpirvServerReq>(trimmed)) {
+        .Ok(r) => r
+        .Err(err) => {
+            return (std.json.encode(SpirvServerErrReply {
+                cmd: "parse",
+                error: "invalid JSON request at ${err.at}: expected ${err.expected}",
+            }), false)
+        }
+    }
+    st.requests += 1u64
+    match req.cmd {
+        "ping" => (std.json.encode(SpirvServerPingReply {
+            pid: std.os.current_pid(),
+            requests: st.requests,
+            cache_entries: st.cache.len(),
+        }), false)
+        "quit" | "stop" => (std.json.encode(SpirvServerQuitReply {}), true)
+        "compile" => (spirv_server_compile(mut st, req), false)
+        other => (std.json.encode(SpirvServerErrReply {
+            cmd: other.clone(),
+            error: "unknown command '$other' (expected 'compile', 'ping', or 'quit')",
+        }), false)
+    }
+}
+
+priv fn spirv_write_line(fd: i32, line: str) -> bool needs { std.os.Libc } {
+    let b = std.bytes.Bytes.with_capacity(line.len() + 1u64)
+    b.push_str(line)
+    b.push_byte('\n')
+    (try std.os.write_raw_all(fd, b.view_of())).is_ok()
+}
+
+/// Serves newline-delimited JSON requests on `(in_fd, out_fd)` until EOF, `quit`, or write failure.
+/// Returns `true` when the client requested `quit`.
+priv fn spirv_serve_stream(mut st: SpirvServerState, in_fd: i32, out_fd: i32) -> bool needs { std.os.Libc } {
+    let buf: [u8; 4096] = [0u8; 4096]
+    let line = std.bytes.Bytes.with_capacity(512u64)
+    let too_long = false
+    loop {
+        let n = match (try std.sys.read_raw(in_fd, mut buf)) {
+            .Ok(got) => got
+            .Err(_) => return false
+        }
+        if n == 0u64 {
+            if !too_long && line.len() > 0u64 {
+                let text = std.text.from_utf8_lossy(line.view_of())
+                if text.trim() != "" {
+                    let (reply, quit) = spirv_server_handle_line(mut st, text)
+                    let _ = spirv_write_line(out_fd, reply)
+                    return quit
+                }
+            }
+            return false
+        }
+        for i in 0u64..n {
+            let ch = buf[i]
+            if ch == '\n' {
+                if too_long {
+                    too_long = false
+                    line.clear()
+                    let err_reply = std.json.encode(SpirvServerErrReply {
+                        cmd: "parse",
+                        error: "request line exceeds ${SPIRV_SERVER_MAX_LINE_BYTES} byte limit",
+                    })
+                    if !spirv_write_line(out_fd, err_reply) { return false }
+                } else {
+                    let text = std.text.from_utf8_lossy(line.view_of())
+                    line.clear()
+                    if text.trim() != "" {
+                        let (reply, quit) = spirv_server_handle_line(mut st, text)
+                        if !spirv_write_line(out_fd, reply) { return false }
+                        if quit { return true }
+                    }
+                }
+            } else if !too_long {
+                if line.len() >= SPIRV_SERVER_MAX_LINE_BYTES {
+                    too_long = true
+                    line.clear()
+                } else {
+                    line.push_byte(ch)
+                }
+            }
+        }
+    }
+}
+
+priv fn spirv_server_run_socket(mut st: SpirvServerState, socket_path: str) -> u8 needs { std.os.Libc } {
+    if std.os.target_os() > 1u8 {
+        provide { std.sys.SystemStdio } {
+            std.sys.Stdio.eprintln("blood spirv-server --socket requires Linux or macOS")
+        }
+        return 2u8
+    }
+    let listener = match move (try std.os.unix_listen_with_mode(socket_path, 16i32, 0o600u32)) {
+        .Ok(fd) => move fd
+        .Err(e) => {
+            provide { std.sys.SystemStdio } {
+                std.sys.Stdio.eprintln("blood spirv-server: cannot bind unix socket '$socket_path' (errno ${e.code})")
+            }
+            return 1u8
+        }
+    }
+    defer {
+        std.os.close_quiet(move listener)
+        std.os.unlink_quiet(socket_path)
+    }
+    loop {
+        let conn = match move (try std.os.unix_accept(listener)) {
+            .Ok(c) => move c
+            .Err(e) => {
+                if e.code == std.os.EINTR { continue }
+                return 1u8
+            }
+        }
+        let cfd = conn.borrow().raw_fd()
+        let should_quit = spirv_serve_stream(mut st, cfd, cfd)
+        std.os.close_quiet(move conn)
+        if should_quit { break }
+    }
+    0u8
+}
+
+/// Entry point for `blood spirv-server [--stdio | --socket PATH]`.
+priv fn spirv_server_main(
+    inv: CliInvocation,
+    identity: blood.emit.BinaryIdentity,
+    stdio: bool,
+    socket: Option<str>,
+) -> u8 needs { std.os.Libc } {
+    let st = spirv_server_state_new(inv, identity)
+    if !stdio {
+        if socket is .Some(path) {
+            return spirv_server_run_socket(mut st, path)
+        }
+    }
+    let _ = spirv_serve_stream(mut st, 0i32, 1i32)
+    0u8
+}

@@ -167,6 +167,17 @@ priv fn exec_self_opening(
             }
             blood.diag.Rendered { text: "", code: lsp_run_stdio(LspBackendConfig { db, db_from_env: inv.db_explicit && !inv.db_from_flag, slot: inv.slot.clone(), branch: inv.branch.clone(), errors: inv.errors, identity: id }) }
         }
+        Command.SpirvServer { stdio, socket } => {
+            if !disk.is_system() {
+                return cli_usage_refusal("`blood spirv-server` requires a live filesystem", inv.format)
+            }
+            let id = match resolve_cli_identity(inv, .Image, .None, .ReadOnly) {
+                .Ok(v) => v
+                .Err(refusal) => return refusal
+            }
+            let code = spirv_server_main(inv, id, stdio, socket)
+            blood.diag.Rendered { text: "", code }
+        }
         Command.Guide { topic } => exec_guide(topic, inv.format)
         Command.BuildStdStore { dir } => {
             // The V1 `SegStore` std build is retired: only the K2 std pack is built.

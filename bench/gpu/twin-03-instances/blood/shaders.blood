@@ -1,0 +1,268 @@
+/// Canonical Blood GPU shaders (`@compute(256, 1, 1) cs_cull_physics`, `@vertex vs_instance`,
+/// `@fragment fs_instance`) and shared CPU reference functions (`eval_instance_wave`,
+/// `shade_instance_linear`) for Twin Rung 3 (`twin-03-instances`).
+///
+/// Uses canonical `pkg/gpu/shader.blood` intrinsics and phantom-typed `gpu.Point<gpu.World>`,
+/// `gpu.Normal<gpu.World>`, `gpu.Color<gpu.Linear>`, and `gpu.Color<gpu.Srgb>` directly inside
+/// shaders with zero copy-pasted stubs.
+namespace twin_03_instances
+
+pub const GRID_NX: u32 = 500u32
+pub const GRID_NZ: u32 = 500u32
+pub const TOTAL_INSTANCES: u32 = 250000u32
+pub const OCTA_INDICES: u32 = 24u32
+
+// ---------------------------------------------------------------------------
+// Push-constant & vertex-output ABI structs (scalar block layout, <= 128 B)
+// ---------------------------------------------------------------------------
+
+/// 96-byte push-constant payload for `cs_cull_physics` (`96 + 12 = 108 B <= 128 B` in `--dev` mode).
+@repr(C)
+@derive(Copy)
+pub struct CullPush {
+    pub planes: gpu.Slice<f32>
+    pub visible_instances: gpu.MutSlice<f32>
+    pub indirect_cmds: gpu.MutSlice<u32>
+    pub count_buf: gpu.MutSlice<u32>
+    pub vis_mask: gpu.MutSlice<u32>
+    pub time: f32
+    pub total_count: u32
+    pub mode: u32
+    pub write_mask: u32
+}
+
+/// 64-byte push-constant payload for `vs_instance` & `fs_instance`.
+@repr(C)
+@derive(Copy)
+pub struct InstPush {
+    pub vertices: gpu.Slice<f32>
+    pub visible_instances: gpu.Slice<f32>
+    pub camera_vp: gpu.Slice<f32>
+    pub base_instance: u32
+    pub _pad0: u32
+    pub _pad1: u32
+    pub _pad2: u32
+}
+
+/// Vertex-to-fragment interpolated instance surface attributes.
+@repr(C)
+@derive(Copy)
+pub struct InstVsOut {
+    @builtin(clip_pos) pub clip_pos: [f32; 4]
+    @location(0) pub world_pos: [f32; 3]
+    @location(1) pub world_normal: [f32; 3]
+    @location(2) pub inst_y: f32
+}
+
+// ---------------------------------------------------------------------------
+// Pure harmonic wave & lighting math (shared verbatim CPU + SPIR-V)
+// ---------------------------------------------------------------------------
+
+/// Exact locked harmonic wave formula for grid instance `grid_id` in `0..250000`.
+/// Returns `[bx, y, bz, s]` matching `UpdateInstances250k` in `three/index.html`.
+pub fn eval_instance_wave(grid_id: u32, time: f32) -> [f32; 4] {
+    let ix = (grid_id % 500u32).to_f32()
+    let iz = (grid_id / 500u32).to_f32()
+    let bx = ix - 249.5f32
+    let bz = iz - 249.5f32
+    let dist = gpu.sqrt(bx * bx + bz * bz)
+    let y = 2.4f32 * gpu.sin(dist * 0.08f32 - time * 2.2f32) * gpu.exp(dist * -0.0025f32)
+        + 0.6f32 * gpu.cos(bx * 0.11f32 + time * 1.5f32) * gpu.sin(bz * 0.11f32 - time * 1.3f32)
+    let s = 0.28f32 + 0.08f32 * gpu.sin(dist * 0.12f32 + time * 1.8f32)
+    [bx, y, bz, s]
+}
+
+/// Typed linear lighting, exponential fog, Reinhard tone map, and IEC 61966-2-1 sRGB encode
+/// matching `shadeFragment` in `three/index.html` verbatim on both CPU and SPIR-V.
+pub fn shade_instance_typed(
+    world_pos: gpu.Point<gpu.World>,
+    world_normal: gpu.Direction<gpu.World>,
+    inst_y: f32,
+) -> gpu.Color<gpu.Srgb> {
+    let t_color = gpu.clamp((inst_y + 2.5f32) / 5.0f32, 0.0f32, 1.0f32)
+    let albedo = gpu.Color.linear_rgb(0.08f32, 0.24f32, 0.58f32).lerp(
+        gpu.Color.linear_rgb(0.92f32, 0.42f32, 0.16f32),
+        t_color,
+    )
+
+    let n = gpu.Normal.normalize<gpu.World>(world_normal)
+    let light_dir = gpu.Direction.new<gpu.World>(0.55f32, 0.80f32, 0.45f32).normalize_unit()
+    let ndotl = gpu.max(n.dot_unit(light_dir), 0.0f32)
+    let hemi = gpu.Color.linear_rgb(0.08f32, 0.10f32, 0.14f32).lerp(
+        gpu.Color.linear_rgb(0.20f32, 0.28f32, 0.42f32),
+        n.y() * 0.5f32 + 0.5f32,
+    )
+
+    let k = ndotl * 1.35f32
+    let lit = albedo.mul(hemi.add(gpu.Color.linear_rgb(1.00f32, 0.96f32, 0.90f32).scale(k)))
+
+    let cam_eye = gpu.Point.new<gpu.World>(0.0f32, 42.0f32, 95.0f32)
+    let cam_d = gpu.length(world_pos.sub(cam_eye).to_array())
+    let fog = 1.0f32 - gpu.exp(cam_d * cam_d * -0.000018f32)
+    let fogged = lit.lerp(gpu.Color.linear_rgb(0.03f32, 0.05f32, 0.09f32), fog)
+
+    gpu.Color.linear_rgba(fogged.r(), fogged.g(), fogged.b(), 1.0f32).reinhard().to_srgb_clamped()
+}
+
+/// CPU/host convenience wrapper over `shade_instance_typed`.
+pub fn shade_instance_linear(world_pos: [f32; 3], world_normal: [f32; 3], inst_y: f32) -> [f32; 4] {
+    shade_instance_typed(
+        gpu.Point.from_array<gpu.World>(world_pos),
+        gpu.Direction.from_array<gpu.World>(world_normal),
+        inst_y,
+    ).to_array()
+}
+
+// ---------------------------------------------------------------------------
+// Entry points: `@compute cs_cull_physics`, `@vertex vs_instance`, `@fragment fs_instance`
+// ---------------------------------------------------------------------------
+
+/// Compute physics integration + Gribb-Hartmann frustum/AABB culling + atomic stream compaction
+/// feeding `vkCmdDrawIndexedIndirectCount` across an `AsyncCompute` -> `Graphics` timeline handoff.
+@compute(256, 1, 1)
+pub fn cs_cull_physics(push: CullPush, @builtin(global_id) gid: [u32; 3]) {
+    let id = gid[0]
+    if id < push.total_count {
+        if push.mode == 0u32 {
+            let inst = eval_instance_wave(id, push.time)
+            let bx = inst[0]
+            let y = inst[1]
+            let bz = inst[2]
+            let s = inst[3]
+
+            // Test instance world-space AABB [(bx-s, y-s, bz-s), (bx+s, y+s, bz+s)]
+            // against all 6 inward-pointing Gribb-Hartmann frustum planes.
+            let visible = true
+            let p: u32 = 0u32
+            while p < 6u32 {
+                let pb = p * 4u32
+                let nx = gpu.slice_load_f32(push.planes, pb)
+                let ny = gpu.slice_load_f32(push.planes, pb + 1u32)
+                let nz = gpu.slice_load_f32(push.planes, pb + 2u32)
+                let d = gpu.slice_load_f32(push.planes, pb + 3u32)
+
+                let px = if nx >= 0.0f32 { bx + s } else { bx - s }
+                let py = if ny >= 0.0f32 { y + s } else { y - s }
+                let pz = if nz >= 0.0f32 { bz + s } else { bz - s }
+                if nx * px + ny * py + nz * pz + d < 0.0f32 {
+                    visible = false
+                }
+                p += 1u32
+            }
+
+            if push.write_mask != 0u32 {
+                gpu.mut_slice_store_u32(push.vis_mask, id, if visible { 1u32 } else { 0u32 })
+            }
+
+            if visible {
+                let slot = gpu.atomic_add_u32(push.indirect_cmds, 1u32, 1u32)
+                if slot == 0u32 {
+                    gpu.mut_slice_store_u32(push.indirect_cmds, 0u32, 24u32)
+                    gpu.mut_slice_store_u32(push.indirect_cmds, 2u32, 0u32)
+                    gpu.mut_slice_store_u32(push.indirect_cmds, 3u32, 0u32)
+                    gpu.mut_slice_store_u32(push.indirect_cmds, 4u32, 0u32)
+                    gpu.mut_slice_store_u32(push.count_buf, 0u32, 1u32)
+                }
+                let ob = slot * 4u32
+                gpu.mut_slice_store_f32(push.visible_instances, ob, bx)
+                gpu.mut_slice_store_f32(push.visible_instances, ob + 1u32, y)
+                gpu.mut_slice_store_f32(push.visible_instances, ob + 2u32, bz)
+                gpu.mut_slice_store_f32(push.visible_instances, ob + 3u32, s)
+            }
+        } else {
+            // Mode 1: Shootout Path 4 — emit `total_count` discrete VkDrawIndexedIndirectCommand entries.
+            let grid_id = if push.total_count == 250000u32 {
+                id
+            } else {
+                (125250u32 + id * 17u32) % 250000u32
+            }
+            let inst = eval_instance_wave(grid_id, push.time)
+            let ob = id * 4u32
+            gpu.mut_slice_store_f32(push.visible_instances, ob, inst[0])
+            gpu.mut_slice_store_f32(push.visible_instances, ob + 1u32, inst[1])
+            gpu.mut_slice_store_f32(push.visible_instances, ob + 2u32, inst[2])
+            gpu.mut_slice_store_f32(push.visible_instances, ob + 3u32, inst[3])
+
+            let cb = id * 5u32
+            gpu.mut_slice_store_u32(push.indirect_cmds, cb, 24u32)
+            gpu.mut_slice_store_u32(push.indirect_cmds, cb + 1u32, 1u32)
+            gpu.mut_slice_store_u32(push.indirect_cmds, cb + 2u32, 0u32)
+            gpu.mut_slice_store_u32(push.indirect_cmds, cb + 3u32, 0u32)
+            gpu.mut_slice_store_u32(push.indirect_cmds, cb + 4u32, id)
+            if id == 0u32 {
+                gpu.mut_slice_store_u32(push.count_buf, 0u32, push.total_count)
+            }
+        }
+    }
+}
+
+/// BDA vertex-pulling + `@builtin(instance_id)` instanced octahedron vertex shader.
+@vertex
+pub fn vs_instance(
+    push: InstPush,
+    @builtin(vertex_id) vid: u32,
+    @builtin(instance_id) iid: u32,
+) -> InstVsOut {
+    let vb = vid * 6u32
+    let px = gpu.slice_load_f32(push.vertices, vb)
+    let py = gpu.slice_load_f32(push.vertices, vb + 1u32)
+    let pz = gpu.slice_load_f32(push.vertices, vb + 2u32)
+    let nx = gpu.slice_load_f32(push.vertices, vb + 3u32)
+    let ny = gpu.slice_load_f32(push.vertices, vb + 4u32)
+    let nz = gpu.slice_load_f32(push.vertices, vb + 5u32)
+
+    let ib = (iid + push.base_instance) * 4u32
+    let bx = gpu.slice_load_f32(push.visible_instances, ib)
+    let iy = gpu.slice_load_f32(push.visible_instances, ib + 1u32)
+    let bz = gpu.slice_load_f32(push.visible_instances, ib + 2u32)
+    let s = gpu.slice_load_f32(push.visible_instances, ib + 3u32)
+
+    let wx = bx + px * s
+    let wy = iy + py * s
+    let wz = bz + pz * s
+
+    let m0 = gpu.slice_load_f32(push.camera_vp, 0u32)
+    let m1 = gpu.slice_load_f32(push.camera_vp, 1u32)
+    let m2 = gpu.slice_load_f32(push.camera_vp, 2u32)
+    let m3 = gpu.slice_load_f32(push.camera_vp, 3u32)
+    let m4 = gpu.slice_load_f32(push.camera_vp, 4u32)
+    let m5 = gpu.slice_load_f32(push.camera_vp, 5u32)
+    let m6 = gpu.slice_load_f32(push.camera_vp, 6u32)
+    let m7 = gpu.slice_load_f32(push.camera_vp, 7u32)
+    let m8 = gpu.slice_load_f32(push.camera_vp, 8u32)
+    let m9 = gpu.slice_load_f32(push.camera_vp, 9u32)
+    let m10 = gpu.slice_load_f32(push.camera_vp, 10u32)
+    let m11 = gpu.slice_load_f32(push.camera_vp, 11u32)
+    let m12 = gpu.slice_load_f32(push.camera_vp, 12u32)
+    let m13 = gpu.slice_load_f32(push.camera_vp, 13u32)
+    let m14 = gpu.slice_load_f32(push.camera_vp, 14u32)
+    let m15 = gpu.slice_load_f32(push.camera_vp, 15u32)
+
+    let cx = m0 * wx + m4 * wy + m8 * wz + m12
+    let cy = m1 * wx + m5 * wy + m9 * wz + m13
+    let cz = m2 * wx + m6 * wy + m10 * wz + m14
+    let cw = m3 * wx + m7 * wy + m11 * wz + m15
+
+    InstVsOut {
+        clip_pos: [cx, cy, cz, cw]
+        world_pos: [wx, wy, wz]
+        world_normal: [nx, ny, nz]
+        inst_y: iy
+    }
+}
+
+/// Linear hemisphere + directional lighting, distance fog, Reinhard, and exact IEC 61966-2-1 sRGB.
+@fragment
+pub fn fs_instance(
+    push: InstPush,
+    @location(0) world_pos: [f32; 3],
+    @location(1) world_normal: [f32; 3],
+    @location(2) inst_y: f32,
+) -> gpu.Color<gpu.Srgb> {
+    let _ = push.base_instance
+    shade_instance_typed(
+        gpu.Point.from_array<gpu.World>(world_pos),
+        gpu.Direction.from_array<gpu.World>(world_normal),
+        inst_y,
+    )
+}

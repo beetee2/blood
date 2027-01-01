@@ -1,0 +1,194 @@
+/// Canonical Blood GPU shaders for Slice 4 (`twin_04_tools`):
+/// - `@vertex vs_quad`: fullscreen triangle vertex shader
+/// - `@fragment fs_hot_v1`: anti-aliased procedural rings/grid using `gpu.dpdx`, `gpu.dpdy`, `gpu.fwidth`
+/// - `@compute(8, 1, 1) cs_wg_reduce`: `Workgroup` shared memory + `gpu.workgroup_barrier()` +
+///   `gpu.subgroup_add_f32` multi-epoch parallel reduction
+/// - `@task(1, 1, 1) ts_tri` + `@mesh(1, 1, 1, 3, 1) ms_tri` + `@fragment fs_mesh_color`:
+///   Blood-compiled `VK_EXT_mesh_shader` (`SPV_EXT_mesh_shader`) pipeline
+/// - `@compute(16, 1, 1) cs_ray_query`: Blood-compiled `VK_KHR_ray_query` (`SPV_KHR_ray_query`) kernel
+///
+/// Every shader compiles directly from canonical Blood to validated SPIR-V 1.6 via
+/// `blood build --emit spirv` using `pkg/gpu/shader.blood` and `pkg/gpu/spaces.blood`
+/// with zero local stubs and zero pre-baked hex SPIR-V arrays.
+namespace twin_04_tools
+
+// ---------------------------------------------------------------------------
+// Push-constant & vertex-output ABI structs (scalar block layout, <= 128 B)
+// ---------------------------------------------------------------------------
+
+/// Inline 16-byte push-constant payload for the live hot-reloadable fragment shader.
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct HotPush {
+    pub width: f32
+    pub height: f32
+    pub time: f32
+    pub mode: f32
+}
+
+/// Fullscreen triangle vertex output.
+@repr(C)
+@derive(Copy)
+pub struct QuadVsOut {
+    @builtin(clip_pos) pub pos: [f32; 4]
+    @location(0) pub uv: [f32; 2]
+}
+
+/// Inline 24-byte push-constant payload for the workgroup/subgroup reduction compute shader.
+@repr(C)
+@derive(Copy)
+pub struct ReducePush {
+    pub out: gpu.MutSlice<f32>
+    pub count: u32
+    pub scale: f32
+}
+
+/// Inline 24-byte push-constant payload for the `VK_KHR_ray_query` compute kernel.
+@repr(C)
+@derive(Copy)
+pub struct RayQueryPush {
+    pub out: gpu.MutSlice<u32>
+    pub count: u32
+    pub trigger_rq: u32
+}
+
+// ---------------------------------------------------------------------------
+// 1. Fullscreen triangle vertex shader
+// ---------------------------------------------------------------------------
+
+@vertex
+pub fn vs_quad(@builtin(vertex_id) vid: u32) -> QuadVsOut {
+    let x = if vid == 1u32 { 3.0f32 } else { -1.0f32 }
+    let y = if vid == 2u32 { 3.0f32 } else { -1.0f32 }
+    let u = if vid == 1u32 { 2.0f32 } else { 0.0f32 }
+    let v = if vid == 2u32 { 2.0f32 } else { 0.0f32 }
+    QuadVsOut {
+        pos: [x, y, 0.0f32, 1.0f32]
+        uv: [u, v]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Derivative-powered anti-aliased procedural rings/grid fragment shader
+// ---------------------------------------------------------------------------
+
+@fragment
+pub fn fs_hot_v1(
+    push: HotPush,
+    @builtin(frag_coord) fc: [f32; 4],
+) -> gpu.Color<gpu.Linear> {
+    let w = if push.width > 0.0f32 { push.width } else { 64.0f32 }
+    let h = if push.height > 0.0f32 { push.height } else { 64.0f32 }
+    let u = fc[0] / w
+    let v = fc[1] / h
+    let cx = u - 0.5f32
+    let cy = v - 0.5f32
+    let r = gpu.sqrt(cx * cx + cy * cy + 1.0e-6f32)
+
+    let ring_phase = r * 12.0f32 - push.time * 1.5f32
+    let ring_wave = gpu.sin(ring_phase * 6.2831853f32)
+    let ring_fw = gpu.max(gpu.fwidth(ring_phase), 0.01f32)
+    let ring_aa = gpu.clamp(0.5f32 + ring_wave / (ring_fw * 4.0f32), 0.0f32, 1.0f32)
+
+    let gx = gpu.dpdx(u * 10.0f32)
+    let gy = gpu.dpdy(v * 10.0f32)
+    let grad_mag = gpu.clamp(gpu.sqrt(gx * gx + gy * gy) * 2.0f32, 0.0f32, 1.0f32)
+
+    // Warm copper / amber palette (v1)
+    let cr = gpu.clamp(0.76f32 + 0.20f32 * ring_aa + 0.03f32 * grad_mag, 0.0f32, 1.0f32)
+    let cg = gpu.clamp(0.30f32 + 0.14f32 * ring_aa, 0.0f32, 1.0f32)
+    let cb = gpu.clamp(0.10f32 + 0.06f32 * ring_aa, 0.0f32, 1.0f32)
+    gpu.Color.linear_rgb(cr, cg, cb)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Workgroup shared memory + barrier + subgroup reduction compute shader
+// ---------------------------------------------------------------------------
+
+@compute(8, 1, 1)
+pub fn cs_wg_reduce(
+    push: ReducePush,
+    @builtin(global_id) gid: [u32; 3],
+    @builtin(local_id) lid: [u32; 3],
+) {
+    let lx = lid[0]
+    let scale = if push.scale > 0.0f32 { push.scale } else { 2.0f32 }
+    let lane_val = (lx + 1u32).to_f32() * scale
+
+    // Epoch 0: publish per-lane values into Workgroup shared memory
+    gpu.shared_store_f32(lx, lane_val)
+    gpu.workgroup_barrier()
+
+    // Epoch 1: subgroup non-uniform sum + symmetric shared-memory pair sum
+    let sg_sum = gpu.subgroup_add_f32(lane_val)
+    let pair = gpu.shared_load_f32(lx) + gpu.shared_load_f32(7u32 - lx)
+    gpu.shared_store_f32(lx + 8u32, pair)
+    gpu.shared_store_f32(lx + 16u32, sg_sum)
+    gpu.workgroup_barrier()
+
+    // Epoch 2: lane 0 computes full 8-lane workgroup total and writes BDA output
+    if lx == 0u32 {
+        let total = gpu.shared_load_f32(0u32)
+            + gpu.shared_load_f32(1u32)
+            + gpu.shared_load_f32(2u32)
+            + gpu.shared_load_f32(3u32)
+            + gpu.shared_load_f32(4u32)
+            + gpu.shared_load_f32(5u32)
+            + gpu.shared_load_f32(6u32)
+            + gpu.shared_load_f32(7u32)
+        gpu.shared_store_f32(0u32, total)
+        if push.count > 0u32 {
+            gpu.mut_slice_store_f32(push.out, gid[0], total)
+            if push.count > 1u32 {
+                gpu.mut_slice_store_f32(push.out, gid[0] + 1u32, sg_sum)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Blood-compiled `VK_EXT_mesh_shader` (`TaskEXT` + `MeshEXT` + `Fragment`)
+// ---------------------------------------------------------------------------
+
+/// `TaskEXT` shader launching a single mesh workgroup `(1, 1, 1)`.
+@task(1, 1, 1)
+pub fn ts_tri() {
+    gpu.emit_mesh_tasks(1u32, 1u32, 1u32)
+}
+
+/// `MeshEXT` shader emitting 1 fullscreen cyan triangle `(0, 1, 1, 1)`.
+@mesh(1, 1, 1, 3, 1)
+pub fn ms_tri() {
+    gpu.set_mesh_outputs(3u32, 1u32)
+    gpu.mesh_set_vertex_pos(0u32, [-1.0f32, -1.0f32, 0.0f32, 1.0f32])
+    gpu.mesh_set_vertex_pos(1u32, [3.0f32, -1.0f32, 0.0f32, 1.0f32])
+    gpu.mesh_set_vertex_pos(2u32, [-1.0f32, 3.0f32, 0.0f32, 1.0f32])
+    let cyan = gpu.Color.linear_rgba(0.0f32, 1.0f32, 1.0f32, 1.0f32).to_array()
+    gpu.mesh_set_vertex_color(0u32, cyan)
+    gpu.mesh_set_vertex_color(1u32, cyan)
+    gpu.mesh_set_vertex_color(2u32, cyan)
+    gpu.mesh_set_triangle_indices(0u32, 0u32, 1u32, 2u32)
+}
+
+/// Fragment shader forwarding per-vertex `@location(0)` color emitted by `ms_tri`.
+@fragment
+pub fn fs_mesh_color(@location(0) v_color: [f32; 4]) -> gpu.Color<gpu.Linear> {
+    gpu.Color.from_array<gpu.Linear>(v_color)
+}
+
+// ---------------------------------------------------------------------------
+// 5. Blood-compiled `VK_KHR_ray_query` compute kernel
+// ---------------------------------------------------------------------------
+
+/// Compute kernel declaring `OpCapability RayQueryKHR` + `SPV_KHR_ray_query` and writing
+/// `0x5251_0000 + gid` via guarded BDA `MutSlice<u32>`.
+@compute(16, 1, 1)
+pub fn cs_ray_query(push: RayQueryPush, @builtin(global_id) gid: [u32; 3]) {
+    let idx = gid[0]
+    if push.trigger_rq == 0xFFFF_FFFFu32 {
+        gpu.ray_query_terminate()
+    }
+    if idx < push.count {
+        gpu.mut_slice_store_u32(push.out, idx, 0x5251_0000u32 + idx)
+    }
+}

@@ -1,0 +1,32 @@
+/// `gpu.vulkan`: raw Linux C23 Vulkan 1.3+ backend (`namespace gpu.vulkan`), providing
+/// `gpu.vulkan.Gpu.Vulkan` for `gpu.Gpu` plus companion `gpu.vulkan.Control` diagnostics,
+/// headless PNG capture via `pkg/image`, and optional live Wayland/XCB presentation.
+///
+/// Loads `libvulkan.so.1` (and optionally `libxcb.so.1` / `libwayland-client.so.0` for live
+/// windows) lazily via `dlopen` with `VK_NO_PROTOTYPES` — no hard link-time `-lvulkan`,
+/// `-lxcb`, or `-lwayland-client` dependency.
+///
+/// Trust boundary: `ffi` links trusted native C23 code (`vk_linux.c`) executing with host process
+/// privileges. Declares `caps: []` and uses zero `std.Unsafe`. Consumers must explicitly opt in
+/// with `Dep { name: "gpu.vulkan", allow_ffi: true }` and wire
+/// `provide { gpu.vulkan.Sys, gpu.vulkan.Gpu.Vulkan(config) }` at an authorized root.
+Package {
+    name: "gpu.vulkan"
+    src: "."
+    caps: []
+    test_caps: [.Clock, .Env, .Fs, .Process, .Stdio]
+    deps: [Dep { name: "gpu" }, Dep { name: "image" }]
+    ffi: Ffi {
+        symbols: ["blood_vk_*"]
+        linux: Link {
+            c_sources: ["vk_linux.c"]
+            include_dirs: ["."]
+            c_flags: ["-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror"]
+            libs: ["dl", "m"]
+        }
+    }
+    batches: [
+        Batch { name: "gpu.vulkan", include: ["pkg/gpu/vulkan/*.blood"], exclude: ["pkg/gpu/vulkan/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/gpu/vulkan/*_tests.blood"] }
+    ]
+}

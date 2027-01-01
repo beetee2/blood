@@ -1,10 +1,10 @@
 # Blood
 
-Self-hosting language written in Blood (native host bindings where needed). **Goal:** seconds from edit to complete verdict (types, ownership, reaching tests), through Blood only.
+Self-hosted compiler. **Goal:** seconds from edit to complete verdict (types, ownership, reaching tests), through Blood only.
 
 ## Route
 
-Read [skills/blood/SKILL.md](skills/blood/SKILL.md), [docs/style.md](docs/style.md), and [docs/invariants.md](docs/invariants.md) before editing or opening a PR.
+Read [skills/blood/SKILL.md](skills/blood/SKILL.md), [docs/style.md](docs/style.md), and [docs/invariants.md](docs/invariants.md) before edits.
 
 - **Write Blood (syntax, idioms, CLI, stdlib & `pkg/`):** [skills/blood/SKILL.md](skills/blood/SKILL.md)
 - **Compiler/stdlib/pkg workflow:** [docs/compiler-workflow.md](docs/compiler-workflow.md)
@@ -17,7 +17,8 @@ Read [skills/blood/SKILL.md](skills/blood/SKILL.md), [docs/style.md](docs/style.
 - **Security:** [.github/SECURITY.md](.github/SECURITY.md)
 - **Open work:** GitHub Issues (`pain`, `debt`)
 - **Doc freshness:** query live symbols/docs via `blood map` / `blood show` (no copied inventories); keep `AGENTS.md` <= 8 KiB, zero `file:line` refs or broken paths, and tag slim invariant docs `Status: normative` in lines 1-5.
-- **Package-local guides:** `compiler/llvm/AGENTS.md`, `pkg/ui/AGENTS.md`, `pkg/ui/linux/AGENTS.md`, `pkg/terminal/AGENTS.md`
+- **GPU:** [Roadmap](docs/gpu/gpu-roadmap.md)
+- **Package-local guides:** `pkg/gpu/AGENTS.md`, `compiler/llvm/AGENTS.md`, `pkg/ui/AGENTS.md`, `pkg/ui/linux/AGENTS.md`, `pkg/terminal/AGENTS.md`
 
 ## Workflow
 

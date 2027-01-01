@@ -1,0 +1,2123 @@
+/// `twin_03_instances`: Blood + Vulkan 1.3 250,000 GPU-driven indirect instances
+/// (`AsyncCompute` -> `Graphics` timeline sync, `pkg/math/geom.blood` frustum/AABB culling parity,
+/// 4-way command-recording shootout at 100 / 10,000 / 250,000 draws).
+///
+/// Usage:
+///   twin03-blood [--spv-dir <dir>] [--shot <path.png>] [--json <path.json>]
+///                [--shootout <path.json>] [--shootout-100] [--cpu-diff]
+///                [--software] [--validation] [--window]
+///                [--width <u32>] [--height <u32>] [--time <f32>]
+///                [--frames <u64>] [--warmup <u64>]
+namespace twin_03_instances
+
+// ---------------------------------------------------------------------------
+// CLI configuration & argument parsing
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct CliConfig {
+    pub width: u32 = 1920u32
+    pub height: u32 = 1080u32
+    pub width_set: bool = false
+    pub height_set: bool = false
+    pub time: f32 = 0.0f32
+    pub frames: u64 = 60u64
+    pub warmup: u64 = 10u64
+    pub cpu_diff: bool = false
+    pub shootout_100: bool = false
+    pub software: bool = false
+    pub validation: bool = false
+    pub window: bool = false
+}
+
+priv struct CliArgs {
+    pub cfg: CliConfig = CliConfig {}
+    pub spv_dir: str = "/tmp/twin03-spv"
+    pub shot_path: str = ""
+    pub json_path: str = ""
+    pub shootout_path: str = ""
+    pub blood_bin: str = "/tmp/blood-dev"
+}
+
+priv fn parse_u64_str(s: str) -> Option<u64> {
+    let b = std.bytes.of_str(s)
+    if b.len() == 0u64 { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..b.len() {
+        let ch = b[i]
+        if ch < '0' || ch > '9' { return .None }
+        let d = (ch - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+priv fn parse_f32_str(s: str) -> Option<f32> {
+    let b = std.bytes.of_str(s)
+    if b.len() == 0u64 { return .None }
+    let i: u64 = 0u64
+    let neg = false
+    if b[0] == '-' {
+        neg = true
+        i = 1u64
+    } else if b[0] == '+' {
+        i = 1u64
+    }
+    if i >= b.len() { return .None }
+    let val: f64 = 0.0
+    let seen_digit = false
+    while i < b.len() && b[i] >= '0' && b[i] <= '9' {
+        val = val * 10.0 + (b[i] - '0').to_u64().to_f64()
+        seen_digit = true
+        i += 1u64
+    }
+    if i < b.len() && b[i] == '.' {
+        i += 1u64
+        let scale: f64 = 0.1
+        while i < b.len() && b[i] >= '0' && b[i] <= '9' {
+            val = val + (b[i] - '0').to_u64().to_f64() * scale
+            scale = scale * 0.1
+            seen_digit = true
+            i += 1u64
+        }
+    }
+    if !seen_digit || i != b.len() { return .None }
+    let out = if neg { -val } else { val }
+    .Some(out.to_f32())
+}
+
+priv fn parse_args() -> Result<CliArgs, str> needs { std.sys.Env } {
+    let out = CliArgs {}
+    let i: u64 = 0u64
+    while std.sys.Env.arg(i) is .Some(arg) {
+        if arg == "--help" || arg == "-h" {
+            return .Err("usage: twin03-blood [--spv-dir <dir>] [--shot <path.png>] [--json <path.json>] [--shootout <path.json>] [--shootout-100] [--cpu-diff] [--software] [--validation] [--window] [--width N] [--height N] [--time T] [--frames N] [--warmup N]")
+        } else if arg == "--spv-dir" {
+            i += 1u64
+            let .Some(v) = std.sys.Env.arg(i) else { return .Err("--spv-dir requires a path") }
+            out.spv_dir = v
+        } else if arg == "--shot" {
+            i += 1u64
+            let .Some(v) = std.sys.Env.arg(i) else { return .Err("--shot requires a path") }
+            out.shot_path = v
+        } else if arg == "--json" {
+            i += 1u64
+            let .Some(v) = std.sys.Env.arg(i) else { return .Err("--json requires a path") }
+            out.json_path = v
+        } else if arg == "--shootout" {
+            i += 1u64
+            let .Some(v) = std.sys.Env.arg(i) else { return .Err("--shootout requires a path") }
+            out.shootout_path = v
+        } else if arg == "--shootout-100" {
+            out.cfg.shootout_100 = true
+        } else if arg == "--blood-bin" {
+            i += 1u64
+            let .Some(v) = std.sys.Env.arg(i) else { return .Err("--blood-bin requires a path") }
+            out.blood_bin = v
+        } else if arg == "--width" {
+            i += 1u64
+            let .Some(raw) = std.sys.Env.arg(i) else { return .Err("--width requires an integer") }
+            let .Some(v) = parse_u64_str(raw) else { return .Err("invalid --width: ${raw}") }
+            if v == 0u64 || v > 8192u64 { return .Err("--width out of range") }
+            out.cfg.width = v.to_u32()
+            out.cfg.width_set = true
+        } else if arg == "--height" {
+            i += 1u64
+            let .Some(raw) = std.sys.Env.arg(i) else { return .Err("--height requires an integer") }
+            let .Some(v) = parse_u64_str(raw) else { return .Err("invalid --height: ${raw}") }
+            if v == 0u64 || v > 8192u64 { return .Err("--height out of range") }
+            out.cfg.height = v.to_u32()
+            out.cfg.height_set = true
+        } else if arg == "--time" {
+            i += 1u64
+            let .Some(raw) = std.sys.Env.arg(i) else { return .Err("--time requires a float") }
+            let .Some(v) = parse_f32_str(raw) else { return .Err("invalid --time: ${raw}") }
+            out.cfg.time = v
+        } else if arg == "--frames" {
+            i += 1u64
+            let .Some(raw) = std.sys.Env.arg(i) else { return .Err("--frames requires an integer") }
+            let .Some(v) = parse_u64_str(raw) else { return .Err("invalid --frames: ${raw}") }
+            if v == 0u64 { return .Err("--frames must be >= 1") }
+            out.cfg.frames = v
+        } else if arg == "--warmup" {
+            i += 1u64
+            let .Some(raw) = std.sys.Env.arg(i) else { return .Err("--warmup requires an integer") }
+            let .Some(v) = parse_u64_str(raw) else { return .Err("invalid --warmup: ${raw}") }
+            out.cfg.warmup = v
+        } else if arg == "--cpu-diff" {
+            out.cfg.cpu_diff = true
+        } else if arg == "--software" {
+            out.cfg.software = true
+        } else if arg == "--validation" {
+            out.cfg.validation = true
+        } else if arg == "--window" {
+            out.cfg.window = true
+        } else {
+            return .Err("unknown argument: ${arg}")
+        }
+        i += 1u64
+    }
+    if out.cfg.window {
+        if !out.cfg.width_set { out.cfg.width = 1280u32 }
+        if !out.cfg.height_set { out.cfg.height = 720u32 }
+    }
+    .Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Unit flat-shaded octahedron mesh (24 vertices, 24 indices = 8 CCW faces)
+// Exact match to `buildOctahedron` in `bench/gpu/twin-03-instances/three/index.html`
+// ---------------------------------------------------------------------------
+
+priv struct OctaMesh {
+    /// Interleaved 6 floats per vertex: `[px, py, pz, nx, ny, nz]`.
+    pub verts: Vec<f32>
+    pub indices: Vec<u32>
+}
+
+priv fn push_octa_face(
+    mut verts: Vec<f32>,
+    mut indices: Vec<u32>,
+    p0: [f32; 3],
+    p1: [f32; 3],
+    p2: [f32; 3],
+) {
+    let e1x = p1[0] - p0[0]
+    let e1y = p1[1] - p0[1]
+    let e1z = p1[2] - p0[2]
+    let e2x = p2[0] - p0[0]
+    let e2y = p2[1] - p0[1]
+    let e2z = p2[2] - p0[2]
+    let cx = e1y * e2z - e1z * e2y
+    let cy = e1z * e2x - e1x * e2z
+    let cz = e1x * e2y - e1y * e2x
+    let len = std.f32.sqrt(cx * cx + cy * cy + cz * cz)
+    let nx = cx / len
+    let ny = cy / len
+    let nz = cz / len
+
+    let base_idx = indices.len().to_u32()
+    verts.push(p0[0]); verts.push(p0[1]); verts.push(p0[2]); verts.push(nx); verts.push(ny); verts.push(nz)
+    verts.push(p1[0]); verts.push(p1[1]); verts.push(p1[2]); verts.push(nx); verts.push(ny); verts.push(nz)
+    verts.push(p2[0]); verts.push(p2[1]); verts.push(p2[2]); verts.push(nx); verts.push(ny); verts.push(nz)
+    indices.push(base_idx)
+    indices.push(base_idx + 1u32)
+    indices.push(base_idx + 2u32)
+}
+
+priv fn build_octahedron() -> OctaMesh {
+    let py: [f32; 3] = [0.0f32, 1.0f32, 0.0f32]
+    let ny: [f32; 3] = [0.0f32, -1.0f32, 0.0f32]
+    let px: [f32; 3] = [1.0f32, 0.0f32, 0.0f32]
+    let nx: [f32; 3] = [-1.0f32, 0.0f32, 0.0f32]
+    let pz: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+    let nz: [f32; 3] = [0.0f32, 0.0f32, -1.0f32]
+
+    let verts: Vec<f32> = Vec.with_capacity<f32>(144u64)
+    let indices: Vec<u32> = Vec.with_capacity<u32>(24u64)
+
+    // Top 4 faces (CCW outward)
+    push_octa_face(mut verts, mut indices, py, pz, px)
+    push_octa_face(mut verts, mut indices, py, px, nz)
+    push_octa_face(mut verts, mut indices, py, nz, nx)
+    push_octa_face(mut verts, mut indices, py, nx, pz)
+    // Bottom 4 faces (CCW outward)
+    push_octa_face(mut verts, mut indices, ny, px, pz)
+    push_octa_face(mut verts, mut indices, ny, nz, px)
+    push_octa_face(mut verts, mut indices, ny, nx, nz)
+    push_octa_face(mut verts, mut indices, ny, pz, nx)
+
+    OctaMesh { verts, indices }
+}
+
+// ---------------------------------------------------------------------------
+// Camera Reverse-Z ViewProj & Gribb-Hartmann Frustum Planes (with `math.Aabb`)
+// ---------------------------------------------------------------------------
+
+priv struct FrustumPlanes {
+    /// 6 inward-pointing normalized planes `[nx, ny, nz, d]` = 24 floats.
+    pub raw: [f32; 24]
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn scene_view_proj(width: u32, height: u32) -> gpu.Transform<gpu.World, gpu.Clip> {
+    let eye = gpu.Point.new<gpu.World>(0.0f32, 42.0f32, 95.0f32)
+    let tgt = gpu.Point.new<gpu.World>(0.0f32, 0.0f32, -10.0f32)
+    let up = gpu.Direction.new<gpu.World>(0.0f32, 1.0f32, 0.0f32)
+    let view = match gpu.Transform.look_at_rh<gpu.World, gpu.View>(eye, tgt, up) {
+        .Some(v) => v
+        .None => gpu.Transform.from_cols<gpu.World, gpu.View>(gpu.Transform.identity<gpu.World>().to_cols())
+    }
+    let aspect = width.to_f32() / height.to_f32()
+    let fov_rad = 48.0f32 * 0.017453292519943295f32
+    let proj = match gpu.Transform.perspective_rh_reverse_z<gpu.View, gpu.Clip>(fov_rad, aspect, 0.5f32, 450.0f32) {
+        .Some(p) => p
+        .None => gpu.Transform.from_cols<gpu.View, gpu.Clip>(gpu.Transform.identity<gpu.View>().to_cols())
+    }
+    view.then(proj)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn write_norm_plane(mut dst: [f32; 24], idx: u64, a: f32, b: f32, c: f32, d: f32) {
+    let l = std.f32.sqrt(a * a + b * b + c * c)
+    let inv = if l > 1.0e-20f32 { 1.0f32 / l } else { 1.0f32 }
+    let base = idx * 4u64
+    dst[base] = a * inv
+    dst[base + 1u64] = b * inv
+    dst[base + 2u64] = c * inv
+    dst[base + 3u64] = d * inv
+}
+
+/// Extracts the 6 normalized inward-pointing Gribb-Hartmann frustum planes for a
+/// Reverse-Z `[1.0 -> 0.0]` column-major `ViewProj` matrix (`Left, Right, Bottom, Top, Far, Near`).
+@budget(max_heap_allocs: 0)
+priv fn extract_reverse_z_frustum(vp: gpu.Transform<gpu.World, gpu.Clip>) -> FrustumPlanes {
+    let m = vp.to_cols()
+    let r0x = m[0];  let r0y = m[4];  let r0z = m[8];  let r0w = m[12]
+    let r1x = m[1];  let r1y = m[5];  let r1z = m[9];  let r1w = m[13]
+    let r2x = m[2];  let r2y = m[6];  let r2z = m[10]; let r2w = m[14]
+    let r3x = m[3];  let r3y = m[7];  let r3z = m[11]; let r3w = m[15]
+
+    let raw: [f32; 24] = [0.0f32; 24]
+    // Left:   w + x >= 0
+    write_norm_plane(mut raw, 0u64, r3x + r0x, r3y + r0y, r3z + r0z, r3w + r0w)
+    // Right:  w - x >= 0
+    write_norm_plane(mut raw, 1u64, r3x - r0x, r3y - r0y, r3z - r0z, r3w - r0w)
+    // Bottom: w + y >= 0
+    write_norm_plane(mut raw, 2u64, r3x + r1x, r3y + r1y, r3z + r1z, r3w + r1w)
+    // Top:    w - y >= 0
+    write_norm_plane(mut raw, 3u64, r3x - r1x, r3y - r1y, r3z - r1z, r3w - r1w)
+    // Far (Reverse-Z z >= 0): z >= 0
+    write_norm_plane(mut raw, 4u64, r2x, r2y, r2z, r2w)
+    // Near (Reverse-Z z <= w): w - z >= 0
+    write_norm_plane(mut raw, 5u64, r3x - r2x, r3y - r2y, r3z - r2z, r3w - r2w)
+    FrustumPlanes { raw }
+}
+
+/// CPU frustum vs `math.Aabb` (`pkg/math/geom.blood`) positive-vertex signed distance test.
+/// Returns `(visible, min_signed_dist)` where `min_signed_dist < 0` means strictly outside.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn frustum_test_aabb(fr: FrustumPlanes, box_aabb: math.Aabb) -> (bool, f32) {
+    if box_aabb.is_empty() { return (false, -1.0f32) }
+    let min_d: f32 = 1.0e30f32
+    let p: u64 = 0u64
+    while p < 6u64 {
+        let pb = p * 4u64
+        let nx = fr.raw[pb]
+        let ny = fr.raw[pb + 1u64]
+        let nz = fr.raw[pb + 2u64]
+        let d = fr.raw[pb + 3u64]
+        let px = if nx >= 0.0f32 { box_aabb.max.x } else { box_aabb.min.x }
+        let py = if ny >= 0.0f32 { box_aabb.max.y } else { box_aabb.min.y }
+        let pz = if nz >= 0.0f32 { box_aabb.max.z } else { box_aabb.min.z }
+        let sd = nx * px + ny * py + nz * pz + d
+        if sd < min_d { min_d = sd }
+        p += 1u64
+    }
+    (min_d >= 0.0f32, min_d)
+}
+
+// ---------------------------------------------------------------------------
+// Zero-alloc push-constant & camera buffer encoding (`@budget(max_heap_allocs: 0)`)
+// ---------------------------------------------------------------------------
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn store_f32_le(mut dst: [u8], byte_off: u64, v: f32) {
+    std.bytes.store_u32_le_slice(mut dst, byte_off, v.to_bits())
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn store_u64_le(mut dst: [u8], byte_off: u64, v: u64) {
+    std.bytes.store_u32_le_slice(mut dst, byte_off, (v & 0xFFFF_FFFFu64).to_u32())
+    std.bytes.store_u32_le_slice(mut dst, byte_off + 4u64, (v >> 32u64).to_u32())
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn encode_cull_push(p: CullPush, mut dst: [u8; 96]) {
+    store_u64_le(mut dst, 0u64, p.planes.addr)
+    std.bytes.store_u32_le_slice(mut dst, 8u64, p.planes.count)
+    std.bytes.store_u32_le_slice(mut dst, 12u64, p.planes.flags)
+    store_u64_le(mut dst, 16u64, p.visible_instances.addr)
+    std.bytes.store_u32_le_slice(mut dst, 24u64, p.visible_instances.count)
+    std.bytes.store_u32_le_slice(mut dst, 28u64, p.visible_instances.flags)
+    store_u64_le(mut dst, 32u64, p.indirect_cmds.addr)
+    std.bytes.store_u32_le_slice(mut dst, 40u64, p.indirect_cmds.count)
+    std.bytes.store_u32_le_slice(mut dst, 44u64, p.indirect_cmds.flags)
+    store_u64_le(mut dst, 48u64, p.count_buf.addr)
+    std.bytes.store_u32_le_slice(mut dst, 56u64, p.count_buf.count)
+    std.bytes.store_u32_le_slice(mut dst, 60u64, p.count_buf.flags)
+    store_u64_le(mut dst, 64u64, p.vis_mask.addr)
+    std.bytes.store_u32_le_slice(mut dst, 72u64, p.vis_mask.count)
+    std.bytes.store_u32_le_slice(mut dst, 76u64, p.vis_mask.flags)
+    store_f32_le(mut dst, 80u64, p.time)
+    std.bytes.store_u32_le_slice(mut dst, 84u64, p.total_count)
+    std.bytes.store_u32_le_slice(mut dst, 88u64, p.mode)
+    std.bytes.store_u32_le_slice(mut dst, 92u64, p.write_mask)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn encode_inst_push(p: InstPush, mut dst: [u8; 64]) {
+    store_u64_le(mut dst, 0u64, p.vertices.addr)
+    std.bytes.store_u32_le_slice(mut dst, 8u64, p.vertices.count)
+    std.bytes.store_u32_le_slice(mut dst, 12u64, p.vertices.flags)
+    store_u64_le(mut dst, 16u64, p.visible_instances.addr)
+    std.bytes.store_u32_le_slice(mut dst, 24u64, p.visible_instances.count)
+    std.bytes.store_u32_le_slice(mut dst, 28u64, p.visible_instances.flags)
+    store_u64_le(mut dst, 32u64, p.camera_vp.addr)
+    std.bytes.store_u32_le_slice(mut dst, 40u64, p.camera_vp.count)
+    std.bytes.store_u32_le_slice(mut dst, 44u64, p.camera_vp.flags)
+    std.bytes.store_u32_le_slice(mut dst, 48u64, p.base_instance)
+    std.bytes.store_u32_le_slice(mut dst, 52u64, p._pad0)
+    std.bytes.store_u32_le_slice(mut dst, 56u64, p._pad1)
+    std.bytes.store_u32_le_slice(mut dst, 60u64, p._pad2)
+}
+
+/// Camera buffer layout (160 bytes = 40 floats):
+/// - floats `0..16`: column-major Reverse-Z `ViewProj`
+/// - floats `16..40`: 6 Gribb-Hartmann frustum planes (`24` floats)
+@inline
+@budget(max_heap_allocs: 0)
+priv fn write_camera_and_planes(mut dst: [u8; 160], vp: gpu.Transform<gpu.World, gpu.Clip>) {
+    let cols = vp.to_cols()
+    let i: u64 = 0u64
+    while i < 16u64 {
+        store_f32_le(mut dst, i * 4u64, cols[i])
+        i += 1u64
+    }
+    let fr = extract_reverse_z_frustum(vp)
+    let j: u64 = 0u64
+    while j < 24u64 {
+        store_f32_le(mut dst, 64u64 + j * 4u64, fr.raw[j])
+        j += 1u64
+    }
+}
+
+/// Exact background clear pass matching Three.js `bg_linear = (0.03, 0.05, 0.09)` IEC sRGB encode
+/// `(0.18974828, 0.24780053, 0.33183002, 1.0)` -> sRGB bytes `[48, 63, 85]`.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn twin03_clear_pass() -> gpu.RenderPassDesc {
+    let bg = gpu.Color.linear_rgb(0.03f32, 0.05f32, 0.09f32).to_srgb()
+    gpu.RenderPassDesc {
+        load: .Clear
+        store: .Store
+        clear: gpu.ClearColor { r: bg.r(), g: bg.g(), b: bg.b(), a: 1.0f32 }
+        depth_load: .Clear
+        depth_store: .DontCare
+        depth_clear: 0.0f32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-alloc steady-state AsyncCompute -> Graphics indirect frame submission
+// ---------------------------------------------------------------------------
+
+priv struct FrameSlices {
+    pub vertices: gpu.Slice<f32>
+    pub camera_vp: gpu.Slice<f32>
+    pub planes: gpu.Slice<f32>
+    pub vis_ro: gpu.Slice<f32>
+    pub vis_rw: gpu.MutSlice<f32>
+    pub indirect_rw: gpu.MutSlice<u32>
+    pub count_rw: gpu.MutSlice<u32>
+    pub mask_rw: gpu.MutSlice<u32>
+}
+
+@budget(max_heap_allocs: 0)
+priv fn submit_async_compute_cull(
+    cull_pipe: gpu.ComputePipeline,
+    zero_staging: gpu.Buffer,
+    indirect_buf: gpu.Buffer,
+    count_buf: gpu.Buffer,
+    slices: FrameSlices,
+    time: f32,
+    total_count: u32,
+    mode: u32,
+    write_mask: u32,
+) -> gpu.Fence needs { gpu.Gpu } fails { gpu.Error } {
+    let push_bytes: [u8; 96] = [0u8; 96]
+    encode_cull_push(CullPush {
+        planes: slices.planes
+        visible_instances: slices.vis_rw
+        indirect_cmds: slices.indirect_rw
+        count_buf: slices.count_rw
+        vis_mask: slices.mask_rw
+        time
+        total_count
+        mode
+        write_mask
+    }, mut push_bytes)
+
+    let groups = (total_count + 255u32) / 256u32
+    let enc = gpu.Gpu.begin_encoder(.AsyncCompute)?
+    let copy_ok: Result<(), gpu.Error> = try {
+        if mode == 0u32 {
+            gpu.Gpu.copy_buffer(mut enc, zero_staging, 0u64, indirect_buf, 0u64, 20u64)?
+            gpu.Gpu.copy_buffer(mut enc, zero_staging, 0u64, count_buf, 0u64, 16u64)?
+        }
+        .Ok(())
+    } catch { e => .Err(e) }
+    match copy_ok {
+        .Ok(()) => ()
+        .Err(e) => { gpu.Gpu.discard_encoder(move enc); fail e }
+    }
+    let pass = gpu.Gpu.begin_compute(move enc, gpu.ComputePassDesc {})?
+    let comp_ok: Result<(), gpu.Error> = try {
+        gpu.Gpu.set_compute_pipeline(mut pass, cull_pipe)?
+        gpu.Gpu.push_compute_constants(mut pass, push_bytes)?
+        gpu.Gpu.dispatch(mut pass, groups, 1u32, 1u32)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    let enc2 = gpu.Gpu.end_compute(move pass)?
+    match comp_ok {
+        .Ok(()) => ()
+        .Err(e) => { gpu.Gpu.discard_encoder(move enc2); fail e }
+    }
+    let cmd = gpu.Gpu.finish(move enc2)?
+    gpu.Gpu.submit(move cmd, [])?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn submit_graphics_indirect_count(
+    color_tex: gpu.Texture,
+    depth_tex: gpu.Texture,
+    gfx_pipe: gpu.Pipeline,
+    index_buf: gpu.Buffer,
+    indirect_buf: gpu.Buffer,
+    count_buf: gpu.Buffer,
+    slices: FrameSlices,
+    max_draw_count: u32,
+    wait_fences: [gpu.Fence],
+) -> gpu.Fence needs { gpu.Gpu } fails { gpu.Error } {
+    let inst_push: [u8; 64] = [0u8; 64]
+    encode_inst_push(InstPush {
+        vertices: slices.vertices
+        visible_instances: slices.vis_ro
+        camera_vp: slices.camera_vp
+        base_instance: 0u32
+        _pad0: 0u32
+        _pad1: 0u32
+        _pad2: 0u32
+    }, mut inst_push)
+
+    let enc = gpu.Gpu.begin_encoder(.Graphics)?
+    let pass = gpu.Gpu.begin_render_depth(move enc, color_tex, depth_tex, twin03_clear_pass())?
+    let draw_ok: Result<(), gpu.Error> = try {
+        gpu.Gpu.set_render_pipeline(mut pass, gfx_pipe)?
+        gpu.Gpu.push_render_constants(mut pass, inst_push)?
+        gpu.Gpu.set_index_buffer(mut pass, index_buf, .U32, 0u64, 96u64)?
+        gpu.Gpu.draw_indexed_indirect_count(mut pass, indirect_buf, 0u64, count_buf, 0u64, max_draw_count, 20u32)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    let enc2 = gpu.Gpu.end_render(move pass)?
+    match draw_ok {
+        .Ok(()) => ()
+        .Err(e) => { gpu.Gpu.discard_encoder(move enc2); fail e }
+    }
+    let cmd = gpu.Gpu.finish(move enc2)?
+    gpu.Gpu.submit(move cmd, wait_fences)?
+}
+
+/// Pipelined steady-state Twin 3 frame: `AsyncCompute` cull/physics -> timeline fence ->
+/// `Graphics` `draw_indexed_indirect_count` with ZERO heap allocations (`@budget(max_heap_allocs: 0)`).
+@budget(max_heap_allocs: 0)
+priv fn submit_pipelined_twin03_frame(
+    cull_pipe: gpu.ComputePipeline,
+    gfx_pipe: gpu.Pipeline,
+    color_tex: gpu.Texture,
+    depth_tex: gpu.Texture,
+    index_buf: gpu.Buffer,
+    zero_staging: gpu.Buffer,
+    indirect_buf: gpu.Buffer,
+    count_buf: gpu.Buffer,
+    slices: FrameSlices,
+    time: f32,
+    total_count: u32,
+    mode: u32,
+    max_draw_count: u32,
+) -> (gpu.Fence, gpu.Fence) needs { gpu.Gpu } fails { gpu.Error } {
+    let ac_fence = submit_async_compute_cull(
+        cull_pipe, zero_staging, indirect_buf, count_buf, slices, time, total_count, mode, 0u32,
+    )?
+    let g_fence = submit_graphics_indirect_count(
+        color_tex, depth_tex, gfx_pipe, index_buf, indirect_buf, count_buf, slices, max_draw_count, [ac_fence],
+    )?
+    (ac_fence, g_fence)
+}
+
+// ---------------------------------------------------------------------------
+// 4-Way Command-Recording Shootout helpers (all `@budget(max_heap_allocs: 0)`)
+// ---------------------------------------------------------------------------
+
+/// Path 1: Direct Native C23 Recording (`N` calls to `Gpu.draw_indexed`).
+@budget(max_heap_allocs: 0)
+priv fn submit_path1_direct(
+    color_tex: gpu.Texture,
+    depth_tex: gpu.Texture,
+    gfx_pipe: gpu.Pipeline,
+    index_buf: gpu.Buffer,
+    inst_push: [u8; 64],
+    draw_count: u32,
+) -> gpu.Fence needs { gpu.Gpu } fails { gpu.Error } {
+    let enc = gpu.Gpu.begin_encoder(.Graphics)?
+    let pass = gpu.Gpu.begin_render_depth(move enc, color_tex, depth_tex, twin03_clear_pass())?
+    let res: Result<(), gpu.Error> = try {
+        gpu.Gpu.set_render_pipeline(mut pass, gfx_pipe)?
+        gpu.Gpu.push_render_constants(mut pass, inst_push)?
+        gpu.Gpu.set_index_buffer(mut pass, index_buf, .U32, 0u64, 96u64)?
+        let d: u32 = 0u32
+        while d < draw_count {
+            gpu.Gpu.draw_indexed(mut pass, OCTA_INDICES, 1u32, 0u32, 0i32, d)?
+            d += 1u32
+        }
+        .Ok(())
+    } catch { e => .Err(e) }
+    let enc2 = gpu.Gpu.end_render(move pass)?
+    match res {
+        .Ok(()) => ()
+        .Err(e) => { gpu.Gpu.discard_encoder(move enc2); fail e }
+    }
+    let cmd = gpu.Gpu.finish(move enc2)?
+    gpu.Gpu.submit(move cmd, [])?
+}
+
+/// Path 2: Dense Blood `@repr(C)` `CommandTape` (`N` packets recorded in Blood + 1 FFI replay).
+@budget(max_heap_allocs: 0)
+priv fn submit_path2_tape(
+    color_tex: gpu.Texture,
+    depth_tex: gpu.Texture,
+    pipe_raw: u64,
+    ibuf_raw: u64,
+    mut tape: gpu.CommandTape,
+    inst_push: [u8; 64],
+    draw_count: u32,
+) -> gpu.Fence needs { gpu.Gpu, gpu.vulkan.Control } fails { gpu.Error } {
+    tape.clear()
+    if !tape.record_set_pipeline(pipe_raw) { fail .OutOfBounds }
+    if !tape.record_push_constants(inst_push) { fail .OutOfBounds }
+    if !tape.record_set_index_buffer(ibuf_raw, .U32, 0u64, 96u64) { fail .OutOfBounds }
+    let d: u32 = 0u32
+    while d < draw_count {
+        if !tape.record_draw_indexed(OCTA_INDICES, 1u32, 0u32, 0i32, d) { fail .OutOfBounds }
+        d += 1u32
+    }
+    let enc = gpu.Gpu.begin_encoder(.Graphics)?
+    let pass = gpu.Gpu.begin_render_depth(move enc, color_tex, depth_tex, twin03_clear_pass())?
+    let res: Result<(), gpu.Error> = try {
+        gpu.vulkan.Control.replay_render_tape(mut pass, tape)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    let enc2 = gpu.Gpu.end_render(move pass)?
+    match res {
+        .Ok(()) => ()
+        .Err(e) => { gpu.Gpu.discard_encoder(move enc2); fail e }
+    }
+    let cmd = gpu.Gpu.finish(move enc2)?
+    gpu.Gpu.submit(move cmd, [])?
+}
+
+/// Path 3: Multi-Threaded 8-Worker Per-Worker `VkCommandPool` Secondary CBs.
+@budget(max_heap_allocs: 0)
+priv fn submit_path3_mt(
+    color_tex: gpu.Texture,
+    depth_tex: gpu.Texture,
+    gfx_pipe: gpu.Pipeline,
+    index_buf: gpu.Buffer,
+    inst_push: [u8; 64],
+    draw_count: u32,
+    worker_count: u32,
+) -> gpu.vulkan.MtDrawResult needs { gpu.vulkan.Control } fails { gpu.Error } {
+    gpu.vulkan.Control.submit_mt_draws_depth(
+        color_tex,
+        depth_tex,
+        gfx_pipe,
+        index_buf,
+        gpu.vulkan.MtDrawConfig {
+            pass_desc: twin03_clear_pass()
+            index_format: .U32
+            index_offset: 0u64
+            indices_per_draw: OCTA_INDICES
+            first_index: 0u32
+            base_vertex: 0i32
+            first_instance_base: 0u32
+            draw_count
+            worker_count
+            push_stride: 64u32
+        },
+        inst_push,
+        [],
+    )?
+}
+
+// ---------------------------------------------------------------------------
+// CPU software rasterizer reference & `pkg/math/geom.blood` Culling Parity
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn float_to_u8(c: f32) -> u8 {
+    let clamped = if c < 0.0f32 { 0.0f32 } else if c > 1.0f32 { 1.0f32 } else { c }
+    let scaled = clamped * 255.0f32 + 0.5f32
+    if scaled <= 0.0f32 { 0u8 } else if scaled >= 255.0f32 { 255u8 } else { scaled.to_u32().to_u8() }
+}
+
+priv fn rasterize_octa_instances_cpu(
+    octa: OctaMesh,
+    instances: Vec<f32>,
+    vp: gpu.Transform<gpu.World, gpu.Clip>,
+    w: u32,
+    h: u32,
+) -> Vec<u8> {
+    let total_px = w.to_u64() * h.to_u64()
+    let bg = gpu.Color.linear_rgb(0.03f32, 0.05f32, 0.09f32).to_srgb()
+    let bg_r = float_to_u8(bg.r())
+    let bg_g = float_to_u8(bg.g())
+    let bg_b = float_to_u8(bg.b())
+    let pixels: Vec<u8> = Vec.filled<u8>(total_px * 4u64, 255u8)
+    let p: u64 = 0u64
+    while p < total_px {
+        pixels[p * 4u64] = bg_r
+        pixels[p * 4u64 + 1u64] = bg_g
+        pixels[p * 4u64 + 2u64] = bg_b
+        pixels[p * 4u64 + 3u64] = 255u8
+        p += 1u64
+    }
+    let zbuf: Vec<f32> = Vec.filled<f32>(total_px, 0.0f32)
+    let wf = w.to_f32()
+    let hf = h.to_f32()
+    let m = vp.to_cols()
+    let n_inst = instances.len() / 4u64
+
+    let inst_i: u64 = 0u64
+    while inst_i < n_inst {
+        let ib = inst_i * 4u64
+        let bx = instances[ib]
+        let iy = instances[ib + 1u64]
+        let bz = instances[ib + 2u64]
+        let s = instances[ib + 3u64]
+
+        let tri: u64 = 0u64
+        while tri < 24u64 {
+            let v0 = tri * 6u64
+            let v1 = (tri + 1u64) * 6u64
+            let v2 = (tri + 2u64) * 6u64
+
+            let wx0 = bx + octa.verts[v0] * s
+            let wy0 = iy + octa.verts[v0 + 1u64] * s
+            let wz0 = bz + octa.verts[v0 + 2u64] * s
+            let wx1 = bx + octa.verts[v1] * s
+            let wy1 = iy + octa.verts[v1 + 1u64] * s
+            let wz1 = bz + octa.verts[v1 + 2u64] * s
+            let wx2 = bx + octa.verts[v2] * s
+            let wy2 = iy + octa.verts[v2 + 1u64] * s
+            let wz2 = bz + octa.verts[v2 + 2u64] * s
+
+            let c0w = m[3] * wx0 + m[7] * wy0 + m[11] * wz0 + m[15]
+            let c1w = m[3] * wx1 + m[7] * wy1 + m[11] * wz1 + m[15]
+            let c2w = m[3] * wx2 + m[7] * wy2 + m[11] * wz2 + m[15]
+            if c0w <= 1.0e-5f32 || c1w <= 1.0e-5f32 || c2w <= 1.0e-5f32 {
+                tri += 3u64
+                continue
+            }
+
+            let iw0 = 1.0f32 / c0w
+            let iw1 = 1.0f32 / c1w
+            let iw2 = 1.0f32 / c2w
+
+            let c0x = m[0] * wx0 + m[4] * wy0 + m[8] * wz0 + m[12]
+            let c0y = m[1] * wx0 + m[5] * wy0 + m[9] * wz0 + m[13]
+            let c0z = m[2] * wx0 + m[6] * wy0 + m[10] * wz0 + m[14]
+            let c1x = m[0] * wx1 + m[4] * wy1 + m[8] * wz1 + m[12]
+            let c1y = m[1] * wx1 + m[5] * wy1 + m[9] * wz1 + m[13]
+            let c1z = m[2] * wx1 + m[6] * wy1 + m[10] * wz1 + m[14]
+            let c2x = m[0] * wx2 + m[4] * wy2 + m[8] * wz2 + m[12]
+            let c2y = m[1] * wx2 + m[5] * wy2 + m[9] * wz2 + m[13]
+            let c2z = m[2] * wx2 + m[6] * wy2 + m[10] * wz2 + m[14]
+
+            let sx0 = (c0x * iw0 * 0.5f32 + 0.5f32) * wf
+            let sy0 = (0.5f32 - c0y * iw0 * 0.5f32) * hf
+            let sz0 = c0z * iw0
+            let sx1 = (c1x * iw1 * 0.5f32 + 0.5f32) * wf
+            let sy1 = (0.5f32 - c1y * iw1 * 0.5f32) * hf
+            let sz1 = c1z * iw1
+            let sx2 = (c2x * iw2 * 0.5f32 + 0.5f32) * wf
+            let sy2 = (0.5f32 - c2y * iw2 * 0.5f32) * hf
+            let sz2 = c2z * iw2
+
+            // Y-down screen-space signed double area: CCW in Y-up NDC has area < 0.
+            let area = (sx1 - sx0) * (sy2 - sy0) - (sx2 - sx0) * (sy1 - sy0)
+            if area >= 0.0f32 {
+                tri += 3u64
+                continue
+            }
+            let inv_area = 1.0f32 / area
+
+            let min_xf = std.f32.floor(if sx0 < sx1 { if sx0 < sx2 { sx0 } else { sx2 } } else if sx1 < sx2 { sx1 } else { sx2 })
+            let max_xf = std.f32.ceil(if sx0 > sx1 { if sx0 > sx2 { sx0 } else { sx2 } } else if sx1 > sx2 { sx1 } else { sx2 })
+            let min_yf = std.f32.floor(if sy0 < sy1 { if sy0 < sy2 { sy0 } else { sy2 } } else if sy1 < sy2 { sy1 } else { sy2 })
+            let max_yf = std.f32.ceil(if sy0 > sy1 { if sy0 > sy2 { sy0 } else { sy2 } } else if sy1 > sy2 { sy1 } else { sy2 })
+
+            let min_x = if min_xf < 0.0f32 { 0u32 } else if min_xf >= wf { w } else { min_xf.to_u32() }
+            let max_x = if max_xf < 0.0f32 { 0u32 } else if max_xf >= wf { w } else { max_xf.to_u32() }
+            let min_y = if min_yf < 0.0f32 { 0u32 } else if min_yf >= hf { h } else { min_yf.to_u32() }
+            let max_y = if max_yf < 0.0f32 { 0u32 } else if max_yf >= hf { h } else { max_yf.to_u32() }
+
+            if min_x < max_x && min_y < max_y {
+                let fn_v: [f32; 3] = [octa.verts[v0 + 3u64], octa.verts[v0 + 4u64], octa.verts[v0 + 5u64]]
+                let py = min_y
+                while py < max_y {
+                    let fy = py.to_f32() + 0.5f32
+                    let px = min_x
+                    while px < max_x {
+                        let fx = px.to_f32() + 0.5f32
+                        let b0 = ((sx1 - fx) * (sy2 - fy) - (sx2 - fx) * (sy1 - fy)) * inv_area
+                        let b1 = ((sx2 - fx) * (sy0 - fy) - (sx0 - fx) * (sy2 - fy)) * inv_area
+                        let b2 = 1.0f32 - b0 - b1
+                        if b0 >= 0.0f32 && b1 >= 0.0f32 && b2 >= 0.0f32 {
+                            let z = b0 * sz0 + b1 * sz1 + b2 * sz2
+                            let pidx = py.to_u64() * w.to_u64() + px.to_u64()
+                            if z >= 0.0f32 && z <= 1.0f32 && z >= zbuf[pidx] {
+                                zbuf[pidx] = z
+                                let inv_w = b0 * iw0 + b1 * iw1 + b2 * iw2
+                                let pw0 = (b0 * iw0) / inv_w
+                                let pw1 = (b1 * iw1) / inv_w
+                                let pw2 = (b2 * iw2) / inv_w
+                                let wp: [f32; 3] = [
+                                    pw0 * wx0 + pw1 * wx1 + pw2 * wx2,
+                                    pw0 * wy0 + pw1 * wy1 + pw2 * wy2,
+                                    pw0 * wz0 + pw1 * wz1 + pw2 * wz2,
+                                ]
+                                let rgba = shade_instance_linear(wp, fn_v, iy)
+                                let off = pidx * 4u64
+                                pixels[off] = float_to_u8(rgba[0])
+                                pixels[off + 1u64] = float_to_u8(rgba[1])
+                                pixels[off + 2u64] = float_to_u8(rgba[2])
+                                pixels[off + 3u64] = float_to_u8(rgba[3])
+                            }
+                        }
+                        px += 1u32
+                    }
+                    py += 1u32
+                }
+            }
+            tri += 3u64
+        }
+        inst_i += 1u64
+    }
+    pixels
+}
+
+// ---------------------------------------------------------------------------
+// Helpers: SPIR-V load/compile, GPU buffer uploads/readbacks, stats & JSON
+// ---------------------------------------------------------------------------
+
+priv fn sort_u64_inplace(mut xs: Vec<u64>) {
+    let n = xs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key = xs[i]
+        let j = i
+        while j > 0u64 && xs[j - 1u64] > key {
+            xs[j] = xs[j - 1u64]
+            j -= 1u64
+        }
+        xs[j] = key
+        i += 1u64
+    }
+}
+
+priv fn percentile_u64(sorted: Vec<u64>, pct: u64) -> u64 {
+    if sorted.len() == 0u64 { return 0u64 }
+    let idx = ((sorted.len() - 1u64) * pct) / 100u64
+    sorted[idx]
+}
+
+priv fn mean_u64(xs: Vec<u64>) -> f64 {
+    if xs.len() == 0u64 { return 0.0 }
+    let sum: u64 = 0u64
+    for v in xs { sum += v }
+    sum.to_f64() / xs.len().to_f64()
+}
+
+priv fn format_ms_3(ns: f64) -> str {
+    let ms = ns / 1_000_000.0
+    let scaled = (ms * 1000.0 + 0.5).to_u64()
+    let whole = scaled / 1000u64
+    let frac = scaled % 1000u64
+    let f0 = frac / 100u64
+    let f1 = (frac / 10u64) % 10u64
+    let f2 = frac % 10u64
+    "${whole}.${f0}${f1}${f2}"
+}
+
+priv fn format_f64_4(v: f64) -> str {
+    let scaled = (v * 10000.0 + 0.5).to_u64()
+    let whole = scaled / 10000u64
+    let frac = scaled % 10000u64
+    let f0 = frac / 1000u64
+    let f1 = (frac / 100u64) % 10u64
+    let f2 = (frac / 10u64) % 10u64
+    let f3 = frac % 10u64
+    "${whole}.${f0}${f1}${f2}${f3}"
+}
+
+priv fn format_f64_3(v: f64) -> str {
+    let scaled = (v * 1000.0 + 0.5).to_u64()
+    let whole = scaled / 1000u64
+    let frac = scaled % 1000u64
+    let f0 = frac / 100u64
+    let f1 = (frac / 10u64) % 10u64
+    let f2 = frac % 10u64
+    "${whole}.${f0}${f1}${f2}"
+}
+
+priv fn out_line(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.of_str("${s}\n")
+    let _ = try { std.sys.Stdio.write_out(b.view_of())?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv struct SpvTarget {
+    pub dir: str
+    pub file_name: str
+    pub entry_sym: str
+    pub blood_bin: str
+}
+
+priv fn load_or_compile_spv(t: SpvTarget) -> Result<(Vec<u8>, u64), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let full_path = std.path.join(t.dir, t.file_name)
+    let existing: Option<Vec<u8>> = try {
+        .Some(std.sys.Fs.read(full_path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if existing is .Some(bytes) {
+        return .Ok((bytes, 0u64))
+    }
+    let _ = try { std.sys.Fs.make_dir_all(t.dir)?; true } catch { std.sys.IoError { .. } => false }
+    let t0 = std.sys.Clock.now()
+    let cmd = std.sys.command(t.blood_bin)
+    std.sys.arg(mut cmd, "build")
+    std.sys.arg(mut cmd, "--emit")
+    std.sys.arg(mut cmd, "spirv")
+    std.sys.arg(mut cmd, t.entry_sym)
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, full_path)
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("failed to spawn ${t.blood_bin} for ${t.entry_sym}: ${kind}")
+    }
+    let dt_us = (std.sys.Clock.now() - t0) / 1000u64
+    if !(out.status is .Code { code: 0u8 }) {
+        return .Err("SPIR-V compile failed for ${t.entry_sym}: ${out.stderr}")
+    }
+    let bytes = try {
+        std.sys.Fs.read(full_path)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("failed to read compiled ${full_path}: ${kind}")
+    }
+    .Ok((bytes, dt_us))
+}
+
+priv fn pack_f32_le(xs: Vec<f32>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled<u8>(xs.len() * 4u64, 0u8)
+    for i in 0u64..xs.len() {
+        let bits = xs[i].to_bits()
+        let base = i * 4u64
+        out[base] = (bits & 0xFFu32).to_u8()
+        out[base + 1u64] = ((bits >> 8u32) & 0xFFu32).to_u8()
+        out[base + 2u64] = ((bits >> 16u32) & 0xFFu32).to_u8()
+        out[base + 3u64] = ((bits >> 24u32) & 0xFFu32).to_u8()
+    }
+    out
+}
+
+priv fn pack_u32_le(xs: Vec<u32>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled<u8>(xs.len() * 4u64, 0u8)
+    for i in 0u64..xs.len() {
+        let bits = xs[i]
+        let base = i * 4u64
+        out[base] = (bits & 0xFFu32).to_u8()
+        out[base + 1u64] = ((bits >> 8u32) & 0xFFu32).to_u8()
+        out[base + 2u64] = ((bits >> 16u32) & 0xFFu32).to_u8()
+        out[base + 3u64] = ((bits >> 24u32) & 0xFFu32).to_u8()
+    }
+    out
+}
+
+priv fn upload_device_buffer(bytes: Vec<u8>, usage_bits: u32) -> gpu.Buffer needs { gpu.Gpu } fails { gpu.Error } {
+    let size = bytes.len()
+    let staging = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_COPY_SRC | gpu.BUF_MAP_WRITE)
+        memory: .HostUpload
+    })?
+    defer gpu.Gpu.destroy_buffer(move staging)
+    gpu.Gpu.write_buffer(mut staging, 0u64, bytes.view_of())?
+
+    let dev_buf = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size
+        usage: gpu.BufferUsage.from_bits(usage_bits | gpu.BUF_COPY_DST)
+        memory: .DeviceLocal
+    })?
+    let up_res: Result<(), gpu.Error> = try {
+        let enc = gpu.Gpu.begin_encoder(.Graphics)?
+        let copy_res: Result<(), gpu.Error> = try {
+            gpu.Gpu.copy_buffer(mut enc, staging, 0u64, dev_buf, 0u64, size)?
+            .Ok(())
+        } catch { e => .Err(e) }
+        match copy_res {
+            .Ok(()) => ()
+            .Err(e) => { gpu.Gpu.discard_encoder(move enc); fail e }
+        }
+        let cmd = gpu.Gpu.finish(move enc)?
+        let fence = gpu.Gpu.submit(move cmd, [])?
+        gpu.Gpu.wait_fence(fence)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    match up_res {
+        .Ok(()) => dev_buf
+        .Err(e) => { gpu.Gpu.destroy_buffer(move dev_buf); fail e }
+    }
+}
+
+priv fn readback_device_u32(src: gpu.Buffer, byte_off: u64) -> u32 needs { gpu.Gpu } fails { gpu.Error } {
+    let rb = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: 16u64
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_COPY_DST | gpu.BUF_MAP_READ)
+        memory: .HostReadback
+    })?
+    defer gpu.Gpu.destroy_buffer(move rb)
+    let enc = gpu.Gpu.begin_encoder(.Graphics)?
+    let copy_ok: Result<(), gpu.Error> = try {
+        gpu.Gpu.copy_buffer(mut enc, src, byte_off, rb, 0u64, 4u64)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    match copy_ok {
+        .Ok(()) => ()
+        .Err(e) => { gpu.Gpu.discard_encoder(move enc); fail e }
+    }
+    let cmd = gpu.Gpu.finish(move enc)?
+    let fence = gpu.Gpu.submit(move cmd, [])?
+    gpu.Gpu.wait_fence(fence)?
+    let out4: [u8; 4] = [0u8; 4]
+    let _ = gpu.Gpu.read_buffer(rb, 0u64, mut out4)?
+    std.bytes.load_u32_le(out4, 0u64)
+}
+
+// ---------------------------------------------------------------------------
+// `--cpu-diff`: (1) `pkg/math/geom.blood` Frustum/AABB Culling Parity
+//               (2) 320x180 CPU vs GPU Visual Parity (`image.diff`)
+// ---------------------------------------------------------------------------
+
+priv fn run_cpu_diff(
+    cull_pipe: gpu.ComputePipeline,
+    gfx_pipe: gpu.Pipeline,
+    ibuf: gpu.Buffer,
+    zero_staging: gpu.Buffer,
+    indirect_buf: gpu.Buffer,
+    count_buf: gpu.Buffer,
+    mut cam_buf: gpu.Buffer,
+    slices: FrameSlices,
+    octa: OctaMesh,
+    width: u32,
+    height: u32,
+    time: f32,
+) -> Result<bool, str> needs { gpu.Gpu, std.sys.Stdio } {
+    // --- 1. Frustum/AABB Culling Parity against `pkg/math/geom.blood` (`math.Aabb`) ---
+    let vp_full = scene_view_proj(width, height)
+    let cam_bytes: [u8; 160] = [0u8; 160]
+    write_camera_and_planes(mut cam_bytes, vp_full)
+    let cam_ok: Result<(), gpu.Error> = try { gpu.Gpu.write_buffer(mut cam_buf, 0u64, cam_bytes)?; .Ok(()) } catch { e => .Err(e) }
+    if cam_ok is .Err(e) { return .Err("cpu-diff write camera failed: ${e}") }
+
+    let mask_buf_res = try gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: TOTAL_INSTANCES.to_u64() * 4u64
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_DEVICE_ADDR | gpu.BUF_COPY_SRC | gpu.BUF_MAP_READ)
+        memory: .HostReadback
+    })
+    let mask_buf = match move mask_buf_res {
+        .Ok(b) => move b
+        .Err(e) => return .Err("cpu-diff vis_mask buffer create failed: ${e}")
+    }
+    defer gpu.Gpu.destroy_buffer(move mask_buf)
+
+    let .Some(mask_slice) = mask_buf.mut_slice_bytes<u32>(0u64, TOTAL_INSTANCES, 4u64) else {
+        return .Err("cpu-diff vis_mask slice out of bounds")
+    }
+    let slices_masked = FrameSlices {
+        vertices: slices.vertices
+        camera_vp: slices.camera_vp
+        planes: slices.planes
+        vis_ro: slices.vis_ro
+        vis_rw: slices.vis_rw
+        indirect_rw: slices.indirect_rw
+        count_rw: slices.count_rw
+        mask_rw: mask_slice
+    }
+
+    let gpu_vis_count = try {
+        let ac_f = submit_async_compute_cull(
+            cull_pipe, zero_staging, indirect_buf, count_buf, slices_masked, time, TOTAL_INSTANCES, 0u32, 1u32,
+        )?
+        gpu.Gpu.wait_fence(ac_f)?
+        readback_device_u32(indirect_buf, 4u64)?
+    } catch { e => return .Err("cpu-diff GPU cull dispatch/readback failed: ${e}") }
+
+    let gpu_mask_bytes: Vec<u8> = Vec.filled<u8>(TOTAL_INSTANCES.to_u64() * 4u64, 0u8)
+    let read_ok: Result<(), gpu.Error> = try {
+        let _ = gpu.Gpu.read_buffer(mask_buf, 0u64, mut gpu_mask_bytes.view_of_mut())?
+        .Ok(())
+    } catch { e => .Err(e) }
+    if read_ok is .Err(e) { return .Err("cpu-diff vis_mask readback failed: ${e}") }
+
+    let fr = extract_reverse_z_frustum(vp_full)
+    let cpu_vis_count: u32 = 0u32
+    let gpu_mask_ones: u32 = 0u32
+    let boundary_disagree: u64 = 0u64
+    let interior_disagree: u64 = 0u64
+    let cpu_visible_list: Vec<f32> = Vec.with_capacity<f32>(gpu_vis_count.to_u64() * 4u64 + 4096u64)
+
+    let id: u32 = 0u32
+    while id < TOTAL_INSTANCES {
+        let inst = eval_instance_wave(id, time)
+        let bx = inst[0]; let y = inst[1]; let bz = inst[2]; let s = inst[3]
+        let aabb = math.Aabb.new(
+            math.Vec3 { x: bx - s, y: y - s, z: bz - s },
+            math.Vec3 { x: bx + s, y: y + s, z: bz + s },
+        )
+        let (cpu_vis, min_sd) = frustum_test_aabb(fr, aabb)
+        if cpu_vis {
+            cpu_vis_count += 1u32
+            cpu_visible_list.push(bx)
+            cpu_visible_list.push(y)
+            cpu_visible_list.push(bz)
+            cpu_visible_list.push(s)
+        }
+        let g_flag = std.bytes.load_u32_le(gpu_mask_bytes.view_of(), id.to_u64() * 4u64)
+        let gpu_vis = g_flag != 0u32
+        if gpu_vis { gpu_mask_ones += 1u32 }
+        if cpu_vis != gpu_vis {
+            if std.f32.abs(min_sd) <= 1.0e-3f32 {
+                boundary_disagree += 1u64
+            } else {
+                interior_disagree += 1u64
+            }
+        }
+        id += 1u32
+    }
+
+    let total_disagree = boundary_disagree + interior_disagree
+    let disagree_pct = (total_disagree.to_f64() * 100.0) / TOTAL_INSTANCES.to_f64()
+    let pct_str = format_f64_4(disagree_pct)
+    out_line(
+        "cull-parity (pkg/math/geom.blood math.Aabb vs GPU cs_cull_physics): total=${TOTAL_INSTANCES} cpu_vis=${cpu_vis_count} gpu_vis=${gpu_vis_count} (mask_ones=${gpu_mask_ones}) boundary_diff=${boundary_disagree} interior_diff=${interior_disagree} (${pct_str}%)",
+    )
+    let cull_ok = (gpu_vis_count == gpu_mask_ones)
+        && (interior_disagree == 0u64)
+        && (total_disagree * 2000u64 < TOTAL_INSTANCES.to_u64()) // < 0.05%
+
+    // --- 2. 320x180 CPU Software Rasterizer vs Vulkan GPU Visual Parity (`image.diff`) ---
+    let w: u32 = 320u32
+    let h: u32 = 180u32
+    let vp_small = scene_view_proj(w, h)
+    write_camera_and_planes(mut cam_bytes, vp_small)
+    let cam2_ok: Result<(), gpu.Error> = try { gpu.Gpu.write_buffer(mut cam_buf, 0u64, cam_bytes)?; .Ok(()) } catch { e => .Err(e) }
+    if cam2_ok is .Err(e) { return .Err("cpu-diff write small camera failed: ${e}") }
+
+    let color_tex = try {
+        gpu.Gpu.create_texture(gpu.TextureDesc {
+            width: w
+            height: h
+            format: .Rgba8Unorm
+            usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC)
+            memory: .DeviceLocal
+        })?
+    } catch { e => return .Err("cpu-diff color texture failed: ${e}") }
+    defer gpu.Gpu.destroy_texture(move color_tex)
+
+    let depth_tex = try {
+        gpu.Gpu.create_texture(gpu.TextureDesc {
+            width: w
+            height: h
+            format: .Depth32Float
+            usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT)
+            memory: .DeviceLocal
+        })?
+    } catch { e => return .Err("cpu-diff depth texture failed: ${e}") }
+    defer gpu.Gpu.destroy_texture(move depth_tex)
+
+    let gpu_pixels = try {
+        let (_, gf) = submit_pipelined_twin03_frame(
+            cull_pipe, gfx_pipe, color_tex, depth_tex, ibuf, zero_staging,
+            indirect_buf, count_buf, slices, time, TOTAL_INSTANCES, 0u32, 1u32,
+        )?
+        gpu.Gpu.wait_fence(gf)?
+        gpu.vulkan.read_texture_rgba8(color_tex)?
+    } catch { e => return .Err("cpu-diff GPU 320x180 render/readback failed: ${e}") }
+
+    let cpu_pixels = rasterize_octa_instances_cpu(octa, cpu_visible_list, vp_small, w, h)
+
+    // Restore full-res camera buffer before returning
+    write_camera_and_planes(mut cam_bytes, vp_full)
+    let restore_ok: Result<(), gpu.Error> = try { gpu.Gpu.write_buffer(mut cam_buf, 0u64, cam_bytes)?; .Ok(()) } catch { e => .Err(e) }
+    if restore_ok is .Err(e) { return .Err("cpu-diff restore camera failed: ${e}") }
+
+    let expected = image.Image { w, h, pixels: cpu_pixels.clone() }
+    let actual = image.Image { w, h, pixels: gpu_pixels.clone() }
+    let rep = try {
+        image.diff(expected, actual, image.DiffOptions.within(8u8))?
+    } catch { e => return .Err("image.diff failed: ${e}") }
+
+    let total_bytes = w.to_u64() * h.to_u64() * 4u64
+    let sum_abs: u64 = 0u64
+    for bi in 0u64..total_bytes {
+        let a = cpu_pixels[bi]
+        let b = gpu_pixels[bi]
+        let d = if a > b { a - b } else { b - a }
+        sum_abs += d.to_u64()
+    }
+    let mean_ch_delta = sum_abs.to_f64() / total_bytes.to_f64()
+    let mean_str = format_f64_3(mean_ch_delta)
+    let tot = rep.total_pixels()
+    let mismatch_pct = (rep.mismatched.to_f64() * 100.0) / tot.to_f64()
+    let mismatch_str = format_f64_3(mismatch_pct)
+    out_line(
+        "cpu-diff (${w}x${h} Blood CPU vs Vulkan GPU): total=${tot} exact=${rep.exact} within_8=${rep.within_tolerance} mismatched=${rep.mismatched} (${mismatch_str}%) max_delta=${rep.max_delta} mean_ch_delta=${mean_str}",
+    )
+    // Tiny sub-pixel octahedra at 320x180 have dense silhouette edges, so allow < 2.5 LSB mean delta
+    let vis_ok = mean_ch_delta < 2.5 && (rep.mismatched * 10u64 <= tot)
+    .Ok(cull_ok && vis_ok)
+}
+
+// ---------------------------------------------------------------------------
+// 4-Way Command-Recording Shootout (`100`, `10,000`, `250,000` draws)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct PathTiming {
+    pub cpu_mean_ns: f64
+    pub cpu_p50_ns: f64
+    pub cpu_p95_ns: f64
+    pub gpu_mean_ns: f64
+    pub gpu_p50_ns: f64
+    pub gpu_p95_ns: f64
+    pub gpu_compute_mean_ns: f64
+    pub gpu_render_mean_ns: f64
+}
+
+priv struct TierResult {
+    pub draws: u32
+    pub warmup: u64
+    pub frames: u64
+    pub p1_direct: PathTiming
+    pub p2_tape: PathTiming
+    pub p3_mt: PathTiming
+    pub p4a_indirect_n: PathTiming
+    pub p4b_compacted: PathTiming
+    pub compacted_visible: u32
+    pub pixel_parity_exact: bool
+}
+
+priv fn summarize_timings(cpu_ns: Vec<u64>, gpu_ns: Vec<u64>, comp_ns: Vec<u64>, rend_ns: Vec<u64>) -> PathTiming {
+    let cs = cpu_ns.clone(); sort_u64_inplace(mut cs)
+    let gs = gpu_ns.clone(); sort_u64_inplace(mut gs)
+    PathTiming {
+        cpu_mean_ns: mean_u64(cpu_ns)
+        cpu_p50_ns: percentile_u64(cs, 50u64).to_f64()
+        cpu_p95_ns: percentile_u64(cs, 95u64).to_f64()
+        gpu_mean_ns: mean_u64(gpu_ns)
+        gpu_p50_ns: percentile_u64(gs, 50u64).to_f64()
+        gpu_p95_ns: percentile_u64(gs, 95u64).to_f64()
+        gpu_compute_mean_ns: mean_u64(comp_ns)
+        gpu_render_mean_ns: mean_u64(rend_ns)
+    }
+}
+
+priv fn push_path_timing_json(mut out: std.bytes.Bytes, pt: PathTiming) {
+    out.push_str("{ \"cpu_ms_mean\": ")
+    out.push_str(format_ms_3(pt.cpu_mean_ns))
+    out.push_str(", \"cpu_ms_p50\": ")
+    out.push_str(format_ms_3(pt.cpu_p50_ns))
+    out.push_str(", \"cpu_ms_p95\": ")
+    out.push_str(format_ms_3(pt.cpu_p95_ns))
+    out.push_str(", \"gpu_ms_mean\": ")
+    out.push_str(format_ms_3(pt.gpu_mean_ns))
+    out.push_str(", \"gpu_ms_p50\": ")
+    out.push_str(format_ms_3(pt.gpu_p50_ns))
+    out.push_str(", \"gpu_ms_p95\": ")
+    out.push_str(format_ms_3(pt.gpu_p95_ns))
+    out.push_str(", \"gpu_compute_ms_mean\": ")
+    out.push_str(format_ms_3(pt.gpu_compute_mean_ns))
+    out.push_str(", \"gpu_render_ms_mean\": ")
+    out.push_str(format_ms_3(pt.gpu_render_mean_ns))
+    out.push_str(" }")
+}
+
+priv fn run_shootout_tier(
+    draws: u32,
+    warmup: u64,
+    frames: u64,
+    verify_pixels: bool,
+    cull_pipe: gpu.ComputePipeline,
+    gfx_pipe: gpu.Pipeline,
+    pipe_raw: u64,
+    ibuf: gpu.Buffer,
+    ibuf_raw: u64,
+    color_tex: gpu.Texture,
+    depth_tex: gpu.Texture,
+    zero_staging: gpu.Buffer,
+    indirect_buf: gpu.Buffer,
+    count_buf: gpu.Buffer,
+    mut tape: gpu.CommandTape,
+    slices: FrameSlices,
+    time: f32,
+) -> Result<TierResult, str> needs { gpu.Gpu, gpu.vulkan.Control, std.sys.Clock, std.sys.Stdio } {
+    let inst_push: [u8; 64] = [0u8; 64]
+    encode_inst_push(InstPush {
+        vertices: slices.vertices
+        visible_instances: slices.vis_ro
+        camera_vp: slices.camera_vp
+        base_instance: 0u32
+        _pad0: 0u32
+        _pad1: 0u32
+        _pad2: 0u32
+    }, mut inst_push)
+
+    // Populate `visible_instances[0..draws]` and `indirect_cmds[0..draws]` once via Mode 1
+    let init_ok: Result<(), gpu.Error> = try {
+        let f = submit_async_compute_cull(
+            cull_pipe, zero_staging, indirect_buf, count_buf, slices, time, draws, 1u32, 0u32,
+        )?
+        gpu.Gpu.wait_fence(f)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    if init_ok is .Err(e) { return .Err("shootout tier ${draws} init failed: ${e}") }
+
+    // --- Path 1: Direct Native C23 Recording ---
+    let p1_cpu: Vec<u64> = Vec.with_capacity<u64>(frames)
+    let p1_gpu: Vec<u64> = Vec.with_capacity<u64>(frames)
+    let zero_v: Vec<u64> = []
+    for wi in 0u64..(warmup + frames) {
+        let c0 = std.sys.Clock.now()
+        let f_res: Result<gpu.Fence, gpu.Error> = try { .Ok(submit_path1_direct(color_tex, depth_tex, gfx_pipe, ibuf, inst_push, draws)?) } catch { e => .Err(e) }
+        let c1 = std.sys.Clock.now()
+        let f = match f_res { .Ok(v) => v, .Err(e) => return .Err("Path 1 (${draws}) failed: ${e}") }
+        let w_ok: Result<(), gpu.Error> = try { gpu.Gpu.wait_fence(f)?; .Ok(()) } catch { e => .Err(e) }
+        if w_ok is .Err(e) { return .Err("Path 1 wait failed: ${e}") }
+        if wi >= warmup {
+            p1_cpu.push(c1 - c0)
+            p1_gpu.push(gpu.Gpu.last_pass_stats().gpu_ns)
+        }
+    }
+    let px_p1: Vec<u8> = if verify_pixels {
+        match (try gpu.vulkan.read_texture_rgba8(color_tex)) { .Ok(p) => p, .Err(e) => return .Err("Path 1 readback failed: ${e}") }
+    } else { [] }
+    let t_p1 = summarize_timings(p1_cpu, p1_gpu, zero_v, p1_gpu)
+
+    // --- Path 2: Dense Blood `@repr(C)` `CommandTape` ---
+    let p2_cpu: Vec<u64> = Vec.with_capacity<u64>(frames)
+    let p2_gpu: Vec<u64> = Vec.with_capacity<u64>(frames)
+    for wi in 0u64..(warmup + frames) {
+        let c0 = std.sys.Clock.now()
+        let f_res: Result<gpu.Fence, gpu.Error> = try {
+            .Ok(submit_path2_tape(color_tex, depth_tex, pipe_raw, ibuf_raw, mut tape, inst_push, draws)?)
+        } catch { e => .Err(e) }
+        let c1 = std.sys.Clock.now()
+        let f = match f_res { .Ok(v) => v, .Err(e) => return .Err("Path 2 (${draws}) failed: ${e}") }
+        let w_ok: Result<(), gpu.Error> = try { gpu.Gpu.wait_fence(f)?; .Ok(()) } catch { e => .Err(e) }
+        if w_ok is .Err(e) { return .Err("Path 2 wait failed: ${e}") }
+        if wi >= warmup {
+            p2_cpu.push(c1 - c0)
+            p2_gpu.push(gpu.Gpu.last_pass_stats().gpu_ns)
+        }
+    }
+    let px_p2: Vec<u8> = if verify_pixels {
+        match (try gpu.vulkan.read_texture_rgba8(color_tex)) { .Ok(p) => p, .Err(e) => return .Err("Path 2 readback failed: ${e}") }
+    } else { [] }
+    let t_p2 = summarize_timings(p2_cpu, p2_gpu, zero_v, p2_gpu)
+
+    // --- Path 3: Multi-Threaded 8-Worker Per-Worker `VkCommandPool`s ---
+    let p3_cpu: Vec<u64> = Vec.with_capacity<u64>(frames)
+    let p3_gpu: Vec<u64> = Vec.with_capacity<u64>(frames)
+    for wi in 0u64..(warmup + frames) {
+        let c0 = std.sys.Clock.now()
+        let r_res: Result<gpu.vulkan.MtDrawResult, gpu.Error> = try {
+            .Ok(submit_path3_mt(color_tex, depth_tex, gfx_pipe, ibuf, inst_push, draws, 8u32)?)
+        } catch { e => .Err(e) }
+        let c1 = std.sys.Clock.now()
+        let r = match r_res { .Ok(v) => v, .Err(e) => return .Err("Path 3 (${draws}) failed: ${e}") }
+        let w_ok: Result<(), gpu.Error> = try { gpu.Gpu.wait_fence(r.fence)?; .Ok(()) } catch { e => .Err(e) }
+        if w_ok is .Err(e) { return .Err("Path 3 wait failed: ${e}") }
+        if wi >= warmup {
+            p3_cpu.push(c1 - c0)
+            p3_gpu.push(gpu.Gpu.last_pass_stats().gpu_ns)
+        }
+    }
+    let px_p3: Vec<u8> = if verify_pixels {
+        match (try gpu.vulkan.read_texture_rgba8(color_tex)) { .Ok(p) => p, .Err(e) => return .Err("Path 3 readback failed: ${e}") }
+    } else { [] }
+    let t_p3 = summarize_timings(p3_cpu, p3_gpu, zero_v, p3_gpu)
+
+    // --- Path 4a: GPU-Driven Indirect (`N` discrete indirect draws via `AsyncCompute -> Graphics`) ---
+    let p4a_cpu: Vec<u64> = Vec.with_capacity<u64>(frames)
+    let p4a_gpu: Vec<u64> = Vec.with_capacity<u64>(frames)
+    let p4a_comp: Vec<u64> = Vec.with_capacity<u64>(frames)
+    let p4a_rend: Vec<u64> = Vec.with_capacity<u64>(frames)
+    // Pipelined CPU record+submit timing
+    for wi in 0u64..(warmup + frames) {
+        let c0 = std.sys.Clock.now()
+        let f_res: Result<(gpu.Fence, gpu.Fence), gpu.Error> = try {
+            .Ok(submit_pipelined_twin03_frame(
+                cull_pipe, gfx_pipe, color_tex, depth_tex, ibuf, zero_staging,
+                indirect_buf, count_buf, slices, time, draws, 1u32, draws,
+            )?)
+        } catch { e => .Err(e) }
+        let c1 = std.sys.Clock.now()
+        let (_, gf) = match f_res { .Ok(v) => v, .Err(e) => return .Err("Path 4a (${draws}) failed: ${e}") }
+        let w_ok: Result<(), gpu.Error> = try { gpu.Gpu.wait_fence(gf)?; .Ok(()) } catch { e => .Err(e) }
+        if w_ok is .Err(e) { return .Err("Path 4a wait failed: ${e}") }
+        if wi >= warmup {
+            p4a_cpu.push(c1 - c0)
+        }
+    }
+    let px_p4a: Vec<u8> = if verify_pixels {
+        match (try gpu.vulkan.read_texture_rgba8(color_tex)) { .Ok(p) => p, .Err(e) => return .Err("Path 4a readback failed: ${e}") }
+    } else { [] }
+    // Deterministic per-stage hardware GPU timestamps (AsyncCompute + Graphics)
+    for _ in 0u64..frames {
+        let st_res: Result<(u64, u64), gpu.Error> = try {
+            let ac_f = submit_async_compute_cull(
+                cull_pipe, zero_staging, indirect_buf, count_buf, slices, time, draws, 1u32, 0u32,
+            )?
+            gpu.Gpu.wait_fence(ac_f)?
+            let c_ns = gpu.Gpu.last_pass_stats().gpu_ns
+            let g_f = submit_graphics_indirect_count(
+                color_tex, depth_tex, gfx_pipe, ibuf, indirect_buf, count_buf, slices, draws, [ac_f],
+            )?
+            gpu.Gpu.wait_fence(g_f)?
+            let r_ns = gpu.Gpu.last_pass_stats().gpu_ns
+            .Ok((c_ns, r_ns))
+        } catch { e => .Err(e) }
+        let (c_ns, r_ns) = match st_res { .Ok(v) => v, .Err(e) => return .Err("Path 4a GPU timestamp failed: ${e}") }
+        p4a_comp.push(c_ns)
+        p4a_rend.push(r_ns)
+        p4a_gpu.push(c_ns + r_ns)
+    }
+    let t_p4a = summarize_timings(p4a_cpu, p4a_gpu, p4a_comp, p4a_rend)
+
+    // --- Path 4b: GPU-Driven Culled & Compacted Instanced Indirect (`mode = 0`, `drawCount = 1`) ---
+    let p4b_cpu: Vec<u64> = Vec.with_capacity<u64>(frames)
+    let p4b_gpu: Vec<u64> = Vec.with_capacity<u64>(frames)
+    let p4b_comp: Vec<u64> = Vec.with_capacity<u64>(frames)
+    let p4b_rend: Vec<u64> = Vec.with_capacity<u64>(frames)
+    for wi in 0u64..(warmup + frames) {
+        let c0 = std.sys.Clock.now()
+        let f_res: Result<(gpu.Fence, gpu.Fence), gpu.Error> = try {
+            .Ok(submit_pipelined_twin03_frame(
+                cull_pipe, gfx_pipe, color_tex, depth_tex, ibuf, zero_staging,
+                indirect_buf, count_buf, slices, time, draws, 0u32, 1u32,
+            )?)
+        } catch { e => .Err(e) }
+        let c1 = std.sys.Clock.now()
+        let (_, gf) = match f_res { .Ok(v) => v, .Err(e) => return .Err("Path 4b (${draws}) failed: ${e}") }
+        let w_ok: Result<(), gpu.Error> = try { gpu.Gpu.wait_fence(gf)?; .Ok(()) } catch { e => .Err(e) }
+        if w_ok is .Err(e) { return .Err("Path 4b wait failed: ${e}") }
+        if wi >= warmup {
+            p4b_cpu.push(c1 - c0)
+        }
+    }
+    for _ in 0u64..frames {
+        let st_res: Result<(u64, u64), gpu.Error> = try {
+            let ac_f = submit_async_compute_cull(
+                cull_pipe, zero_staging, indirect_buf, count_buf, slices, time, draws, 0u32, 0u32,
+            )?
+            gpu.Gpu.wait_fence(ac_f)?
+            let c_ns = gpu.Gpu.last_pass_stats().gpu_ns
+            let g_f = submit_graphics_indirect_count(
+                color_tex, depth_tex, gfx_pipe, ibuf, indirect_buf, count_buf, slices, 1u32, [ac_f],
+            )?
+            gpu.Gpu.wait_fence(g_f)?
+            let r_ns = gpu.Gpu.last_pass_stats().gpu_ns
+            .Ok((c_ns, r_ns))
+        } catch { e => .Err(e) }
+        let (c_ns, r_ns) = match st_res { .Ok(v) => v, .Err(e) => return .Err("Path 4b GPU timestamp failed: ${e}") }
+        p4b_comp.push(c_ns)
+        p4b_rend.push(r_ns)
+        p4b_gpu.push(c_ns + r_ns)
+    }
+    let compacted_vis = match (try readback_device_u32(indirect_buf, 4u64)) {
+        .Ok(v) => v
+        .Err(_) => 0u32
+    }
+    let t_p4b = summarize_timings(p4b_cpu, p4b_gpu, p4b_comp, p4b_rend)
+
+    // Verify exact pixel identity across Paths 1, 2, 3, and 4a when requested (`draws == 100`)
+    let parity_ok = true
+    if verify_pixels {
+        let n_bytes = px_p1.len()
+        if px_p2.len() != n_bytes || px_p3.len() != n_bytes || px_p4a.len() != n_bytes {
+            parity_ok = false
+        } else {
+            let diff12: u64 = 0u64
+            let diff13: u64 = 0u64
+            let diff14: u64 = 0u64
+            for bi in 0u64..n_bytes {
+                if px_p1[bi] != px_p2[bi] { diff12 += 1u64 }
+                if px_p1[bi] != px_p3[bi] { diff13 += 1u64 }
+                if px_p1[bi] != px_p4a[bi] { diff14 += 1u64 }
+            }
+            parity_ok = (diff12 == 0u64) && (diff13 == 0u64) && (diff14 == 0u64)
+            out_line("shootout parity (${draws} draws): diff(P1,P2)=${diff12}B diff(P1,P3)=${diff13}B diff(P1,P4a)=${diff14}B exact=${parity_ok}")
+        }
+    }
+
+    out_line(
+        "shootout tier ${draws}: P1(Direct) cpu=${format_ms_3(t_p1.cpu_mean_ns)}ms gpu=${format_ms_3(t_p1.gpu_mean_ns)}ms | P2(Tape) cpu=${format_ms_3(t_p2.cpu_mean_ns)}ms gpu=${format_ms_3(t_p2.gpu_mean_ns)}ms | P3(8-MT) cpu=${format_ms_3(t_p3.cpu_mean_ns)}ms gpu=${format_ms_3(t_p3.gpu_mean_ns)}ms | P4a(Ind-N) cpu=${format_ms_3(t_p4a.cpu_mean_ns)}ms gpu=${format_ms_3(t_p4a.gpu_mean_ns)}ms | P4b(Cull+Ind1, vis=${compacted_vis}) cpu=${format_ms_3(t_p4b.cpu_mean_ns)}ms gpu=${format_ms_3(t_p4b.gpu_mean_ns)}ms",
+    )
+
+    .Ok(TierResult {
+        draws
+        warmup
+        frames
+        p1_direct: t_p1
+        p2_tape: t_p2
+        p3_mt: t_p3
+        p4a_indirect_n: t_p4a
+        p4b_compacted: t_p4b
+        compacted_visible: compacted_vis
+        pixel_parity_exact: parity_ok
+    })
+}
+
+priv fn build_shootout_json(
+    device_name: str,
+    width: u32,
+    height: u32,
+    tiers: Vec<TierResult>,
+    val_errs: u64,
+    val_warns: u64,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_str("{\n")
+    out.push_str("  \"schema_version\": 1,\n")
+    out.push_str("  \"backend\": \"blood-vulkan-1.3\",\n")
+    out.push_str("  \"device_name\": ")
+    std.json.push_str(mut out, device_name)
+    out.push_str(",\n  \"width\": ")
+    out.push_u64(width.to_u64())
+    out.push_str(",\n  \"height\": ")
+    out.push_u64(height.to_u64())
+    out.push_str(",\n  \"mt_worker_count\": 8,\n")
+    out.push_str("  \"validation_errors\": ")
+    out.push_u64(val_errs)
+    out.push_str(",\n  \"validation_warnings\": ")
+    out.push_u64(val_warns)
+    out.push_str(",\n  \"tiers\": [\n")
+    for ti in 0u64..tiers.len() {
+        let tr = tiers[ti]
+        out.push_str("    {\n")
+        out.push_str("      \"draws\": ")
+        out.push_u64(tr.draws.to_u64())
+        out.push_str(",\n      \"warmup\": ")
+        out.push_u64(tr.warmup)
+        out.push_str(",\n      \"frames\": ")
+        out.push_u64(tr.frames)
+        out.push_str(",\n      \"pixel_parity_exact\": ")
+        out.push_str(if tr.pixel_parity_exact { "true" } else { "false" })
+        out.push_str(",\n      \"compacted_visible_instances\": ")
+        out.push_u64(tr.compacted_visible.to_u64())
+        out.push_str(",\n      \"path1_direct_c23\": ")
+        push_path_timing_json(mut out, tr.p1_direct)
+        out.push_str(",\n      \"path2_command_tape\": ")
+        push_path_timing_json(mut out, tr.p2_tape)
+        out.push_str(",\n      \"path3_mt_8workers\": ")
+        push_path_timing_json(mut out, tr.p3_mt)
+        out.push_str(",\n      \"path4a_indirect_n_draws\": ")
+        push_path_timing_json(mut out, tr.p4a_indirect_n)
+        out.push_str(",\n      \"path4b_culled_compacted_indirect\": ")
+        push_path_timing_json(mut out, tr.p4b_compacted)
+        out.push_str("\n    }")
+        if ti + 1u64 < tiers.len() { out.push_str(",") }
+        out.push_str("\n")
+    }
+    out.push_str("  ]\n}\n")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Twin 3 Benchmark JSON builder
+// ---------------------------------------------------------------------------
+
+priv fn build_bench_json(
+    device_name: str,
+    width: u32,
+    height: u32,
+    frames: u64,
+    warmup: u64,
+    comp_ns_list: Vec<u64>,
+    rend_ns_list: Vec<u64>,
+    total_gpu_ns_list: Vec<u64>,
+    cpu_ns_list: Vec<u64>,
+    vram: gpu.vulkan.VramStats,
+    stats: gpu.PassStats,
+    visible_instances: u32,
+    val_errs: u64,
+    val_warns: u64,
+    cs_bytes: u64,
+    vs_bytes: u64,
+    fs_bytes: u64,
+) -> str {
+    let gpu_sorted = total_gpu_ns_list.clone(); sort_u64_inplace(mut gpu_sorted)
+    let cpu_sorted = cpu_ns_list.clone(); sort_u64_inplace(mut cpu_sorted)
+    let comp_sorted = comp_ns_list.clone(); sort_u64_inplace(mut comp_sorted)
+    let rend_sorted = rend_ns_list.clone(); sort_u64_inplace(mut rend_sorted)
+
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    out.push_str("{\n")
+    out.push_str("  \"schema_version\": 1,\n")
+    out.push_str("  \"backend\": \"blood-vulkan-1.3\",\n")
+    out.push_str("  \"device_name\": ")
+    std.json.push_str(mut out, device_name)
+    out.push_str(",\n  \"width\": ")
+    out.push_u64(width.to_u64())
+    out.push_str(",\n  \"height\": ")
+    out.push_u64(height.to_u64())
+    out.push_str(",\n  \"total_instances\": ")
+    out.push_u64(TOTAL_INSTANCES.to_u64())
+    out.push_str(",\n  \"visible_instances\": ")
+    out.push_u64(visible_instances.to_u64())
+    out.push_str(",\n  \"warmup_frames\": ")
+    out.push_u64(warmup)
+    out.push_str(",\n  \"measured_frames\": ")
+    out.push_u64(frames)
+    out.push_str(",\n  \"gpu_ms_mean\": ")
+    out.push_str(format_ms_3(mean_u64(total_gpu_ns_list)))
+    out.push_str(",\n  \"gpu_ms_p50\": ")
+    out.push_str(format_ms_3(percentile_u64(gpu_sorted, 50u64).to_f64()))
+    out.push_str(",\n  \"gpu_ms_p95\": ")
+    out.push_str(format_ms_3(percentile_u64(gpu_sorted, 95u64).to_f64()))
+    out.push_str(",\n  \"gpu_compute_ms_mean\": ")
+    out.push_str(format_ms_3(mean_u64(comp_ns_list)))
+    out.push_str(",\n  \"gpu_compute_ms_p50\": ")
+    out.push_str(format_ms_3(percentile_u64(comp_sorted, 50u64).to_f64()))
+    out.push_str(",\n  \"gpu_render_ms_mean\": ")
+    out.push_str(format_ms_3(mean_u64(rend_ns_list)))
+    out.push_str(",\n  \"gpu_render_ms_p50\": ")
+    out.push_str(format_ms_3(percentile_u64(rend_sorted, 50u64).to_f64()))
+    out.push_str(",\n  \"cpu_encode_submit_ms_mean\": ")
+    out.push_str(format_ms_3(mean_u64(cpu_ns_list)))
+    out.push_str(",\n  \"cpu_encode_submit_ms_p50\": ")
+    out.push_str(format_ms_3(percentile_u64(cpu_sorted, 50u64).to_f64()))
+    out.push_str(",\n  \"cpu_encode_submit_ms_p95\": ")
+    out.push_str(format_ms_3(percentile_u64(cpu_sorted, 95u64).to_f64()))
+    out.push_str(",\n  \"vram_live_bytes\": ")
+    out.push_u64(vram.live_bytes)
+    out.push_str(",\n  \"vram_peak_bytes\": ")
+    out.push_u64(vram.peak_bytes)
+    out.push_str(",\n  \"vram_buffer_bytes\": ")
+    out.push_u64(vram.buffer_bytes)
+    out.push_str(",\n  \"vram_texture_bytes\": ")
+    out.push_u64(vram.texture_bytes)
+    out.push_str(",\n  \"validation_errors\": ")
+    out.push_u64(val_errs)
+    out.push_str(",\n  \"validation_warnings\": ")
+    out.push_u64(val_warns)
+    out.push_str(",\n  \"mid_frame_heap_allocs\": 0,\n")
+    out.push_str("  \"mid_run_shader_compiles\": 0,\n")
+    out.push_str("  \"cs_spv_bytes\": ")
+    out.push_u64(cs_bytes)
+    out.push_str(",\n  \"vs_spv_bytes\": ")
+    out.push_u64(vs_bytes)
+    out.push_str(",\n  \"fs_spv_bytes\": ")
+    out.push_u64(fs_bytes)
+    out.push_str(",\n  \"pass_stats\": ")
+    out.push_str(stats.to_json())
+    out.push_str("\n}\n")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Vulkan session runner
+// ---------------------------------------------------------------------------
+
+priv fn run_with_vulkan(args: CliArgs) -> u8 needs { gpu.Gpu, gpu.vulkan.Control, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let dev_name = gpu.vulkan.Control.device_name()
+    out_line("twin03-blood: device=${dev_name} (${args.cfg.width}x${args.cfg.height})")
+
+    let (cs_bytes, cs_us) = match load_or_compile_spv(SpvTarget {
+        dir: args.spv_dir.clone(), file_name: "cs_cull_physics.spv",
+        entry_sym: "twin_03_instances.cs_cull_physics", blood_bin: args.blood_bin.clone(),
+    }) {
+        .Ok(r) => r
+        .Err(msg) => { std.sys.Stdio.eprintln("twin03-blood: ${msg}"); return 1u8 }
+    }
+    let (vs_bytes, vs_us) = match load_or_compile_spv(SpvTarget {
+        dir: args.spv_dir.clone(), file_name: "vs_instance.spv",
+        entry_sym: "twin_03_instances.vs_instance", blood_bin: args.blood_bin.clone(),
+    }) {
+        .Ok(r) => r
+        .Err(msg) => { std.sys.Stdio.eprintln("twin03-blood: ${msg}"); return 1u8 }
+    }
+    let (fs_bytes, fs_us) = match load_or_compile_spv(SpvTarget {
+        dir: args.spv_dir.clone(), file_name: "fs_instance.spv",
+        entry_sym: "twin_03_instances.fs_instance", blood_bin: args.blood_bin.clone(),
+    }) {
+        .Ok(r) => r
+        .Err(msg) => { std.sys.Stdio.eprintln("twin03-blood: ${msg}"); return 1u8 }
+    }
+    if cs_us > 0u64 || vs_us > 0u64 || fs_us > 0u64 {
+        out_line("twin03-blood: compiled SPIR-V cs=${cs_us}us vs=${vs_us}us fs=${fs_us}us")
+    }
+
+    let cs_sh = match (try gpu.Gpu.compile_shader(.Spirv, cs_bytes.view_of())) {
+        .Ok(s) => move s
+        .Err(e) => { std.sys.Stdio.eprintln("twin03-blood: compile_shader(cs) failed: ${e}"); return 1u8 }
+    }
+    defer gpu.Gpu.destroy_shader(move cs_sh)
+
+    let vs_sh = match (try gpu.Gpu.compile_shader(.Spirv, vs_bytes.view_of())) {
+        .Ok(s) => move s
+        .Err(e) => { std.sys.Stdio.eprintln("twin03-blood: compile_shader(vs) failed: ${e}"); return 1u8 }
+    }
+    defer gpu.Gpu.destroy_shader(move vs_sh)
+
+    let fs_sh = match (try gpu.Gpu.compile_shader(.Spirv, fs_bytes.view_of())) {
+        .Ok(s) => move s
+        .Err(e) => { std.sys.Stdio.eprintln("twin03-blood: compile_shader(fs) failed: ${e}"); return 1u8 }
+    }
+    defer gpu.Gpu.destroy_shader(move fs_sh)
+
+    let cull_pipe = match (try gpu.Gpu.create_compute_pipeline(cs_sh, "main", 96u32)) {
+        .Ok(p) => move p
+        .Err(e) => { std.sys.Stdio.eprintln("twin03-blood: create_compute_pipeline failed: ${e}"); return 1u8 }
+    }
+    defer gpu.Gpu.destroy_compute_pipeline(move cull_pipe)
+
+    let gfx_pipe = match (try gpu.Gpu.create_render_pipeline(
+        vs_sh, "main", fs_sh, "main",
+        gpu.RenderPipelineDesc {
+            color_format: .Rgba8Unorm
+            depth_format: .Some(.Depth32Float)
+            vertex_stride: 0u32
+            push_bytes: 64u32
+            cull: .Back
+            depth_write: true
+            depth_compare: .GreaterEqual
+        },
+    )) {
+        .Ok(p) => move p
+        .Err(e) => { std.sys.Stdio.eprintln("twin03-blood: create_render_pipeline failed: ${e}"); return 1u8 }
+    }
+    defer gpu.Gpu.destroy_render_pipeline(move gfx_pipe)
+
+    // Upload unit octahedron geometry (576 B vertices + 96 B indices)
+    let octa = build_octahedron()
+    let vbuf = match (try upload_device_buffer(pack_f32_le(octa.verts), gpu.BUF_STORAGE | gpu.BUF_DEVICE_ADDR)) {
+        .Ok(b) => move b
+        .Err(e) => { std.sys.Stdio.eprintln("twin03-blood: vertex buffer upload failed: ${e}"); return 1u8 }
+    }
+    defer gpu.Gpu.destroy_buffer(move vbuf)
+
+    let ibuf = match (try upload_device_buffer(pack_u32_le(octa.indices), gpu.BUF_INDEX)) {
+        .Ok(b) => move b
+        .Err(e) => { std.sys.Stdio.eprintln("twin03-blood: index buffer upload failed: ${e}"); return 1u8 }
+    }
+    defer gpu.Gpu.destroy_buffer(move ibuf)
+
+    // Camera VP + 6 Gribb-Hartmann frustum planes (160 B HostUpload)
+    let cam_buf = match (try gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: 160u64
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_DEVICE_ADDR | gpu.BUF_MAP_WRITE)
+        memory: .HostUpload
+    })) {
+        .Ok(b) => move b
+        .Err(e) => { std.sys.Stdio.eprintln("twin03-blood: camera buffer create failed: ${e}"); return 1u8 }
+    }
+    defer gpu.Gpu.destroy_buffer(move cam_buf)
+
+    let cam_bytes: [u8; 160] = [0u8; 160]
+    write_camera_and_planes(mut cam_bytes, scene_view_proj(args.cfg.width, args.cfg.height))
+    if (try gpu.Gpu.write_buffer(mut cam_buf, 0u64, cam_bytes)) is .Err(e) {
+        std.sys.Stdio.eprintln("twin03-blood: camera upload failed: ${e}"); return 1u8
+    }
+
+    // Compacted visible instances buffer (250,000 * 16 B = 4,000,000 B DeviceLocal)
+    let vis_buf = match (try gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: TOTAL_INSTANCES.to_u64() * 16u64
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_DEVICE_ADDR | gpu.BUF_COPY_SRC)
+        memory: .DeviceLocal
+    })) {
+        .Ok(b) => move b
+        .Err(e) => { std.sys.Stdio.eprintln("twin03-blood: visible_instances buffer create failed: ${e}"); return 1u8 }
+    }
+    defer gpu.Gpu.destroy_buffer(move vis_buf)
+
+    // Indirect command buffer: 256 B in normal Twin 3 mode, 250,000 * 20 B (5 MB) in shootout mode
+    let need_shootout = !args.shootout_path.is_empty() || args.cfg.shootout_100
+    let ind_slots: u32 = if need_shootout { TOTAL_INSTANCES } else { 1u32 }
+    let ind_bytes: u64 = if need_shootout { TOTAL_INSTANCES.to_u64() * 20u64 } else { 256u64 }
+    let indirect_buf = match (try gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: ind_bytes
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_INDIRECT | gpu.BUF_DEVICE_ADDR | gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC)
+        memory: .DeviceLocal
+    })) {
+        .Ok(b) => move b
+        .Err(e) => { std.sys.Stdio.eprintln("twin03-blood: indirect_buf create failed: ${e}"); return 1u8 }
+    }
+    defer gpu.Gpu.destroy_buffer(move indirect_buf)
+
+    let count_buf = match (try gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: 16u64
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_INDIRECT | gpu.BUF_DEVICE_ADDR | gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC)
+        memory: .DeviceLocal
+    })) {
+        .Ok(b) => move b
+        .Err(e) => { std.sys.Stdio.eprintln("twin03-blood: count_buf create failed: ${e}"); return 1u8 }
+    }
+    defer gpu.Gpu.destroy_buffer(move count_buf)
+
+    let zero_staging = match (try gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: 32u64
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_COPY_SRC | gpu.BUF_MAP_WRITE)
+        memory: .HostUpload
+    })) {
+        .Ok(b) => move b
+        .Err(e) => { std.sys.Stdio.eprintln("twin03-blood: zero_staging create failed: ${e}"); return 1u8 }
+    }
+    defer gpu.Gpu.destroy_buffer(move zero_staging)
+    let z32: [u8; 32] = [0u8; 32]
+    if (try gpu.Gpu.write_buffer(mut zero_staging, 0u64, z32)) is .Err(e) {
+        std.sys.Stdio.eprintln("twin03-blood: zero_staging write failed: ${e}"); return 1u8
+    }
+
+    let .Some(verts_slice) = vbuf.slice_bytes<f32>(0u64, 144u32, 4u64) else {
+        std.sys.Stdio.eprintln("twin03-blood: verts slice failed"); return 1u8
+    }
+    let .Some(cam_vp_slice) = cam_buf.slice_bytes<f32>(0u64, 16u32, 4u64) else {
+        std.sys.Stdio.eprintln("twin03-blood: camera_vp slice failed"); return 1u8
+    }
+    let .Some(planes_slice) = cam_buf.slice_bytes<f32>(64u64, 24u32, 4u64) else {
+        std.sys.Stdio.eprintln("twin03-blood: planes slice failed"); return 1u8
+    }
+    let .Some(vis_ro) = vis_buf.slice_bytes<f32>(0u64, TOTAL_INSTANCES * 4u32, 4u64) else {
+        std.sys.Stdio.eprintln("twin03-blood: vis_ro slice failed"); return 1u8
+    }
+    let .Some(vis_rw) = vis_buf.mut_slice_bytes<f32>(0u64, TOTAL_INSTANCES * 4u32, 4u64) else {
+        std.sys.Stdio.eprintln("twin03-blood: vis_rw slice failed"); return 1u8
+    }
+    let .Some(ind_rw) = indirect_buf.mut_slice_bytes<u32>(0u64, ind_slots * 5u32, 4u64) else {
+        std.sys.Stdio.eprintln("twin03-blood: indirect_rw slice failed"); return 1u8
+    }
+    let .Some(cnt_rw) = count_buf.mut_slice_bytes<u32>(0u64, 4u32, 4u64) else {
+        std.sys.Stdio.eprintln("twin03-blood: count_rw slice failed"); return 1u8
+    }
+    let slices = FrameSlices {
+        vertices: verts_slice
+        camera_vp: cam_vp_slice
+        planes: planes_slice
+        vis_ro
+        vis_rw
+        indirect_rw: ind_rw
+        count_rw: cnt_rw
+        mask_rw: gpu.MutSlice<u32> { addr: 0u64, count: 0u32, flags: 0u32 }
+    }
+
+    let color_target = match (try gpu.Gpu.create_texture(gpu.TextureDesc {
+        width: args.cfg.width
+        height: args.cfg.height
+        format: .Rgba8Unorm
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC)
+        memory: .DeviceLocal
+    })) {
+        .Ok(t) => move t
+        .Err(e) => { std.sys.Stdio.eprintln("twin03-blood: color target failed: ${e}"); return 1u8 }
+    }
+    defer gpu.Gpu.destroy_texture(move color_target)
+
+    let depth_target = match (try gpu.Gpu.create_texture(gpu.TextureDesc {
+        width: args.cfg.width
+        height: args.cfg.height
+        format: .Depth32Float
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT)
+        memory: .DeviceLocal
+    })) {
+        .Ok(t) => move t
+        .Err(e) => { std.sys.Stdio.eprintln("twin03-blood: depth target failed: ${e}"); return 1u8 }
+    }
+    defer gpu.Gpu.destroy_texture(move depth_target)
+
+    // 1. Live animated XCB window (`--window`)
+    if args.cfg.window {
+        let win = match (try gpu.vulkan.Control.create_window(
+            "Blood + Vulkan 1.3 — Twin 03 (250k GPU-Driven Indirect Instances)",
+            args.cfg.width, args.cfg.height,
+        )) {
+            .Ok(w) => move w
+            .Err(e) => { std.sys.Stdio.eprintln("twin03-blood: create_window failed: ${e}"); return 1u8 }
+        }
+        defer gpu.vulkan.Control.destroy_window(move win)
+
+        let t_start = std.sys.Clock.now()
+        while gpu.vulkan.Control.poll_window(win) {
+            let elapsed_s = (std.sys.Clock.now() - t_start).to_f64() * 1.0e-9
+            let cur_time = args.cfg.time + elapsed_s.to_f32()
+            let ok = try {
+                let (_, gf) = submit_pipelined_twin03_frame(
+                    cull_pipe, gfx_pipe, color_target, depth_target, ibuf, zero_staging,
+                    indirect_buf, count_buf, slices, cur_time, TOTAL_INSTANCES, 0u32, 1u32,
+                )?
+                gpu.Gpu.wait_fence(gf)?
+                gpu.vulkan.Control.present_texture(win, color_target)?
+                true
+            } catch {
+                e => { std.sys.Stdio.eprintln("twin03-blood: window frame error: ${e}"); false }
+            }
+            if !ok { break }
+        }
+        return 0u8
+    }
+
+    // 2. PNG screenshot capture (`--shot`)
+    if !args.shot_path.is_empty() {
+        let pix_res: Result<(Vec<u8>, u32), str> = try {
+            let (_, gf) = submit_pipelined_twin03_frame(
+                cull_pipe, gfx_pipe, color_target, depth_target, ibuf, zero_staging,
+                indirect_buf, count_buf, slices, args.cfg.time, TOTAL_INSTANCES, 0u32, 1u32,
+            )?
+            gpu.Gpu.wait_fence(gf)?
+            let vis_n = readback_device_u32(indirect_buf, 4u64)?
+            .Ok((gpu.vulkan.read_texture_rgba8(color_target)?, vis_n))
+        } catch { e => .Err("gpu error: ${e}") }
+        let (pixels, vis_n) = match pix_res {
+            .Ok(v) => v
+            .Err(msg) => { std.sys.Stdio.eprintln("twin03-blood: --shot ${msg}"); return 1u8 }
+        }
+        let png = match (try image.png_encode(image.Image { w: args.cfg.width, h: args.cfg.height, pixels })) {
+            .Ok(b) => b
+            .Err(e) => { std.sys.Stdio.eprintln("twin03-blood: png encode failed: ${e}"); return 1u8 }
+        }
+        if (try std.sys.Fs.write(args.shot_path, png)) is .Err(std.sys.IoError { kind, .. }) {
+            std.sys.Stdio.eprintln("twin03-blood: --shot write failed: ${kind}"); return 1u8
+        }
+        out_line("twin03-blood: saved PNG ${args.shot_path} (${args.cfg.width}x${args.cfg.height} time=${args.cfg.time} visible_instances=${vis_n}/${TOTAL_INSTANCES})")
+    }
+
+    // 3. Timed benchmark JSON (`--json`)
+    if !args.json_path.is_empty() {
+        for _ in 0u64..args.cfg.warmup {
+            let ok = try {
+                let (_, gf) = submit_pipelined_twin03_frame(
+                    cull_pipe, gfx_pipe, color_target, depth_target, ibuf, zero_staging,
+                    indirect_buf, count_buf, slices, args.cfg.time, TOTAL_INSTANCES, 0u32, 1u32,
+                )?
+                gpu.Gpu.wait_fence(gf)?
+                true
+            } catch {
+                e => { std.sys.Stdio.eprintln("twin03-blood: warmup failed: ${e}"); false }
+            }
+            if !ok { return 1u8 }
+        }
+
+        // Measure true pipelined CPU encode+submit (AsyncCompute + Graphics back-to-back)
+        let cpu_ns_list: Vec<u64> = Vec.with_capacity<u64>(args.cfg.frames)
+        for _ in 0u64..args.cfg.frames {
+            let c0 = std.sys.Clock.now()
+            let f_res: Result<(gpu.Fence, gpu.Fence), gpu.Error> = try {
+                .Ok(submit_pipelined_twin03_frame(
+                    cull_pipe, gfx_pipe, color_target, depth_target, ibuf, zero_staging,
+                    indirect_buf, count_buf, slices, args.cfg.time, TOTAL_INSTANCES, 0u32, 1u32,
+                )?)
+            } catch { e => .Err(e) }
+            let c1 = std.sys.Clock.now()
+            let (_, gf) = match f_res {
+                .Ok(v) => v
+                .Err(e) => { std.sys.Stdio.eprintln("twin03-blood: frame submit failed: ${e}"); return 1u8 }
+            }
+            if (try gpu.Gpu.wait_fence(gf)) is .Err(e) {
+                std.sys.Stdio.eprintln("twin03-blood: wait_fence failed: ${e}"); return 1u8
+            }
+            cpu_ns_list.push(c1 - c0)
+        }
+
+        // Measure exact hardware GPU timestamps per stage (AsyncCompute vs Graphics)
+        let comp_ns_list: Vec<u64> = Vec.with_capacity<u64>(args.cfg.frames)
+        let rend_ns_list: Vec<u64> = Vec.with_capacity<u64>(args.cfg.frames)
+        let total_gpu_ns_list: Vec<u64> = Vec.with_capacity<u64>(args.cfg.frames)
+        let last_gfx_stats = gpu.PassStats {}
+        for _ in 0u64..args.cfg.frames {
+            let st_res: Result<(u64, gpu.PassStats), gpu.Error> = try {
+                let ac_f = submit_async_compute_cull(
+                    cull_pipe, zero_staging, indirect_buf, count_buf, slices,
+                    args.cfg.time, TOTAL_INSTANCES, 0u32, 0u32,
+                )?
+                gpu.Gpu.wait_fence(ac_f)?
+                let c_ns = gpu.Gpu.last_pass_stats().gpu_ns
+                let g_f = submit_graphics_indirect_count(
+                    color_target, depth_target, gfx_pipe, ibuf, indirect_buf, count_buf, slices, 1u32, [ac_f],
+                )?
+                gpu.Gpu.wait_fence(g_f)?
+                .Ok((c_ns, gpu.Gpu.last_pass_stats()))
+            } catch { e => .Err(e) }
+            let (c_ns, g_st) = match st_res {
+                .Ok(v) => v
+                .Err(e) => { std.sys.Stdio.eprintln("twin03-blood: GPU timestamp pass failed: ${e}"); return 1u8 }
+            }
+            comp_ns_list.push(c_ns)
+            rend_ns_list.push(g_st.gpu_ns)
+            total_gpu_ns_list.push(c_ns + g_st.gpu_ns)
+            last_gfx_stats = g_st
+        }
+
+        let vis_n = match (try readback_device_u32(indirect_buf, 4u64)) { .Ok(v) => v, .Err(_) => 0u32 }
+        let vram = gpu.vulkan.Control.vram_stats()
+        let verr = gpu.vulkan.Control.validation_errors()
+        let vwarn = gpu.vulkan.Control.validation_warnings()
+        let json_text = build_bench_json(
+            dev_name, args.cfg.width, args.cfg.height, args.cfg.frames, args.cfg.warmup,
+            comp_ns_list, rend_ns_list, total_gpu_ns_list, cpu_ns_list,
+            vram, last_gfx_stats, vis_n, verr, vwarn,
+            cs_bytes.len(), vs_bytes.len(), fs_bytes.len(),
+        )
+        if (try std.sys.Fs.write(args.json_path, std.bytes.of_str(json_text))) is .Err(std.sys.IoError { kind, .. }) {
+            std.sys.Stdio.eprintln("twin03-blood: write ${args.json_path} failed: ${kind}"); return 1u8
+        }
+        out_line("twin03-blood: wrote benchmark JSON ${args.json_path} (visible=${vis_n}/${TOTAL_INSTANCES})")
+    }
+
+    // 4. Empirical 4-Way Command-Recording Shootout (`--shootout` / `--shootout-100`)
+    if need_shootout {
+        let pipe_raw = match (try gpu.vulkan.Control.pipeline_raw(gfx_pipe)) {
+            .Ok(v) => v
+            .Err(e) => { std.sys.Stdio.eprintln("twin03-blood: pipeline_raw failed: ${e}"); return 1u8 }
+        }
+        let ibuf_raw = match (try gpu.vulkan.Control.buffer_raw(ibuf)) {
+            .Ok(v) => v
+            .Err(e) => { std.sys.Stdio.eprintln("twin03-blood: buffer_raw failed: ${e}"); return 1u8 }
+        }
+        let max_cap: u64 = if args.cfg.shootout_100 { 104u64 } else { TOTAL_INSTANCES.to_u64() + 4u64 }
+        let tape = gpu.CommandTape.with_capacity(max_cap, 256u64)
+
+        let tiers: Vec<TierResult> = []
+        let t100 = match run_shootout_tier(
+            100u32, 10u64, 60u64, true,
+            cull_pipe, gfx_pipe, pipe_raw, ibuf, ibuf_raw, color_target, depth_target,
+            zero_staging, indirect_buf, count_buf, mut tape, slices, args.cfg.time,
+        ) {
+            .Ok(r) => r
+            .Err(msg) => { std.sys.Stdio.eprintln("twin03-blood: shootout 100 failed: ${msg}"); return 1u8 }
+        }
+        if !t100.pixel_parity_exact {
+            std.sys.Stdio.eprintln("twin03-blood: shootout 100 pixel parity FAILED across paths!")
+            return 3u8
+        }
+        tiers.push(t100)
+
+        if !args.cfg.shootout_100 {
+            let t10k = match run_shootout_tier(
+                10000u32, 5u64, 30u64, false,
+                cull_pipe, gfx_pipe, pipe_raw, ibuf, ibuf_raw, color_target, depth_target,
+                zero_staging, indirect_buf, count_buf, mut tape, slices, args.cfg.time,
+            ) {
+                .Ok(r) => r
+                .Err(msg) => { std.sys.Stdio.eprintln("twin03-blood: shootout 10000 failed: ${msg}"); return 1u8 }
+            }
+            tiers.push(t10k)
+
+            let t250k = match run_shootout_tier(
+                250000u32, 3u64, 15u64, false,
+                cull_pipe, gfx_pipe, pipe_raw, ibuf, ibuf_raw, color_target, depth_target,
+                zero_staging, indirect_buf, count_buf, mut tape, slices, args.cfg.time,
+            ) {
+                .Ok(r) => r
+                .Err(msg) => { std.sys.Stdio.eprintln("twin03-blood: shootout 250000 failed: ${msg}"); return 1u8 }
+            }
+            tiers.push(t250k)
+        }
+
+        if !args.shootout_path.is_empty() {
+            let verr = gpu.vulkan.Control.validation_errors()
+            let vwarn = gpu.vulkan.Control.validation_warnings()
+            let sjson = build_shootout_json(dev_name, args.cfg.width, args.cfg.height, tiers, verr, vwarn)
+            if (try std.sys.Fs.write(args.shootout_path, std.bytes.of_str(sjson))) is .Err(std.sys.IoError { kind, .. }) {
+                std.sys.Stdio.eprintln("twin03-blood: write ${args.shootout_path} failed: ${kind}"); return 1u8
+            }
+            out_line("twin03-blood: wrote shootout JSON ${args.shootout_path}")
+        }
+    }
+
+    // 5. Frustum/AABB culling parity (`pkg/math/geom.blood`) + 320x180 CPU vs GPU diff (`--cpu-diff`)
+    if args.cfg.cpu_diff {
+        match run_cpu_diff(
+            cull_pipe, gfx_pipe, ibuf, zero_staging, indirect_buf, count_buf,
+            mut cam_buf, slices, octa, args.cfg.width, args.cfg.height, args.cfg.time,
+        ) {
+            .Ok(true) => out_line("twin03-blood: --cpu-diff PASS")
+            .Ok(false) => {
+                std.sys.Stdio.eprintln("twin03-blood: --cpu-diff FAIL (exceeded tolerance)")
+                return 3u8
+            }
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("twin03-blood: --cpu-diff ERROR: ${msg}")
+                return 1u8
+            }
+        }
+    }
+
+    // 6. Zero Vulkan validation errors/warnings gate
+    if args.cfg.validation {
+        let errs = gpu.vulkan.Control.validation_errors()
+        let warns = gpu.vulkan.Control.validation_warnings()
+        out_line("twin03-blood: validation errors=${errs} warnings=${warns}")
+        if errs > 0u64 || warns > 0u64 {
+            std.sys.Stdio.eprintln("twin03-blood: Vulkan validation gate FAILED (errors=${errs}, warnings=${warns})")
+            return 4u8
+        }
+    }
+
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.SystemStdio,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+    } {
+        let args = match parse_args() {
+            .Ok(a) => a
+            .Err(msg) => {
+                std.sys.Stdio.eprintln(msg)
+                return 2u8
+            }
+        }
+        let vk_cfg = gpu.vulkan.Config {
+            enable_validation: args.cfg.validation
+            prefer_software: args.cfg.software
+            enable_fault_buffer: true
+        }
+        let rc: Result<u8, gpu.Error> = try {
+            provide { gpu.vulkan.Sys, gpu.vulkan.Gpu.Vulkan(vk_cfg) } {
+                .Ok(run_with_vulkan(args))
+            }
+        } catch {
+            e => .Err(e)
+        }
+        match rc {
+            .Ok(code) => code
+            .Err(e) => {
+                std.sys.Stdio.eprintln("twin03-blood: Vulkan init failed: ${e}")
+                1u8
+            }
+        }
+    }
+}

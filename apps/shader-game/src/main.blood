@@ -1,0 +1,1474 @@
+/// `shader-game`: Frozen Native Vulkan 1.3 Host for the All-Shader Game `NEON VORTEX`.
+///
+/// Usage:
+///   shader-game [--cartridge <dir>] [--live-dir <dir>] [--blood-bin <path>] [--std-store <path>]
+///               [--width N] [--height N] [--worlds N] [--ticks N] [--seed N]
+///               [--rollout] [--daemon] [--shot <out.png>] [--world N]
+///               [--autopilot] [--dev-faults] [--validation] [--software]
+///
+/// Live Window Controls (native Wayland + XCB):
+///   WASD / Arrows                 Fly starfighter
+///   Mouse cursor                  Aim twin-plasma cannons
+///   Left-click / Space (held)     Fire plasma bolts (triple-spread at 6x+ combo)
+///   Right-click / Shift (held)    Phase Dash (invuln burst + AoE shockwave)
+///   Tab                           Toggle live GPU Autopilot (watch AI while live-editing!)
+///   R                             Reset arena state (`cs_init`)
+///   P                             Save PNG snapshot (`/tmp/neon-vortex-snap-N.png`)
+///   H                             Print controls & watched cartridge path
+///   Esc                           Quit
+namespace shader_game
+
+// Stride & buffer constants matching `apps/shader-game/cartridge/layout.blood`
+priv const WORLD_F32_STRIDE: u32 = 1024u32
+priv const WORLD_U32_STRIDE: u32 = 320u32
+priv const STATS_U32_COUNT: u32 = 64u32
+
+// Input bitmask flags matching `layout.blood`
+priv const IN_UP: u32 = 1u32 << 0u32
+priv const IN_DOWN: u32 = 1u32 << 1u32
+priv const IN_LEFT: u32 = 1u32 << 2u32
+priv const IN_RIGHT: u32 = 1u32 << 3u32
+priv const IN_FIRE: u32 = 1u32 << 4u32
+priv const IN_DASH: u32 = 1u32 << 5u32
+priv const IN_AUTOPILOT: u32 = 1u32 << 8u32
+
+// Header offsets in `state_u32` (world 0) for live title HUD
+priv const U_HP: u32 = 1u32
+priv const U_SCORE: u32 = 2u32
+priv const U_KILLS: u32 = 3u32
+priv const U_WAVE: u32 = 4u32
+
+// Global stats offsets matching `layout.blood`
+priv const S_FAIL_WORLDS: u64 = 0u64
+priv const S_FAIL_MASK_OR: u64 = 1u64
+priv const S_WORLDS_ALIVE: u64 = 2u64
+priv const S_TOTAL_SCORE: u64 = 3u64
+priv const S_TOTAL_KILLS: u64 = 4u64
+priv const S_MAX_SCORE: u64 = 5u64
+priv const S_MAX_KILLS: u64 = 6u64
+priv const S_MAX_WAVE: u64 = 7u64
+priv const S_TOTAL_SHOTS: u64 = 8u64
+priv const S_TOTAL_DASHES: u64 = 9u64
+priv const S_TOTAL_ORBS: u64 = 10u64
+priv const S_FIRST_FAIL_WORLD: u64 = 11u64
+
+priv struct CliArgs {
+    pub cartridge_dir: str = "cartridges/neon-vortex"
+    pub live_dir: str = ".live"
+    pub blood_bin: str = "toolchain/blood-release"
+    pub std_store: str = "toolchain/std-store"
+    pub shot_path: str = ""
+    pub width: u32 = 1280u32
+    pub height: u32 = 720u32
+    pub worlds: u32 = 64u32
+    pub ticks: u32 = 600u32
+    pub seed: u32 = 1u32
+    pub render_world: u32 = 0u32
+    pub rollout: bool = false
+    pub daemon: bool = false
+    pub autopilot: bool = false
+    pub dev_faults: bool = false
+    pub validation: bool = false
+    pub software: bool = false
+}
+
+priv fn out_line(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.of_str("${s}\n")
+    let _ = try { std.sys.Stdio.write_out(b.view_of())?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn parse_u64_str(s: str) -> Option<u64> {
+    let b = std.bytes.of_str(s)
+    if b.len() == 0u64 { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..b.len() {
+        let ch = b[i]
+        if ch < '0' || ch > '9' { return .None }
+        let d = (ch - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+priv fn parse_args() -> Result<CliArgs, str> needs { std.sys.Env } {
+    let out = CliArgs {}
+    if std.sys.Env.var("BLOOD_STD_STORE") is .Some(v) && !v.is_empty() {
+        out.std_store = v
+    }
+    let i: u64 = 0u64
+    while std.sys.Env.arg(i) is .Some(arg) {
+        if arg == "--help" || arg == "-h" {
+            return .Err("usage: shader-game [--cartridge <dir>] [--live-dir <dir>] [--blood-bin <path>] [--std-store <path>] [--width N] [--height N] [--worlds N] [--ticks N] [--seed N] [--rollout] [--daemon] [--shot <png>] [--world N] [--autopilot] [--dev-faults] [--validation] [--software]")
+        } else if arg == "--cartridge" {
+            i += 1u64
+            let .Some(v) = std.sys.Env.arg(i) else { return .Err("--cartridge requires a directory") }
+            out.cartridge_dir = v
+        } else if arg == "--live-dir" {
+            i += 1u64
+            let .Some(v) = std.sys.Env.arg(i) else { return .Err("--live-dir requires a directory") }
+            out.live_dir = v
+        } else if arg == "--blood-bin" {
+            i += 1u64
+            let .Some(v) = std.sys.Env.arg(i) else { return .Err("--blood-bin requires a path") }
+            out.blood_bin = v
+        } else if arg == "--std-store" {
+            i += 1u64
+            let .Some(v) = std.sys.Env.arg(i) else { return .Err("--std-store requires a path") }
+            out.std_store = v
+        } else if arg == "--shot" {
+            i += 1u64
+            let .Some(v) = std.sys.Env.arg(i) else { return .Err("--shot requires a PNG path") }
+            out.shot_path = v
+        } else if arg == "--width" {
+            i += 1u64
+            let .Some(raw) = std.sys.Env.arg(i) else { return .Err("--width requires an integer") }
+            let .Some(v) = parse_u64_str(raw) else { return .Err("invalid --width: ${raw}") }
+            if v < 64u64 || v > 4096u64 { return .Err("--width out of range (64..4096)") }
+            out.width = v.to_u32()
+        } else if arg == "--height" {
+            i += 1u64
+            let .Some(raw) = std.sys.Env.arg(i) else { return .Err("--height requires an integer") }
+            let .Some(v) = parse_u64_str(raw) else { return .Err("invalid --height: ${raw}") }
+            if v < 64u64 || v > 4096u64 { return .Err("--height out of range (64..4096)") }
+            out.height = v.to_u32()
+        } else if arg == "--worlds" {
+            i += 1u64
+            let .Some(raw) = std.sys.Env.arg(i) else { return .Err("--worlds requires an integer") }
+            let .Some(v) = parse_u64_str(raw) else { return .Err("invalid --worlds: ${raw}") }
+            if v < 1u64 || v > 1024u64 { return .Err("--worlds out of range (1..1024)") }
+            out.worlds = v.to_u32()
+        } else if arg == "--ticks" {
+            i += 1u64
+            let .Some(raw) = std.sys.Env.arg(i) else { return .Err("--ticks requires an integer") }
+            let .Some(v) = parse_u64_str(raw) else { return .Err("invalid --ticks: ${raw}") }
+            if v < 1u64 || v > 100000u64 { return .Err("--ticks out of range (1..100000)") }
+            out.ticks = v.to_u32()
+        } else if arg == "--seed" {
+            i += 1u64
+            let .Some(raw) = std.sys.Env.arg(i) else { return .Err("--seed requires an integer") }
+            let .Some(v) = parse_u64_str(raw) else { return .Err("invalid --seed: ${raw}") }
+            out.seed = v.to_u32()
+        } else if arg == "--world" {
+            i += 1u64
+            let .Some(raw) = std.sys.Env.arg(i) else { return .Err("--world requires an integer") }
+            let .Some(v) = parse_u64_str(raw) else { return .Err("invalid --world: ${raw}") }
+            out.render_world = v.to_u32()
+        } else if arg == "--rollout" {
+            out.rollout = true
+        } else if arg == "--daemon" {
+            out.daemon = true
+        } else if arg == "--autopilot" {
+            out.autopilot = true
+        } else if arg == "--dev-faults" {
+            out.dev_faults = true
+        } else if arg == "--validation" {
+            out.validation = true
+        } else if arg == "--software" {
+            out.software = true
+        } else {
+            return .Err("unknown argument: ${arg}")
+        }
+        i += 1u64
+    }
+    .Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Low-level LE encoding / decoding (`@budget(max_heap_allocs: 0)`)
+// ---------------------------------------------------------------------------
+
+@inline @budget(max_heap_allocs: 0)
+priv fn store_u64_le(mut dst: [u8], off: u64, v: u64) {
+    std.bytes.store_u32_le_slice(mut dst, off, (v & 0xFFFF_FFFFu64).to_u32())
+    std.bytes.store_u32_le_slice(mut dst, off + 4u64, ((v >> 32u64) & 0xFFFF_FFFFu64).to_u32())
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn load_u32_le(src: [u8], off: u64) -> u32 {
+    src[off].to_u32()
+        | (src[off + 1u64].to_u32() << 8u32)
+        | (src[off + 2u64].to_u32() << 16u32)
+        | (src[off + 3u64].to_u32() << 24u32)
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn encode_slice_desc(mut dst: [u8], off: u64, addr: u64, count: u32, flags: u32) {
+    store_u64_le(mut dst, off, addr)
+    std.bytes.store_u32_le_slice(mut dst, off + 8u64, count)
+    std.bytes.store_u32_le_slice(mut dst, off + 12u64, flags)
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn encode_sim_push(
+    sf: gpu.MutSlice<f32>,
+    su: gpu.MutSlice<u32>,
+    st: gpu.MutSlice<u32>,
+    world_count: u32,
+    dt: f32,
+    input_bits: u32,
+    aim_x: f32,
+    aim_y: f32,
+    seed_base: u32,
+    mut dst: [u8; 72],
+) {
+    encode_slice_desc(mut dst, 0u64, sf.addr, sf.count, sf.flags)
+    encode_slice_desc(mut dst, 16u64, su.addr, su.count, su.flags)
+    encode_slice_desc(mut dst, 32u64, st.addr, st.count, st.flags)
+    std.bytes.store_u32_le_slice(mut dst, 48u64, world_count)
+    std.bytes.store_u32_le_slice(mut dst, 52u64, dt.to_bits())
+    std.bytes.store_u32_le_slice(mut dst, 56u64, input_bits)
+    std.bytes.store_u32_le_slice(mut dst, 60u64, aim_x.to_bits())
+    std.bytes.store_u32_le_slice(mut dst, 64u64, aim_y.to_bits())
+    std.bytes.store_u32_le_slice(mut dst, 68u64, seed_base)
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn encode_render_push(
+    sf: gpu.Slice<f32>,
+    su: gpu.Slice<u32>,
+    width: u32,
+    height: u32,
+    world_id: u32,
+    time: f32,
+    sim_gen: u32,
+    render_gen: u32,
+    cursor_x: f32,
+    cursor_y: f32,
+    mut dst: [u8; 64],
+) {
+    encode_slice_desc(mut dst, 0u64, sf.addr, sf.count, sf.flags)
+    encode_slice_desc(mut dst, 16u64, su.addr, su.count, su.flags)
+    std.bytes.store_u32_le_slice(mut dst, 32u64, width.to_f32().to_bits())
+    std.bytes.store_u32_le_slice(mut dst, 36u64, height.to_f32().to_bits())
+    std.bytes.store_u32_le_slice(mut dst, 40u64, world_id)
+    std.bytes.store_u32_le_slice(mut dst, 44u64, time.to_bits())
+    std.bytes.store_u32_le_slice(mut dst, 48u64, sim_gen)
+    std.bytes.store_u32_le_slice(mut dst, 52u64, render_gen)
+    std.bytes.store_u32_le_slice(mut dst, 56u64, cursor_x.to_bits())
+    std.bytes.store_u32_le_slice(mut dst, 60u64, cursor_y.to_bits())
+}
+
+// ---------------------------------------------------------------------------
+// Standalone cartridge staging & incremental `BIR -> SPIR-V 1.6` compiler
+// ---------------------------------------------------------------------------
+
+priv struct SpirvReceipt {
+    pub bytes: Vec<u8>
+    pub cli_us: u64
+    pub bir_us: u64
+    pub cache_hit: bool = false
+}
+
+@derive(std.Json)
+priv struct SpirvServerReply {
+    pub schema_version: u32 = 1u32
+    pub ok: bool = false
+    pub cmd: str = ""
+    pub entry: str = ""
+    pub out: str = ""
+    pub bytes: u64 = 0u64
+    pub push_size: u64 = 0u64
+    pub fault_sites: u64 = 0u64
+    pub bir_spv_us: u64 = 0u64
+    pub total_us: u64 = 0u64
+    pub cache_hit: bool = false
+    pub error: str = ""
+}
+
+priv linear struct SpirvClient {
+    priv child: std.sys.IoChild
+    priv rx: std.bytes.Bytes
+    priv live_dir: str
+    priv dev_faults: bool
+}
+
+priv fn spirv_client_read_line(mut c: SpirvClient) -> Result<str, str> {
+    while true {
+        let view = c.rx.view_of()
+        let nl: Option<u64> = .None
+        for i in 0u64..view.len() {
+            if view[i] == '\n' {
+                nl = .Some(i)
+                break
+            }
+        }
+        if nl is .Some(pos) {
+            let line = std.text.from_utf8_lossy(view[0u64..pos])
+            let rem_start = pos + 1u64
+            let rem_len = view.len() - rem_start
+            let next = std.bytes.Bytes.with_capacity(if rem_len > 256u64 { rem_len } else { 256u64 })
+            if rem_len > 0u64 {
+                for k in rem_start..view.len() {
+                    next.push_byte(view[k])
+                }
+            }
+            c.rx = move next
+            return .Ok(line)
+        }
+        let n = match try c.child.read_stdout_some(mut c.rx) {
+            .Ok(got) => got
+            .Err(std.sys.IoError { kind, .. }) => return .Err("spirv-server read failed: ${kind}")
+        }
+        if n == 0u64 {
+            return .Err("spirv-server closed stdout unexpectedly")
+        }
+    }
+    .Err("spirv-server read loop ended")
+}
+
+priv fn spirv_client_spawn(args: CliArgs) -> Result<SpirvClient, str> needs { std.sys.Process } {
+    let cmd = make_blood_cmd(args)
+    std.sys.arg(mut cmd, "spirv-server")
+    std.sys.arg(mut cmd, "--stdio")
+    let child = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) {
+        .Ok(ch) => move ch
+        .Err(std.sys.IoError { kind, .. }) => return .Err("failed spawning blood spirv-server: ${kind}")
+    }
+    let client = SpirvClient {
+        child: move child
+        rx: std.bytes.Bytes.with_capacity(512u64)
+        live_dir: args.live_dir.clone()
+        dev_faults: args.dev_faults
+    }
+    let ping = std.bytes.of_str("{\"cmd\":\"ping\"}\n")
+    if (try client.child.write_all(ping.view_of())).is_err() {
+        spirv_client_abort(move client)
+        return .Err("spirv-server ping write failed")
+    }
+    match spirv_client_read_line(mut client) {
+        .Ok(_) => .Ok(move client)
+        .Err(msg) => {
+            spirv_client_abort(move client)
+            .Err(msg)
+        }
+    }
+}
+
+priv fn spirv_client_abort(move c: SpirvClient) needs { std.sys.Process } {
+    let SpirvClient { child, .. } = move c
+    std.sys.IoChild.abort(move child)
+}
+
+priv fn spirv_client_close(move c: SpirvClient) needs { std.sys.Process } {
+    let SpirvClient { child, .. } = move c
+    let quit_req = std.bytes.of_str("{\"cmd\":\"quit\"}\n")
+    let _ = (try child.write_all(quit_req.view_of())).ok()
+    let _ = (try std.sys.IoChild.close_exit(move child)).ok()
+}
+
+priv fn spirv_client_compile(
+    mut client: SpirvClient,
+    entry_sym: str,
+    out_name: str,
+) -> Result<SpirvReceipt, (u64, str)> needs { std.sys.Fs, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let dev_s = if client.dev_faults { "true" } else { "false" }
+    let req_str = "{\"cmd\":\"compile\",\"entry\":${std.json.encode<str>(entry_sym)},\"out\":${std.json.encode<str>(out_name)},\"dev\":${dev_s}}\n"
+    let req_bytes = std.bytes.of_str(req_str)
+    if try { client.child.write_all(req_bytes.view_of())?; false } catch { std.sys.IoError { .. } => true } {
+        let dt = (std.sys.Clock.now() - t0) / 1000u64
+        return .Err((dt, "spirv-server write failed"))
+    }
+    let line = match spirv_client_read_line(mut client) {
+        .Ok(l) => l
+        .Err(msg) => {
+            let dt = (std.sys.Clock.now() - t0) / 1000u64
+            return .Err((dt, msg))
+        }
+    }
+    let cli_us = (std.sys.Clock.now() - t0) / 1000u64
+    let reply = match try std.json.decode<SpirvServerReply>(line) {
+        .Ok(r) => r
+        .Err(_) => return .Err((cli_us, "invalid JSON reply from spirv-server"))
+    }
+    if !reply.ok {
+        return .Err((cli_us, first_error_line(reply.error)))
+    }
+    let out_spv = std.path.join(client.live_dir, out_name)
+    let bytes = try {
+        std.sys.Fs.read(out_spv)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err((cli_us, "failed reading ${out_spv}: ${kind}"))
+    }
+    .Ok(SpirvReceipt { bytes, cli_us, bir_us: reply.bir_spv_us, cache_hit: reply.cache_hit })
+}
+
+/// Extracts the `cs_init` + `layout.blood` fingerprint so `reload sim` skips recompiling `cs_init`
+/// when an edit only touched `cs_tick`.
+priv fn compute_init_signature(live_dir: str) -> str needs { std.sys.Fs } {
+    let layout = (try std.sys.Fs.read_text(std.path.join(live_dir, "layout.blood"))).ok() ?? ""
+    let sim = (try std.sys.Fs.read_text(std.path.join(live_dir, "sim.blood"))).ok() ?? ""
+    let init_at = (try std.text.find_from(sim, "pub fn cs_init", 0u64)).ok() ?? 0u64
+    let tick_at = (try std.text.find_from(sim, "pub fn cs_tick", init_at)).ok() ?? sim.len()
+    let init_part = if tick_at > init_at { sim[init_at..tick_at].clone() } else { sim.clone() }
+    "${layout.len()}:${init_part.len()}:${layout}\n---\n${init_part}"
+}
+
+priv fn first_error_line(raw: str) -> str {
+    let trimmed = raw.trim()
+    let b = std.bytes.of_str(trimmed)
+    let out = std.bytes.Bytes.with_capacity(240u64)
+    let i: u64 = 0u64
+    while i < b.len() && out.len() < 240u64 {
+        let ch = b[i]
+        if ch == '\n' || ch == '\r' {
+            if out.len() > 0u64 { break }
+        } else {
+            out.push_byte(ch)
+        }
+        i += 1u64
+    }
+    if out.len() == 0u64 { "shader compile failed" } else { std.text.from_utf8_lossy(out.view_of()) }
+}
+
+priv fn make_blood_cmd(args: CliArgs) -> std.sys.Command {
+    if !args.std_store.is_empty() {
+        let cmd = std.sys.command("/usr/bin/env")
+        std.sys.arg(mut cmd, "BLOOD_STD_STORE=${args.std_store}")
+        std.sys.arg(mut cmd, args.blood_bin)
+        cmd.cwd = args.live_dir.clone()
+        cmd
+    } else {
+        let cmd = std.sys.command(args.blood_bin)
+        cmd.cwd = args.live_dir.clone()
+        cmd
+    }
+}
+
+priv fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn copy_cartridge_file(src_dir: str, dst_dir: str, name: str) -> Result<(), str> needs { std.sys.Fs } {
+    let src = std.path.join(src_dir, name)
+    let dst = std.path.join(dst_dir, name)
+    let bytes = try {
+        std.sys.Fs.read(src)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("failed to read ${src}: ${kind}")
+    }
+    // Skip rewriting unchanged files so `blood build --emit spirv` stays incremental
+    match try std.sys.Fs.read(dst) {
+        .Ok(existing) => {
+            if bytes_equal(bytes.view_of(), existing.view_of()) {
+                return .Ok(())
+            }
+        }
+        .Err(_) => ()
+    }
+    match try std.sys.Fs.write(dst, bytes) {
+        .Ok(()) => .Ok(())
+        .Err(std.sys.IoError { kind, .. }) => .Err("failed to write ${dst}: ${kind}")
+    }
+}
+
+priv fn sync_cartridge_sources(args: CliArgs) -> Result<(), str> needs { std.sys.Fs } {
+    match try std.sys.Fs.make_dir_all(args.live_dir) {
+        .Ok(()) => ()
+        .Err(std.sys.IoError { kind, .. }) => return .Err("mkdir ${args.live_dir} failed: ${kind}")
+    }
+    let files: Vec<str> = [
+        "workspace.blood",
+        "package.blood",
+        "layout.blood",
+        "sim.blood",
+        "render.blood",
+        "invariants.blood",
+    ]
+    for f in files {
+        match copy_cartridge_file(args.cartridge_dir, args.live_dir, f) {
+            .Ok(()) => ()
+            .Err(msg) => return .Err(msg)
+        }
+    }
+    .Ok(())
+}
+
+priv fn load_cartridge_store(args: CliArgs) -> Result<(), str> needs { std.sys.Process } {
+    let cmd = make_blood_cmd(args)
+    std.sys.arg(mut cmd, "load")
+    std.sys.arg(mut cmd, ".")
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("blood load failed: ${kind}")
+    }
+    if !(out.status is .Code { code: 0u8 }) {
+        let txt = if !out.stderr.trim().is_empty() { out.stderr } else { out.stdout }
+        return .Err("blood load error: ${first_error_line(txt)}")
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Persistent GPU Arena & Hot-Reloaded Game Pipelines
+// ---------------------------------------------------------------------------
+
+priv linear struct GameArena {
+    pub state_f32_buf: gpu.Buffer
+    pub state_u32_buf: gpu.Buffer
+    pub stats_u32_buf: gpu.Buffer
+    pub state_f32: gpu.MutSlice<f32>
+    pub state_u32: gpu.MutSlice<u32>
+    pub stats_u32: gpu.MutSlice<u32>
+    pub max_worlds: u32
+}
+
+priv fn arena_create(max_worlds: u32) -> GameArena needs { gpu.Gpu } fails { gpu.Error } {
+    let f_count = max_worlds * WORLD_F32_STRIDE
+    let u_count = max_worlds * WORLD_U32_STRIDE
+    let usage = gpu.BufferUsage.from_bits(
+        gpu.BUF_STORAGE | gpu.BUF_DEVICE_ADDR | gpu.BUF_MAP_READ | gpu.BUF_MAP_WRITE | gpu.BUF_COPY_SRC | gpu.BUF_COPY_DST
+    )
+    let state_f32_buf = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: f_count.to_u64() * 4u64
+        usage
+        memory: .HostReadback
+    })?
+    let state_u32_buf = match try gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: u_count.to_u64() * 4u64
+        usage
+        memory: .HostReadback
+    }) {
+        .Ok(b) => move b
+        .Err(e) => { gpu.Gpu.destroy_buffer(move state_f32_buf); fail e }
+    }
+    let stats_u32_buf = match try gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: STATS_U32_COUNT.to_u64() * 4u64
+        usage
+        memory: .HostReadback
+    }) {
+        .Ok(b) => move b
+        .Err(e) => {
+            gpu.Gpu.destroy_buffer(move state_u32_buf)
+            gpu.Gpu.destroy_buffer(move state_f32_buf)
+            fail e
+        }
+    }
+    let .Some(state_f32) = state_f32_buf.mut_slice_bytes<f32>(0u64, f_count, 4u64) else {
+        gpu.Gpu.destroy_buffer(move stats_u32_buf)
+        gpu.Gpu.destroy_buffer(move state_u32_buf)
+        gpu.Gpu.destroy_buffer(move state_f32_buf)
+        fail .InvalidDesc
+    }
+    let .Some(state_u32) = state_u32_buf.mut_slice_bytes<u32>(0u64, u_count, 4u64) else {
+        gpu.Gpu.destroy_buffer(move stats_u32_buf)
+        gpu.Gpu.destroy_buffer(move state_u32_buf)
+        gpu.Gpu.destroy_buffer(move state_f32_buf)
+        fail .InvalidDesc
+    }
+    let .Some(stats_u32) = stats_u32_buf.mut_slice_bytes<u32>(0u64, STATS_U32_COUNT, 4u64) else {
+        gpu.Gpu.destroy_buffer(move stats_u32_buf)
+        gpu.Gpu.destroy_buffer(move state_u32_buf)
+        gpu.Gpu.destroy_buffer(move state_f32_buf)
+        fail .InvalidDesc
+    }
+    GameArena {
+        state_f32_buf
+        state_u32_buf
+        stats_u32_buf
+        state_f32
+        state_u32
+        stats_u32
+        max_worlds
+    }
+}
+
+priv fn arena_destroy(move a: GameArena) needs { gpu.Gpu } {
+    let GameArena { state_f32_buf, state_u32_buf, stats_u32_buf, .. } = move a
+    gpu.Gpu.destroy_buffer(move stats_u32_buf)
+    gpu.Gpu.destroy_buffer(move state_u32_buf)
+    gpu.Gpu.destroy_buffer(move state_f32_buf)
+}
+
+priv fn zero_stats_buffer(mut arena: GameArena) needs { gpu.Gpu } fails { gpu.Error } {
+    let zeros: [u8; 256] = [0u8; 256]
+    gpu.Gpu.write_buffer(mut arena.stats_u32_buf, 0u64, zeros)?
+}
+
+// ---------------------------------------------------------------------------
+// Zero-alloc GPU Dispatch & Render Helpers
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn submit_init_worlds(
+    hot_init: gpu.vulkan.HotComputePipeline,
+    arena: GameArena,
+    worlds: u32,
+    seed: u32,
+) -> gpu.Fence needs { gpu.Gpu } fails { gpu.Error } {
+    let push: [u8; 72] = [0u8; 72]
+    encode_sim_push(
+        arena.state_f32, arena.state_u32, arena.stats_u32,
+        worlds, 0.0166667f32, 0u32, 0.0f32, 0.0f32, seed,
+        mut push,
+    )
+    let enc = gpu.Gpu.begin_encoder(.Graphics)?
+    let pass = gpu.Gpu.begin_compute(move enc, gpu.ComputePassDesc {})?
+    let ok: Result<(), gpu.Error> = try {
+        hot_init.bind(mut pass)?
+        gpu.Gpu.push_compute_constants(mut pass, push)?
+        gpu.Gpu.dispatch(mut pass, worlds, 1u32, 1u32)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    let enc2 = gpu.Gpu.end_compute(move pass)?
+    match ok {
+        .Ok(()) => ()
+        .Err(e) => { gpu.Gpu.discard_encoder(move enc2); fail e }
+    }
+    let cmd = gpu.Gpu.finish(move enc2)?
+    gpu.Gpu.submit(move cmd, [])?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn submit_single_tick_and_render(
+    hot_tick: gpu.vulkan.HotComputePipeline,
+    hot_render: gpu.vulkan.HotRenderPipeline,
+    arena: GameArena,
+    target: gpu.Texture,
+    width: u32,
+    height: u32,
+    dt: f32,
+    sim_time: f32,
+    input_bits: u32,
+    cursor_x: f32,
+    cursor_y: f32,
+) -> gpu.Fence needs { gpu.Gpu } fails { gpu.Error } {
+    let spush: [u8; 72] = [0u8; 72]
+    encode_sim_push(
+        arena.state_f32, arena.state_u32, arena.stats_u32,
+        1u32, dt, input_bits, cursor_x, cursor_y, 0u32,
+        mut spush,
+    )
+    let rpush: [u8; 64] = [0u8; 64]
+    encode_render_push(
+        arena.state_f32.as_slice(), arena.state_u32.as_slice(),
+        width, height, 0u32, sim_time,
+        hot_tick.generation().to_u32(), hot_render.generation().to_u32(),
+        cursor_x, cursor_y,
+        mut rpush,
+    )
+    let enc = gpu.Gpu.begin_encoder(.Graphics)?
+    let cpass = gpu.Gpu.begin_compute(move enc, gpu.ComputePassDesc {})?
+    let cok: Result<(), gpu.Error> = try {
+        hot_tick.bind(mut cpass)?
+        gpu.Gpu.push_compute_constants(mut cpass, spush)?
+        gpu.Gpu.dispatch(mut cpass, 1u32, 1u32, 1u32)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    let enc2 = gpu.Gpu.end_compute(move cpass)?
+    match cok {
+        .Ok(()) => ()
+        .Err(e) => { gpu.Gpu.discard_encoder(move enc2); fail e }
+    }
+    let rpass = gpu.Gpu.begin_render(move enc2, target, gpu.RenderPassDesc {
+        load: .Clear
+        store: .Store
+        clear: gpu.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+    })?
+    let rok: Result<(), gpu.Error> = try {
+        hot_render.bind(mut rpass)?
+        gpu.Gpu.push_render_constants(mut rpass, rpush)?
+        gpu.Gpu.draw(mut rpass, 3u32, 1u32, 0u32, 0u32)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    let enc3 = gpu.Gpu.end_render(move rpass)?
+    match rok {
+        .Ok(()) => ()
+        .Err(e) => { gpu.Gpu.discard_encoder(move enc3); fail e }
+    }
+    let cmd = gpu.Gpu.finish(move enc3)?
+    gpu.Gpu.submit(move cmd, [])?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn submit_render_world(
+    hot_render: gpu.vulkan.HotRenderPipeline,
+    arena: GameArena,
+    target: gpu.Texture,
+    width: u32,
+    height: u32,
+    world_id: u32,
+    sim_time: f32,
+    sim_gen: u32,
+) -> gpu.Fence needs { gpu.Gpu } fails { gpu.Error } {
+    let rpush: [u8; 64] = [0u8; 64]
+    encode_render_push(
+        arena.state_f32.as_slice(), arena.state_u32.as_slice(),
+        width, height, world_id, sim_time,
+        sim_gen, hot_render.generation().to_u32(),
+        0.0f32, 0.0f32,
+        mut rpush,
+    )
+    let enc = gpu.Gpu.begin_encoder(.Graphics)?
+    let rpass = gpu.Gpu.begin_render(move enc, target, gpu.RenderPassDesc {
+        load: .Clear
+        store: .Store
+        clear: gpu.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+    })?
+    let rok: Result<(), gpu.Error> = try {
+        hot_render.bind(mut rpass)?
+        gpu.Gpu.push_render_constants(mut rpass, rpush)?
+        gpu.Gpu.draw(mut rpass, 3u32, 1u32, 0u32, 0u32)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    let enc2 = gpu.Gpu.end_render(move rpass)?
+    match rok {
+        .Ok(()) => ()
+        .Err(e) => { gpu.Gpu.discard_encoder(move enc2); fail e }
+    }
+    let cmd = gpu.Gpu.finish(move enc2)?
+    gpu.Gpu.submit(move cmd, [])?
+}
+
+/// Executes `cs_init` + `ticks` sequential `cs_tick` passes + `cs_check_invariants` across
+/// `worlds` parallel games inside ONE single Vulkan submission with hardware sync2 barriers!
+priv struct RolloutReceipt {
+    pub worlds: u32
+    pub ticks: u32
+    pub simulated_frames: u64
+    pub total_us: u64
+    pub submit_wait_us: u64
+    pub worlds_alive: u32
+    pub total_score: u32
+    pub max_score: u32
+    pub total_kills: u32
+    pub max_kills: u32
+    pub max_wave: u32
+    pub total_shots: u32
+    pub total_dashes: u32
+    pub total_orbs: u32
+    pub inv_fail_worlds: u32
+    pub inv_fail_mask: u32
+    pub first_fail_world: u32
+    pub gpu_faults: u32
+    pub fault_site: u32
+    pub fault_kind: u32
+    pub val_errors: u64
+}
+
+priv fn run_batched_rollout(
+    hot_init: gpu.vulkan.HotComputePipeline,
+    hot_tick: gpu.vulkan.HotComputePipeline,
+    hot_inv: gpu.vulkan.HotComputePipeline,
+    mut arena: GameArena,
+    worlds_req: u32,
+    ticks: u32,
+    seed: u32,
+) -> RolloutReceipt needs { gpu.Gpu, gpu.vulkan.Control, std.sys.Clock } fails { gpu.Error } {
+    let worlds = if worlds_req > arena.max_worlds { arena.max_worlds } else if worlds_req == 0u32 { 1u32 } else { worlds_req }
+    let t_start = std.sys.Clock.now()
+
+    zero_stats_buffer(mut arena)?
+    gpu.vulkan.Control.reset_fault_buffer()?
+
+    let init_push: [u8; 72] = [0u8; 72]
+    encode_sim_push(
+        arena.state_f32, arena.state_u32, arena.stats_u32,
+        worlds, 0.0166667f32, 0u32, 0.0f32, 0.0f32, seed,
+        mut init_push,
+    )
+    let tick_push: [u8; 72] = [0u8; 72]
+    encode_sim_push(
+        arena.state_f32, arena.state_u32, arena.stats_u32,
+        worlds, 0.0166667f32, IN_AUTOPILOT, 0.0f32, 0.0f32, seed,
+        mut tick_push,
+    )
+
+    let enc = gpu.Gpu.begin_encoder(.Graphics)?
+
+    // 1. Init all `worlds` games in parallel
+    let p_init = gpu.Gpu.begin_compute(move enc, gpu.ComputePassDesc {})?
+    let init_ok: Result<(), gpu.Error> = try {
+        hot_init.bind(mut p_init)?
+        gpu.Gpu.push_compute_constants(mut p_init, init_push)?
+        gpu.Gpu.dispatch(mut p_init, worlds, 1u32, 1u32)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    let enc_cur = gpu.Gpu.end_compute(move p_init)?
+    match init_ok {
+        .Ok(()) => ()
+        .Err(e) => { gpu.Gpu.discard_encoder(move enc_cur); fail e }
+    }
+
+    // 2. Step all `worlds` games `ticks` times with automatic sync2 barriers between passes
+    let t: u32 = 0u32
+    while t < ticks {
+        let p_tick = gpu.Gpu.begin_compute(move enc_cur, gpu.ComputePassDesc {})?
+        let tok: Result<(), gpu.Error> = try {
+            hot_tick.bind(mut p_tick)?
+            gpu.Gpu.push_compute_constants(mut p_tick, tick_push)?
+            gpu.Gpu.dispatch(mut p_tick, worlds, 1u32, 1u32)?
+            .Ok(())
+        } catch { e => .Err(e) }
+        enc_cur = gpu.Gpu.end_compute(move p_tick)?
+        match tok {
+            .Ok(()) => ()
+            .Err(e) => { gpu.Gpu.discard_encoder(move enc_cur); fail e }
+        }
+        t += 1u32
+    }
+
+    // 3. Verify gameplay invariants across all `worlds` games on GPU
+    let p_inv = gpu.Gpu.begin_compute(move enc_cur, gpu.ComputePassDesc {})?
+    let inv_ok: Result<(), gpu.Error> = try {
+        hot_inv.bind(mut p_inv)?
+        gpu.Gpu.push_compute_constants(mut p_inv, tick_push)?
+        gpu.Gpu.dispatch(mut p_inv, worlds, 1u32, 1u32)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    let enc_done = gpu.Gpu.end_compute(move p_inv)?
+    match inv_ok {
+        .Ok(()) => ()
+        .Err(e) => { gpu.Gpu.discard_encoder(move enc_done); fail e }
+    }
+
+    let cmd = gpu.Gpu.finish(move enc_done)?
+    let t_sub = std.sys.Clock.now()
+    let fence = gpu.Gpu.submit(move cmd, [])?
+    gpu.Gpu.wait_fence(fence)?
+    let t_end = std.sys.Clock.now()
+
+    let raw: [u8; 256] = [0u8; 256]
+    let _ = gpu.Gpu.read_buffer(arena.stats_u32_buf, 0u64, mut raw)?
+    let fhdr = gpu.vulkan.Control.read_fault_buffer()?
+
+    RolloutReceipt {
+        worlds
+        ticks
+        simulated_frames: worlds.to_u64() * ticks.to_u64()
+        total_us: (t_end - t_start) / 1000u64
+        submit_wait_us: (t_end - t_sub) / 1000u64
+        worlds_alive: load_u32_le(raw, S_WORLDS_ALIVE * 4u64)
+        total_score: load_u32_le(raw, S_TOTAL_SCORE * 4u64)
+        max_score: load_u32_le(raw, S_MAX_SCORE * 4u64)
+        total_kills: load_u32_le(raw, S_TOTAL_KILLS * 4u64)
+        max_kills: load_u32_le(raw, S_MAX_KILLS * 4u64)
+        max_wave: load_u32_le(raw, S_MAX_WAVE * 4u64)
+        total_shots: load_u32_le(raw, S_TOTAL_SHOTS * 4u64)
+        total_dashes: load_u32_le(raw, S_TOTAL_DASHES * 4u64)
+        total_orbs: load_u32_le(raw, S_TOTAL_ORBS * 4u64)
+        inv_fail_worlds: load_u32_le(raw, S_FAIL_WORLDS * 4u64)
+        inv_fail_mask: load_u32_le(raw, S_FAIL_MASK_OR * 4u64)
+        first_fail_world: load_u32_le(raw, S_FIRST_FAIL_WORLD * 4u64)
+        gpu_faults: fhdr.total_faults
+        fault_site: fhdr.primary.site_id
+        fault_kind: fhdr.primary.fault_kind
+        val_errors: gpu.vulkan.Control.validation_errors()
+    }
+}
+
+priv fn rollout_to_json(r: RolloutReceipt) -> str {
+    let eff_fps = if r.total_us > 0u64 { (r.simulated_frames * 1_000_000u64) / r.total_us } else { 0u64 }
+    let gpu_fps = if r.submit_wait_us > 0u64 { (r.simulated_frames * 1_000_000u64) / r.submit_wait_us } else { 0u64 }
+    let ok_s = if r.inv_fail_worlds == 0u32 && r.gpu_faults == 0u32 && r.val_errors == 0u64 { "true" } else { "false" }
+    "{\"schema_version\":1,\"cmd\":\"rollout\",\"ok\":${ok_s},\"worlds\":${r.worlds},\"ticks\":${r.ticks},\"simulated_frames\":${r.simulated_frames},\"total_us\":${r.total_us},\"gpu_wait_us\":${r.submit_wait_us},\"effective_fps\":${eff_fps},\"gpu_fps\":${gpu_fps},\"worlds_alive\":${r.worlds_alive},\"total_score\":${r.total_score},\"max_score\":${r.max_score},\"total_kills\":${r.total_kills},\"max_kills\":${r.max_kills},\"max_wave\":${r.max_wave},\"total_shots\":${r.total_shots},\"total_dashes\":${r.total_dashes},\"total_orbs\":${r.total_orbs},\"inv_fail_worlds\":${r.inv_fail_worlds},\"inv_fail_mask\":${r.inv_fail_mask},\"first_fail_world\":${r.first_fail_world},\"gpu_faults\":${r.gpu_faults},\"fault_site\":${r.fault_site},\"fault_kind\":${r.fault_kind},\"val_errors\":${r.val_errors}}"
+}
+
+priv fn reload_json(target: str, ev: gpu.vulkan.ReloadEvent, cli_us: u64, cache_hit: bool) -> str {
+    let ok_s = if ev.ok { "true" } else { "false" }
+    let hit_s = if cache_hit { "true" } else { "false" }
+    let emsg = std.json.encode<str>(ev.error_message)
+    "{\"schema_version\":1,\"cmd\":\"reload\",\"target\":\"${target}\",\"ok\":${ok_s},\"generation\":${ev.generation},\"bir_spv_us\":${ev.compile_us},\"pso_swap_us\":${ev.pso_swap_us},\"cli_us\":${cli_us},\"cache_hit\":${hit_s},\"error_message\":${emsg}}"
+}
+
+// ---------------------------------------------------------------------------
+// Stdin line reader + whitespace splitter for `--daemon` agent protocol
+// ---------------------------------------------------------------------------
+
+priv fn read_stdin_line() -> Option<str> needs { std.sys.Stdio } {
+    let line = std.bytes.Bytes.with_capacity(128u64)
+    let tmp = std.bytes.Bytes.with_capacity(4u64)
+    let got_any = false
+    while true {
+        tmp.clear()
+        let n = match try std.sys.Stdio.read_in_max(mut tmp, 1u64) {
+            .Ok(k) => k
+            .Err(std.sys.IoError { .. }) => 0u64
+        }
+        if n == 0u64 {
+            if !got_any { return .None }
+            break
+        }
+        got_any = true
+        let ch = tmp.view_of()[0]
+        if ch == '\n' { break }
+        if ch != '\r' { line.push_byte(ch) }
+    }
+    .Some(std.text.from_utf8_lossy(line.view_of()))
+}
+
+priv fn split_tokens(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b = std.bytes.of_str(line)
+    let i: u64 = 0u64
+    while i < b.len() {
+        while i < b.len() && (b[i] == ' ' || b[i] == '\t') { i += 1u64 }
+        let start = i
+        while i < b.len() && b[i] != ' ' && b[i] != '\t' { i += 1u64 }
+        if i > start {
+            out.push(line[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn print_controls(cartridge_dir: str) needs { std.sys.Stdio } {
+    out_line("----------------------------------------------------------------------")
+    out_line("NEON VORTEX — All-Shader Blood + Vulkan 1.3 Game Cartridge")
+    out_line("  Watched cartridge: ${cartridge_dir}  (edit sim.blood / render.blood live!)")
+    out_line("  Controls         : WASD / Arrows = fly | Mouse = aim")
+    out_line("                     Left-click / Space = fire | Right-click / Shift = Phase Dash")
+    out_line("                     Tab = GPU Autopilot | R = reset | P = PNG snap | Esc = quit")
+    out_line("----------------------------------------------------------------------")
+}
+
+// ---------------------------------------------------------------------------
+// Main Engine Runner (Live Window / Headless Rollout / Persistent Agent Daemon)
+// ---------------------------------------------------------------------------
+
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.read(path) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+priv fn dir_has_cartridge(dir: str) -> bool needs { std.sys.Fs } {
+    file_exists(std.path.join(dir, "workspace.blood"))
+}
+
+priv fn resolve_cartridge_dir(raw: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if dir_has_cartridge(raw) { return raw.clone() }
+    if raw == "cartridges/neon-vortex" {
+        if dir_has_cartridge("apps/shader-game/cartridge") { return "apps/shader-game/cartridge" }
+        if dir_has_cartridge("cartridge") { return "cartridge" }
+        if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
+            let sw = std.path.join(home, "dev/shader-world/cartridges/neon-vortex")
+            if dir_has_cartridge(sw) { return sw }
+            let bl = std.path.join(home, "dev/blood/apps/shader-game/cartridge")
+            if dir_has_cartridge(bl) { return bl }
+        }
+        if std.sys.Env.var("BLOOD_ROOT") is .Some(root) && !root.is_empty() {
+            let cand = std.path.join(root, "apps/shader-game/cartridge")
+            if dir_has_cartridge(cand) { return cand }
+        }
+    }
+    raw.clone()
+}
+
+priv fn resolve_blood_bin(raw: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if file_exists(raw) { return raw.clone() }
+    if raw == "toolchain/blood-release" {
+        if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
+            let sw = std.path.join(home, "dev/shader-world/toolchain/blood-release")
+            if file_exists(sw) { return sw }
+        }
+        if file_exists("/tmp/blood-release") { return "/tmp/blood-release" }
+    }
+    raw.clone()
+}
+
+priv fn resolve_std_store(raw: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if file_exists(std.path.join(raw, "sysroot.k2")) { return raw.clone() }
+    if raw == "toolchain/std-store" {
+        if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
+            let sw = std.path.join(home, "dev/shader-world/toolchain/std-store")
+            if file_exists(std.path.join(sw, "sysroot.k2")) { return sw }
+        }
+        if file_exists("/tmp/blood-release-std-store/sysroot.k2") { return "/tmp/blood-release-std-store" }
+    }
+    raw.clone()
+}
+
+priv fn resolve_live_dir(raw: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if raw != ".live" { return raw.clone() }
+    if dir_has_cartridge("cartridges/neon-vortex") || dir_has_cartridge("apps/shader-game/cartridge") {
+        return ".live"
+    }
+    if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
+        let sw_root = std.path.join(home, "dev/shader-world")
+        if dir_has_cartridge(std.path.join(sw_root, "cartridges/neon-vortex")) {
+            return std.path.join(sw_root, ".live")
+        }
+    }
+    ".live"
+}
+
+priv fn abs_path(p: str) -> str needs { std.sys.Env } {
+    if p.is_empty() || p.starts_with("/") { return p.clone() }
+    if std.sys.Env.var("PWD") is .Some(pwd) && pwd.starts_with("/") {
+        return std.path.join(pwd, p)
+    }
+    p.clone()
+}
+
+priv fn run_game(mut args: CliArgs) -> u8 needs { gpu.Gpu, gpu.vulkan.Control, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    args.cartridge_dir = abs_path(resolve_cartridge_dir(args.cartridge_dir))
+    args.blood_bin = abs_path(resolve_blood_bin(args.blood_bin))
+    args.std_store = abs_path(resolve_std_store(args.std_store))
+    args.live_dir = abs_path(resolve_live_dir(args.live_dir))
+    match sync_cartridge_sources(args) {
+        .Ok(()) => ()
+        .Err(msg) => { std.sys.Stdio.eprintln("shader-game: ${msg} (run from repo root or pass --cartridge <dir>)"); return 1u8 }
+    }
+    match load_cartridge_store(args) {
+        .Ok(()) => ()
+        .Err(msg) => { std.sys.Stdio.eprintln("shader-game: ${msg}"); return 1u8 }
+    }
+
+    let spirv = match spirv_client_spawn(args) {
+        .Ok(c) => move c
+        .Err(msg) => { std.sys.Stdio.eprintln("shader-game: ${msg}"); return 1u8 }
+    }
+    defer spirv_client_close(move spirv)
+
+    let last_init_sig = compute_init_signature(args.live_dir)
+
+    let r_init = match spirv_client_compile(mut spirv, "neon_vortex.cs_init", "cs_init.spv") {
+        .Ok(r) => r
+        .Err((_, msg)) => { std.sys.Stdio.eprintln("shader-game: cs_init compile failed: ${msg}"); return 1u8 }
+    }
+    let r_tick = match spirv_client_compile(mut spirv, "neon_vortex.cs_tick", "cs_tick.spv") {
+        .Ok(r) => r
+        .Err((_, msg)) => { std.sys.Stdio.eprintln("shader-game: cs_tick compile failed: ${msg}"); return 1u8 }
+    }
+    let r_inv = match spirv_client_compile(mut spirv, "neon_vortex.cs_check_invariants", "cs_inv.spv") {
+        .Ok(r) => r
+        .Err((_, msg)) => { std.sys.Stdio.eprintln("shader-game: cs_check_invariants compile failed: ${msg}"); return 1u8 }
+    }
+    let r_vs = match spirv_client_compile(mut spirv, "neon_vortex.vs_screen", "vs_screen.spv") {
+        .Ok(r) => r
+        .Err((_, msg)) => { std.sys.Stdio.eprintln("shader-game: vs_screen compile failed: ${msg}"); return 1u8 }
+    }
+    let r_fs = match spirv_client_compile(mut spirv, "neon_vortex.fs_arena", "fs_arena.spv") {
+        .Ok(r) => r
+        .Err((_, msg)) => { std.sys.Stdio.eprintln("shader-game: fs_arena compile failed: ${msg}"); return 1u8 }
+    }
+
+    let pcache_path = std.path.join(args.live_dir, "vk_pipeline_cache.bin")
+    let arena_worlds = if args.rollout || args.daemon { args.worlds } else { 1u32 }
+    let rc: Result<u8, gpu.Error> = try {
+        let dev_name = gpu.vulkan.Control.device_name()
+        let pcache_loaded = gpu.vulkan.load_pipeline_cache_file(pcache_path)?
+        defer { let _ = (try gpu.vulkan.save_pipeline_cache_file(pcache_path)).ok() }
+
+        let arena = arena_create(arena_worlds)?
+        defer arena_destroy(move arena)
+
+        let hot_init = gpu.vulkan.HotComputePipeline.new(r_init.bytes.view_of(), "main", 72u32)?
+        defer gpu.vulkan.HotComputePipeline.destroy(move hot_init)
+        let hot_tick = gpu.vulkan.HotComputePipeline.new(r_tick.bytes.view_of(), "main", 72u32)?
+        defer gpu.vulkan.HotComputePipeline.destroy(move hot_tick)
+        let hot_inv = gpu.vulkan.HotComputePipeline.new(r_inv.bytes.view_of(), "main", 72u32)?
+        defer gpu.vulkan.HotComputePipeline.destroy(move hot_inv)
+        let hot_render = gpu.vulkan.HotRenderPipeline.new(
+            r_vs.bytes.view_of(), "main",
+            r_fs.bytes.view_of(), "main",
+            gpu.RenderPipelineDesc { color_format: .Rgba8Unorm, push_bytes: 64u32, cull: .None },
+        )?
+        defer gpu.vulkan.HotRenderPipeline.destroy(move hot_render)
+        let _ = (try gpu.vulkan.save_pipeline_cache_file(pcache_path)).ok()
+
+        // -------------------------------------------------------------------
+        // Mode 1: Headless Multi-World Rollout (`--rollout`)
+        // -------------------------------------------------------------------
+        if args.rollout {
+            let rec = run_batched_rollout(hot_init, hot_tick, hot_inv, mut arena, args.worlds, args.ticks, args.seed)?
+            out_line(rollout_to_json(rec))
+
+            if !args.shot_path.is_empty() {
+                let target = gpu.Gpu.create_texture(gpu.TextureDesc {
+                    width: args.width
+                    height: args.height
+                    format: .Rgba8Unorm
+                    usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC)
+                    memory: .DeviceLocal
+                })?
+                defer gpu.Gpu.destroy_texture(move target)
+
+                let wid = if args.render_world < args.worlds { args.render_world } else { 0u32 }
+                let rf = submit_render_world(
+                    hot_render, arena, target, args.width, args.height,
+                    wid, args.ticks.to_f32() * 0.0166667f32, hot_tick.generation().to_u32(),
+                )?
+                gpu.Gpu.wait_fence(rf)?
+                let saved_opt: Option<()> = try gpu.vulkan.save_texture_png(target, args.shot_path)
+                if !(saved_opt is .Some(())) {
+                    std.sys.Stdio.eprintln("shader-game: failed saving ${args.shot_path}")
+                    return 1u8
+                }
+                let pstats = gpu.Gpu.last_pass_stats()
+                out_line("{\"schema_version\":1,\"cmd\":\"shot\",\"world\":${wid},\"path\":${std.json.encode<str>(args.shot_path)},\"width\":${args.width},\"height\":${args.height},\"gpu_us\":${pstats.gpu_ns / 1000u64},\"val_errors\":${gpu.vulkan.Control.validation_errors()}}")
+            }
+
+            if rec.inv_fail_worlds > 0u32 || rec.gpu_faults > 0u32 { return 3u8 }
+            if args.validation && (gpu.vulkan.Control.validation_errors() > 0u64 || gpu.vulkan.Control.validation_warnings() > 0u64) { return 4u8 }
+            return 0u8
+        }
+
+        // -------------------------------------------------------------------
+        // Mode 2: Persistent Agentic JSON-Lines Daemon (`--daemon`)
+        // -------------------------------------------------------------------
+        if args.daemon {
+            let target = gpu.Gpu.create_texture(gpu.TextureDesc {
+                width: args.width
+                height: args.height
+                format: .Rgba8Unorm
+                usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC)
+                memory: .DeviceLocal
+            })?
+            defer gpu.Gpu.destroy_texture(move target)
+
+            out_line("{\"schema_version\":1,\"cmd\":\"ready\",\"device\":${std.json.encode<str>(dev_name)},\"max_worlds\":${arena.max_worlds},\"dev_faults\":${if args.dev_faults { "true" } else { "false" }},\"pcache_loaded\":${if pcache_loaded { "true" } else { "false" }},\"init_bir_us\":${r_init.bir_us},\"tick_bir_us\":${r_tick.bir_us},\"render_bir_us\":${r_fs.bir_us}}")
+
+            let last_ticks = args.ticks
+            while read_stdin_line() is .Some(line) {
+                let toks = split_tokens(line)
+                if toks.len() == 0u64 { continue }
+                let verb = toks[0]
+                if verb == "quit" || verb == "exit" {
+                    out_line("{\"schema_version\":1,\"cmd\":\"quit\",\"ok\":true,\"val_errors\":${gpu.vulkan.Control.validation_errors()}}")
+                    break
+                } else if verb == "reload" {
+                    let which = if toks.len() >= 2u64 { toks[1] } else { "sim" }
+                    let sync_res = sync_cartridge_sources(args)
+                    if sync_res is .Err(smsg) {
+                        out_line("{\"schema_version\":1,\"cmd\":\"reload\",\"target\":${std.json.encode<str>(which)},\"ok\":false,\"error_message\":${std.json.encode<str>(smsg)}}")
+                        continue
+                    }
+                    if which == "sim" {
+                        match spirv_client_compile(mut spirv, "neon_vortex.cs_tick", "cs_tick.spv") {
+                            .Ok(rcp) => {
+                                let ev = hot_tick.try_reload_timed(rcp.bytes.view_of(), rcp.bir_us)
+                                let cur_init_sig = compute_init_signature(args.live_dir)
+                                if cur_init_sig != last_init_sig {
+                                    last_init_sig = cur_init_sig
+                                    match spirv_client_compile(mut spirv, "neon_vortex.cs_init", "cs_init.spv") {
+                                        .Ok(ri) => { let _ = hot_init.try_reload_timed(ri.bytes.view_of(), ri.bir_us) }
+                                        .Err(_) => ()
+                                    }
+                                }
+                                out_line(reload_json("sim", ev, rcp.cli_us, rcp.cache_hit))
+                            }
+                            .Err((err_us, msg)) => {
+                                let ev = hot_tick.record_compile_error(err_us, msg)
+                                out_line(reload_json("sim", ev, err_us, false))
+                            }
+                        }
+                    } else if which == "init" {
+                        match spirv_client_compile(mut spirv, "neon_vortex.cs_init", "cs_init.spv") {
+                            .Ok(rcp) => {
+                                last_init_sig = compute_init_signature(args.live_dir)
+                                let ev = hot_init.try_reload_timed(rcp.bytes.view_of(), rcp.bir_us)
+                                out_line(reload_json("init", ev, rcp.cli_us, rcp.cache_hit))
+                            }
+                            .Err((err_us, msg)) => {
+                                let ev = hot_init.record_compile_error(err_us, msg)
+                                out_line(reload_json("init", ev, err_us, false))
+                            }
+                        }
+                    } else if which == "render" {
+                        match spirv_client_compile(mut spirv, "neon_vortex.fs_arena", "fs_arena.spv") {
+                            .Ok(rcp) => {
+                                let ev = hot_render.try_reload_timed(r_vs.bytes.view_of(), rcp.bytes.view_of(), rcp.bir_us)
+                                out_line(reload_json("render", ev, rcp.cli_us, rcp.cache_hit))
+                            }
+                            .Err((err_us, msg)) => {
+                                let ev = hot_render.record_compile_error(err_us, msg)
+                                out_line(reload_json("render", ev, err_us, false))
+                            }
+                        }
+                    } else if which == "invariants" {
+                        match spirv_client_compile(mut spirv, "neon_vortex.cs_check_invariants", "cs_inv.spv") {
+                            .Ok(rcp) => {
+                                let ev = hot_inv.try_reload_timed(rcp.bytes.view_of(), rcp.bir_us)
+                                out_line(reload_json("invariants", ev, rcp.cli_us, rcp.cache_hit))
+                            }
+                            .Err((err_us, msg)) => {
+                                let ev = hot_inv.record_compile_error(err_us, msg)
+                                out_line(reload_json("invariants", ev, err_us, false))
+                            }
+                        }
+                    } else {
+                        out_line("{\"schema_version\":1,\"cmd\":\"reload\",\"ok\":false,\"error_message\":\"unknown target (expected sim|init|render|invariants)\"}")
+                    }
+                } else if verb == "rollout" {
+                    let w = if toks.len() >= 2u64 { (parse_u64_str(toks[1]) ?? args.worlds.to_u64()).to_u32() } else { args.worlds }
+                    let t = if toks.len() >= 3u64 { (parse_u64_str(toks[2]) ?? args.ticks.to_u64()).to_u32() } else { args.ticks }
+                    let s = if toks.len() >= 4u64 { (parse_u64_str(toks[3]) ?? args.seed.to_u64()).to_u32() } else { args.seed }
+                    last_ticks = t
+                    let rec = run_batched_rollout(hot_init, hot_tick, hot_inv, mut arena, w, t, s)?
+                    out_line(rollout_to_json(rec))
+                } else if verb == "shot" {
+                    let wid = if toks.len() >= 2u64 { (parse_u64_str(toks[1]) ?? 0u64).to_u32() } else { 0u32 }
+                    let path = if toks.len() >= 3u64 { toks[2].clone() } else { "/tmp/neon-vortex-daemon.png" }
+                    let t0 = std.sys.Clock.now()
+                    gpu.vulkan.Control.reset_fault_buffer()?
+                    let rf = submit_render_world(
+                        hot_render, arena, target, args.width, args.height,
+                        if wid < arena.max_worlds { wid } else { 0u32 },
+                        last_ticks.to_f32() * 0.0166667f32,
+                        hot_tick.generation().to_u32(),
+                    )?
+                    gpu.Gpu.wait_fence(rf)?
+                    let pstats = gpu.Gpu.last_pass_stats()
+                    let fhdr = gpu.vulkan.Control.read_fault_buffer()?
+                    let saved_opt: Option<()> = try gpu.vulkan.save_texture_png(target, path)
+                    let saved = saved_opt is .Some(())
+                    let dt_us = (std.sys.Clock.now() - t0) / 1000u64
+                    out_line("{\"schema_version\":1,\"cmd\":\"shot\",\"ok\":${if saved { "true" } else { "false" }},\"world\":${wid},\"path\":${std.json.encode<str>(path)},\"total_us\":${dt_us},\"gpu_us\":${pstats.gpu_ns / 1000u64},\"gpu_faults\":${fhdr.total_faults},\"val_errors\":${gpu.vulkan.Control.validation_errors()}}")
+                } else {
+                    out_line("{\"schema_version\":1,\"cmd\":\"error\",\"error_message\":\"unknown command (use reload|rollout|shot|quit)\"}")
+                }
+            }
+            if args.validation && (gpu.vulkan.Control.validation_errors() > 0u64 || gpu.vulkan.Control.validation_warnings() > 0u64) { return 4u8 }
+            return 0u8
+        }
+
+        // -------------------------------------------------------------------
+        // Mode 3: Interactive Live Native Window + `pkg/watch` Hot-Reload
+        // -------------------------------------------------------------------
+        let wcfg = watch.Config {
+            ignore: [".blood", "*.spv", "*.json"]
+            coalesce_ms: 20u64
+            gitignore: false
+        }
+        let watcher = match try watch.Watch.open(move wcfg) {
+            .Ok(w) => move w
+            .Err(std.sys.IoError { kind, .. }) => {
+                std.sys.Stdio.eprintln("shader-game: watch open failed: ${kind}")
+                return 1u8
+            }
+        }
+        defer watch.Watch.close(move watcher)
+        if watcher.attach(args.cartridge_dir) is .None {
+            std.sys.Stdio.eprintln("shader-game: failed to watch ${args.cartridge_dir}")
+            return 1u8
+        }
+
+        let win = gpu.vulkan.Control.create_window("NEON VORTEX — All-Shader Blood Game", args.width, args.height)?
+        defer gpu.vulkan.Control.destroy_window(move win)
+        let wsi_kind = gpu.vulkan.Control.window_wsi_kind(win)
+
+        // Initialize world 0 on GPU before allocating resizable render target
+        let f_init = submit_init_worlds(hot_init, arena, 1u32, args.seed)?
+        gpu.Gpu.wait_fence(f_init)?
+
+        let cur_w = args.width
+        let cur_h = args.height
+        let target = gpu.Gpu.create_texture(gpu.TextureDesc {
+            width: cur_w
+            height: cur_h
+            format: .Rgba8Unorm
+            usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC)
+            memory: .DeviceLocal
+        })?
+
+        print_controls(args.cartridge_dir)
+        out_line("shader-game: device=${dev_name} wsi=${wsi_kind} sim_bir=${r_tick.bir_us}us render_bir=${r_fs.bir_us}us")
+
+        let batch: Vec<watch.Event> = []
+        let over: Vec<watch.Overflow> = []
+        let sim_time = 0.0f32
+        let autopilot = args.autopilot
+        let last_fence = f_init
+        let t_prev = std.sys.Clock.now()
+        let t_title = t_prev
+        let frames_win: u64 = 0u64
+        let gpu_ns_acc: u64 = 0u64
+        let snap_idx: u32 = 1u32
+        let seed_ctr = args.seed + 1u32
+
+        let loop_res: Result<u8, gpu.Error> = try {
+            while gpu.vulkan.Control.poll_window(win) {
+                let t_now = std.sys.Clock.now()
+                let dt_s = clamp_f32((t_now - t_prev).to_f64().to_f32() * 1.0e-9f32, 0.001f32, 0.033f32)
+                t_prev = t_now
+                sim_time += dt_s
+
+                let inp = gpu.vulkan.Control.window_input(win)
+                if inp.width >= 64u32 && inp.height >= 64u32 && (inp.width != cur_w || inp.height != cur_h) {
+                    cur_w = inp.width
+                    cur_h = inp.height
+                    let fresh = gpu.Gpu.create_texture(gpu.TextureDesc {
+                        width: cur_w
+                        height: cur_h
+                        format: .Rgba8Unorm
+                        usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC)
+                        memory: .DeviceLocal
+                    })?
+                    let old = std.mem.replace(mut target, move fresh)
+                    gpu.Gpu.destroy_texture(move old)
+                }
+
+                if (inp.keys_pressed & gpu.vulkan.WIN_PRESS_TAB) != 0u32 {
+                    autopilot = !autopilot
+                    out_line("shader-game: GPU Autopilot -> ${if autopilot { "ON" } else { "OFF" }}")
+                }
+                if (inp.keys_pressed & gpu.vulkan.WIN_PRESS_R) != 0u32 {
+                    let fr = submit_init_worlds(hot_init, arena, 1u32, seed_ctr)?
+                    seed_ctr += 1u32
+                    gpu.Gpu.wait_fence(fr)?
+                    last_fence = fr
+                    out_line("shader-game: arena reset (seed=${seed_ctr - 1u32})")
+                }
+                if (inp.keys_pressed & gpu.vulkan.WIN_PRESS_H) != 0u32 {
+                    print_controls(args.cartridge_dir)
+                }
+
+                // Poll `pkg/watch` for live edits to `sim.blood` / `render.blood` / `layout.blood`
+                let _ = try { watcher.next_batch(mut batch, 0u64)?; true } catch { std.sys.IoError { .. } => false }
+                let _ = watcher.take_overflow(mut over)
+                let sim_dirty = false
+                let render_dirty = false
+                for ev in batch {
+                    if ev.path.ends_with("sim.blood") { sim_dirty = true }
+                    if ev.path.ends_with("render.blood") { render_dirty = true }
+                    if ev.path.ends_with("layout.blood") { sim_dirty = true; render_dirty = true }
+                }
+                batch.clear()
+                over.clear()
+
+                if sim_dirty || render_dirty {
+                    let _ = sync_cartridge_sources(args)
+                }
+                if sim_dirty {
+                    match spirv_client_compile(mut spirv, "neon_vortex.cs_tick", "cs_tick.spv") {
+                        .Ok(rcp) => {
+                            let ev = hot_tick.try_reload_deferred(rcp.bytes.view_of(), rcp.bir_us, last_fence)
+                            out_line(reload_json("sim", ev, rcp.cli_us, rcp.cache_hit))
+                        }
+                        .Err((err_us, msg)) => {
+                            let ev = hot_tick.record_compile_error(err_us, msg)
+                            out_line(reload_json("sim", ev, err_us, false))
+                        }
+                    }
+                }
+                if render_dirty {
+                    match spirv_client_compile(mut spirv, "neon_vortex.fs_arena", "fs_arena.spv") {
+                        .Ok(rcp) => {
+                            let ev = hot_render.try_reload_deferred(r_vs.bytes.view_of(), rcp.bytes.view_of(), rcp.bir_us, last_fence)
+                            out_line(reload_json("render", ev, rcp.cli_us, rcp.cache_hit))
+                        }
+                        .Err((err_us, msg)) => {
+                            let ev = hot_render.record_compile_error(err_us, msg)
+                            out_line(reload_json("render", ev, err_us, false))
+                        }
+                    }
+                }
+
+                // Reclaim any fence-completed retired PSOs
+                let _ = hot_tick.collect_retired()
+                let _ = hot_render.collect_retired()
+
+                // Translate live window input into GPU `input_bits` + arena-space aim cursor
+                let ibits: u32 = if autopilot { IN_AUTOPILOT } else { 0u32 }
+                if (inp.keys_held & (gpu.vulkan.WIN_KEY_W | gpu.vulkan.WIN_KEY_UP)) != 0u32 { ibits = ibits | IN_UP }
+                if (inp.keys_held & (gpu.vulkan.WIN_KEY_S | gpu.vulkan.WIN_KEY_DOWN)) != 0u32 { ibits = ibits | IN_DOWN }
+                if (inp.keys_held & (gpu.vulkan.WIN_KEY_A | gpu.vulkan.WIN_KEY_LEFT)) != 0u32 { ibits = ibits | IN_LEFT }
+                if (inp.keys_held & (gpu.vulkan.WIN_KEY_D | gpu.vulkan.WIN_KEY_RIGHT)) != 0u32 { ibits = ibits | IN_RIGHT }
+                if ((inp.buttons & gpu.vulkan.WIN_BTN_LEFT) != 0u32) || ((inp.keys_held & gpu.vulkan.WIN_KEY_SPACE) != 0u32) {
+                    ibits = ibits | IN_FIRE
+                }
+                if ((inp.buttons & gpu.vulkan.WIN_BTN_RIGHT) != 0u32) || ((inp.keys_held & gpu.vulkan.WIN_KEY_SHIFT) != 0u32) {
+                    ibits = ibits | IN_DASH
+                }
+
+                let aspect = cur_w.to_f32() / (if cur_h > 0u32 { cur_h.to_f32() } else { 1.0f32 })
+                let cx = ((2.0f32 * inp.mouse_x / (if cur_w > 0u32 { cur_w.to_f32() } else { 1.0f32 })) - 1.0f32) * aspect
+                let cy = 1.0f32 - (2.0f32 * inp.mouse_y / (if cur_h > 0u32 { cur_h.to_f32() } else { 1.0f32 }))
+
+                let f = submit_single_tick_and_render(
+                    hot_tick, hot_render, arena, target,
+                    cur_w, cur_h, dt_s, sim_time, ibits, cx, cy,
+                )?
+                gpu.Gpu.wait_fence(f)?
+                last_fence = f
+                let pstats = gpu.Gpu.last_pass_stats()
+                gpu_ns_acc += pstats.gpu_ns
+                frames_win += 1u64
+
+                if (inp.keys_pressed & gpu.vulkan.WIN_PRESS_P) != 0u32 {
+                    let spath = std.path.join(args.live_dir, "neon-vortex-snap-${snap_idx}.png")
+                    snap_idx += 1u32
+                    let saved_opt: Option<()> = try gpu.vulkan.save_texture_png(target, spath)
+                    if saved_opt is .Some(()) {
+                        out_line("shader-game: saved snapshot -> ${spath}")
+                    } else {
+                        std.sys.Stdio.eprintln("shader-game: failed to save ${spath}")
+                    }
+                }
+
+                gpu.vulkan.Control.present_texture(win, target)?
+
+                let title_dt = t_now - t_title
+                if title_dt >= 500_000_000u64 && frames_win > 0u64 {
+                    let fps = (frames_win * 1_000_000_000u64) / title_dt
+                    let avg_us = (gpu_ns_acc / frames_win) / 1000u64
+                    let hdr: [u8; 32] = [0u8; 32]
+                    let _ = gpu.Gpu.read_buffer(arena.state_u32_buf, 0u64, mut hdr)?
+                    let hp = load_u32_le(hdr, U_HP.to_u64() * 4u64)
+                    let score = load_u32_le(hdr, U_SCORE.to_u64() * 4u64)
+                    let kills = load_u32_le(hdr, U_KILLS.to_u64() * 4u64)
+                    let wave = load_u32_le(hdr, U_WAVE.to_u64() * 4u64)
+                    gpu.vulkan.Control.set_window_title(
+                        win,
+                        "NEON VORTEX | Score ${score} | Wave ${wave} | Kills ${kills} | HP ${hp}/5 | ${fps} fps (${avg_us} us GPU) | sim #${hot_tick.generation()} render #${hot_render.generation()}",
+                    )
+                    t_title = t_now
+                    frames_win = 0u64
+                    gpu_ns_acc = 0u64
+                }
+            }
+            .Ok(0u8)
+        } catch { e => .Err(e) }
+        gpu.Gpu.destroy_texture(move target)
+        match loop_res {
+            .Ok(code) => .Ok(code)
+            .Err(e) => fail e
+        }
+    } catch { e => .Err(e) }
+    match rc {
+        .Ok(code) => code
+        .Err(e) => { std.sys.Stdio.eprintln("shader-game: Vulkan error: ${e}"); 1u8 }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc } {
+        let args = match parse_args() {
+            .Ok(a) => a
+            .Err(msg) => {
+                std.sys.Stdio.eprintln(msg)
+                return 2u8
+            }
+        }
+        let vk_cfg = gpu.vulkan.Config {
+            enable_validation: args.validation
+            prefer_software: args.software
+            enable_fault_buffer: true
+        }
+        let rc: Result<u8, gpu.Error> = try {
+            provide { gpu.vulkan.Sys, gpu.vulkan.Gpu.Vulkan(vk_cfg) } {
+                .Ok(run_game(mut args))
+            }
+        } catch { e => .Err(e) }
+        match rc {
+            .Ok(code) => code
+            .Err(e) => {
+                std.sys.Stdio.eprintln("shader-game: Vulkan init failed: ${e}")
+                1u8
+            }
+        }
+    }
+}

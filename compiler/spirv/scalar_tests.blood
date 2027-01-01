@@ -1,0 +1,97 @@
+namespace compiler.spirv;
+
+/// One invocation, with the operation under test as the final non-void binding.
+priv fn scalar_kernel(scalar: compiler.BirScalar, a: u64, b: u64, move operation: compiler.BirOp) -> compiler.BirModule {
+    let bm = compiler.empty_module()
+    bm.refs = [.Callee { sym: compiler.SymbolHash { a: 1, b: 0, c: 0, d: 0 } }]
+    bm.names = [compiler.BirName { def: 0, name: "sh.scalar" }]
+    bm.types = [.Unit, .Scalar { scalar }]
+    bm.functions = [compiler.BirFunctionEntry {
+        def: 0, function: compiler.BirFunction {
+            def: 0, always_inline: false, budget: .None, overflow: .None,
+            params: [], return_type: 0, slots: [], reg_types: [1, 1, 1, 0],
+            blocks: [compiler.BirBlock {
+                id: 0, label: "entry", loop_origin: .None,
+                insts: [
+                    t_bi(.Const { dst: 0, value: .Scalar { scalar, bits: compiler.canonical_scalar_bits(scalar, a) } }),
+                    t_bi(.Const { dst: 1, value: .Scalar { scalar, bits: compiler.canonical_scalar_bits(scalar, b) } }),
+                    t_bi(move operation),
+                    t_bi(.Const { dst: 3, value: .Unit }),
+                ],
+                term: .Return { value: 3, origin: .None },
+            }],
+            uses_arena: false, fails: .None, wired: [], needs: [], call_caps: [],
+        },
+    }]
+    bm.entry = 0
+    bm
+}
+
+test "spirv: scalar rotations and wrapping shifts preserve bit patterns and mask shift counts" {
+    let cases: Vec<(compiler.BirScalar, compiler.BirBinOp, u64, u64, u64)> = [
+        (.U32, .RotateLeft, 0x8000_0001, 1, 3),
+        (.U32, .RotateRight, 0x1234_5678, 0, 0x1234_5678),
+        (.U32, .RotateLeft, 0x1234_5678, 32, 0x1234_5678),
+        (.U32, .RotateRight, 0x8000_0001, 33, 0xc000_0000),
+        (.I32, .RotateRight, 0x8000_0000, 1, 0x4000_0000),
+        (.U64, .RotateRight, 0x8000_0000_0000_0001u64, 65, 0xc000_0000_0000_0000u64),
+        (.I64, .RotateLeft, 0x8000_0000_0000_0001u64, 1, 3),
+        (.U16, .RotateLeft, 0x8001, 17, 3),
+        (.I16, .RotateRight, 0x8000, 1, 0x4000),
+        (.U8, .RotateRight, 0x81, 9, 0xc0),
+        (.I8, .RotateLeft, 0x81, 0xff, 0xc0),
+        (.U8, .ShlWrap, 0x81, 9, 2),
+        (.I8, .ShrWrap, 0x81, 9, 0xc0),
+        (.U32, .ShlWrap, 1, 32, 1),
+        (.U64, .ShrWrap, 0x8000_0000_0000_0000u64, 65, 0x4000_0000_0000_0000u64),
+    ]
+    for (scalar, op, bits, count, expected) in cases {
+        let bm = scalar_kernel(scalar, bits, count, .Binary { dst: 2, operand_ty: 1, op, lhs: 0, rhs: 1 })
+        let .Ok(spv) = lower_bir_to_spirv_ssa(bm, 0, ShaderCompileOptions {}) else { assert false; return }
+        let wg = trace_workgroup(spv, "main", 0, 0, 0, [], Map.new<u64, Vec<u8>>()) catch {
+            ShaderError { .. } => { assert false; return }
+        }
+        let bindings = wg.epochs[0].invocations[0].bindings
+        assert tv_as_u64(bindings[bindings.len() - 1].value) == compiler.canonical_scalar_bits(scalar, expected)
+
+        // The CPU tracer masks shifts internally. Check the actual operands
+        // too, since an out-of-range shift is undefined in SPIR-V.
+        let values = Map.new<u32, u64>()
+        for binding in bindings { values.insert(binding.id, tv_as_u64(binding.value)) }
+        let width = if compiler.bit_width(scalar) == 64 { 64u64 } else { 32u64 }
+        for inst in spv.funcs[0].blocks[0].insts {
+            match inst.kind {
+                .Shl { rhs, .. } | .ShrLogical { rhs, .. } | .ShrArith { rhs, .. } => {
+                    let .Some(n) = values.lookup(rhs) else { assert false; return }
+                    assert n < width
+                }
+                _ => ()
+            }
+        }
+        let .Ok(compiled) = compile_spirv_module(move spv, false, 1) else { assert false; return }
+        assert_spirv_val("rotation", compiled.spv_bytes)
+    }
+}
+
+test "spirv: unsupported bit operations and range checks are rejected" {
+    let binary = scalar_kernel(.U32, 5, 3, .Binary { dst: 2, operand_ty: 1, op: .CompressBits, lhs: 0, rhs: 1 })
+    let .Err(es) = compile_shader_from_bir(binary, 0, ShaderCompileOptions {}) else { assert false; return }
+    assert es[0].contains("CompressBits")
+    let cast = scalar_kernel(.U32, 5, 0, .Cast { dst: 2, src_ty: 1, dst_ty: 1, kind: .RangeChecked, src: 0 })
+    let .Err(errors) = compile_shader_from_bir(cast, 0, ShaderCompileOptions {}) else { assert false; return }
+    assert errors[0].contains("range")
+}
+
+test "spirv: BIR round ties even agrees with GLSL RoundEven" {
+    let bm = scalar_kernel(.F32, 2.5f32.to_bits().to_u64(), 0, .MathUnary { dst: 2, scalar: .F32, op: .RoundTiesEven, src: 0 })
+    let .Ok(spv) = lower_bir_to_spirv_ssa(bm, 0, ShaderCompileOptions {}) else { assert false; return }
+    let wg = trace_workgroup(spv, "main", 0, 0, 0, [], Map.new<u64, Vec<u8>>()) catch {
+        ShaderError { .. } => { assert false; return }
+    }
+    let bindings = wg.epochs[0].invocations[0].bindings
+    let result = bindings[bindings.len() - 1]
+    assert result.op == "Glsl.RoundEven"
+    assert tv_as_f32(result.value) == 2.0f32
+    let .Ok(compiled) = compile_spirv_module(move spv, false, 1) else { assert false; return }
+    assert_spirv_val("round_even", compiled.spv_bytes)
+}

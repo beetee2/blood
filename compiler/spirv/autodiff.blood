@@ -1,0 +1,986 @@
+/// Forward-mode dual-number automatic differentiation (`@grad` and `@jacobian`) over Shader SSA IR.
+///
+/// Transforms pure scalar/vector Shader SSA functions (`f(f32) -> f32`, `f(vecN) -> f32`,
+/// `f(vecN) -> vecM`) into straight-line FMA/arithmetic SSA functions returning `(value, grad)`
+/// or `(value, jacobian)` with zero finite-difference epsilon tuning or 2x2 quad stair-stepping.
+/// Cleanly rejects side-effecting operations and non-differentiable integer loop state transitions.
+namespace compiler.spirv;
+
+/// Structured diagnostic returned when a function cannot be differentiated by `@grad` / `@jacobian`.
+pub struct AutodiffError {
+    pub message: str
+    pub inst_id: u32
+    pub loc: Option<DebugLoc>
+}
+
+/// Output of `emit_grad_fn` / `emit_jacobian_fn`: the generated function ID and its return struct type index.
+@derive(Copy)
+pub struct AutodiffResult {
+    pub func_id: u32
+    pub ret_struct_ty: u32
+}
+
+priv fn ad_err(message: str, inst_id: u32, loc: Option<DebugLoc>) -> AutodiffError {
+    AutodiffError { message: message.clone(), inst_id, loc: loc.clone() }
+}
+
+priv fn ad_p(primal_map: Map<u32, u32>, sid: u32) -> u32 { primal_map.lookup(sid) ?? sid }
+priv fn ad_m1(id_map: Map<u32, u32>, id: u32) -> u32 { id_map.lookup(id) ?? id }
+priv fn ad_mv(id_map: Map<u32, u32>, xs: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(xs.len())
+    for x in xs { out.push(id_map.lookup(x) ?? x) }
+    out
+}
+
+/// Verify `func` is pure and differentiable: rejects side effects (stores to non-Function memory,
+/// image writes, atomics) and non-differentiable integer loop state transitions (`Phi` of integer
+/// type in loops or integer/bitcast conversion of active floating values).
+priv fn validate_differentiable(m: Module, func: Func) -> Result<(), AutodiffError> {
+    let fn_ptrs = Set.new<u32>()
+    for blk in func.blocks {
+        for inst in blk.insts {
+            if inst.kind is InstKind.Variable { storage: StorageClass.Function } {
+                let _ = fn_ptrs.insert(inst.id)
+            } else if inst.kind is InstKind.AccessChain { base, .. } && fn_ptrs.contains(base) {
+                let _ = fn_ptrs.insert(inst.id)
+            }
+        }
+    }
+    let loop_blocks = Set.new<u32>()
+    for blk in func.blocks {
+        if blk.term is Term.LoopMergeBranch { .. } || blk.term is Term.LoopMergeCond { .. } {
+            let _ = loop_blocks.insert(blk.id)
+        }
+    }
+    for blk in func.blocks {
+        let in_loop_header = loop_blocks.contains(blk.id)
+        for inst in blk.insts {
+            match inst.kind {
+                InstKind.Store { ptr, .. } => {
+                    if !fn_ptrs.contains(ptr) {
+                        return Result.Err(ad_err("@grad/@jacobian cannot differentiate side-effecting memory Store outside local Function variables", inst.id, inst.loc))
+                    }
+                }
+                InstKind.ImageWrite { .. } => {
+                    return Result.Err(ad_err("@grad/@jacobian cannot differentiate side-effecting ImageWrite", inst.id, inst.loc))
+                }
+                InstKind.AtomicIAdd { .. } | InstKind.AtomicUMin { .. }
+                | InstKind.AtomicUMax { .. } | InstKind.AtomicExchange { .. }
+                | InstKind.AtomicCompareExchange { .. } | InstKind.AtomicAnd { .. }
+                | InstKind.AtomicOr { .. } | InstKind.AtomicStore { .. } => {
+                    return Result.Err(ad_err("@grad/@jacobian cannot differentiate side-effecting atomic operation", inst.id, inst.loc))
+                }
+                InstKind.ControlBarrier { .. } => {
+                    return Result.Err(ad_err("@grad/@jacobian cannot differentiate workgroup ControlBarrier", inst.id, inst.loc))
+                }
+                InstKind.DPdx { .. } | InstKind.DPdy { .. } | InstKind.Fwidth { .. } => {
+                    return Result.Err(ad_err("@grad/@jacobian cannot differentiate screen-space quad derivative", inst.id, inst.loc))
+                }
+                InstKind.GroupNonUniformFAdd { .. } | InstKind.GroupNonUniformIAdd { .. }
+                | InstKind.GroupNonUniformElect => {
+                    return Result.Err(ad_err("@grad/@jacobian cannot differentiate subgroup collective operation", inst.id, inst.loc))
+                }
+                InstKind.SetMeshOutputsEXT { .. } | InstKind.RayQueryInitialize { .. }
+                | InstKind.RayQueryTerminate { .. } | InstKind.RayQueryProceed { .. }
+                | InstKind.RayQueryGetIntersectionType { .. } | InstKind.RayQueryGetIntersectionT { .. }
+                | InstKind.RayQueryGetIntersectionInstanceId { .. } | InstKind.RayQueryGetIntersectionPrimitiveIndex { .. }
+                | InstKind.RayQueryGetIntersectionBarycentrics { .. } => {
+                    return Result.Err(ad_err("@grad/@jacobian cannot differentiate mesh/ray-query extension operation", inst.id, inst.loc))
+                }
+                InstKind.Phi { .. } => {
+                    if in_loop_header && inst.ty.to_u64() < m.types.len() {
+                        match m.types[inst.ty.to_u64()] {
+                            Type.I32 | Type.U32 | Type.I64 | Type.U64 | Type.Bool => {
+                                return Result.Err(ad_err("@grad/@jacobian rejected non-differentiable integer/bool loop state Phi (loop-carried integer state transition)", inst.id, inst.loc))
+                            }
+                            _ => ()
+                        }
+                    }
+                }
+                InstKind.ConvertFToS { .. } | InstKind.ConvertFToU { .. } | InstKind.Bitcast { .. } => {
+                    return Result.Err(ad_err("@grad/@jacobian rejected non-differentiable float-to-integer or bitcast conversion on active expression", inst.id, inst.loc))
+                }
+                _ => ()
+            }
+        }
+    }
+    Result.Ok(())
+}
+
+/// Helper to emit a constant f32 / zero of a scalar or float vector type into `insts`.
+priv fn ad_emit_f32(mut m: Module, mut insts: Vec<Inst>, f32_ty: u32, v: f32) -> u32 {
+    let id = m.fresh_id()
+    insts.push(Inst { id, ty: f32_ty, kind: InstKind.ConstF32 { bits: v.to_bits() } })
+    id
+}
+
+priv fn ad_emit_zero(mut m: Module, mut insts: Vec<Inst>, ty: u32) -> u32 {
+    let f32_ty = m.ty_f32()
+    if ty.to_u64() < m.types.len() {
+        match m.types[ty.to_u64()] {
+            Type.F32 => return ad_emit_f32(mut m, mut insts, f32_ty, 0.0f32)
+            Type.Vec { elem, lanes } => {
+                let z = ad_emit_f32(mut m, mut insts, elem, 0.0f32)
+                let elems: Vec<u32> = Vec.filled(lanes.to_u64(), z)
+                let id = m.fresh_id()
+                insts.push(Inst { id, ty, kind: InstKind.CompositeConstruct { elems } })
+                return id
+            }
+            Type.Array { elem, len, .. } => {
+                let z = ad_emit_zero(mut m, mut insts, elem)
+                let elems: Vec<u32> = Vec.filled(len.to_u64(), z)
+                let id = m.fresh_id()
+                insts.push(Inst { id, ty, kind: InstKind.CompositeConstruct { elems } })
+                return id
+            }
+            _ => ()
+        }
+    }
+    ad_emit_f32(mut m, mut insts, f32_ty, 0.0f32)
+}
+
+priv fn ad_emit_inst(mut m: Module, mut insts: Vec<Inst>, ty: u32, move kind: InstKind) -> u32 {
+    let id = m.fresh_id()
+    insts.push(Inst { id, ty, kind })
+    id
+}
+
+/// Emit a basis vector `e_lane` (or scalar `1.0` when `ty == F32`) for seeding forward-mode pass `lane`.
+priv fn ad_emit_basis(mut m: Module, mut insts: Vec<Inst>, ty: u32, lane: u32) -> u32 {
+    let f32_ty = m.ty_f32()
+    if ty.to_u64() < m.types.len() {
+        match m.types[ty.to_u64()] {
+            Type.F32 => return ad_emit_f32(mut m, mut insts, f32_ty, 1.0f32)
+            Type.Vec { elem, lanes } => {
+                let z = ad_emit_f32(mut m, mut insts, elem, 0.0f32)
+                let one = ad_emit_f32(mut m, mut insts, elem, 1.0f32)
+                let elems: Vec<u32> = Vec.with_capacity(lanes.to_u64())
+                for k in 0u32..lanes { elems.push(if k == lane { one } else { z }) }
+                return ad_emit_inst(mut m, mut insts, ty, InstKind.CompositeConstruct { elems })
+            }
+            Type.Array { elem, len, .. } => {
+                let z = ad_emit_f32(mut m, mut insts, elem, 0.0f32)
+                let one = ad_emit_f32(mut m, mut insts, elem, 1.0f32)
+                let elems: Vec<u32> = Vec.with_capacity(len.to_u64())
+                for k in 0u32..len { elems.push(if k == lane { one } else { z }) }
+                return ad_emit_inst(mut m, mut insts, ty, InstKind.CompositeConstruct { elems })
+            }
+            _ => ()
+        }
+    }
+    ad_emit_f32(mut m, mut insts, f32_ty, 1.0f32)
+}
+
+/// Emit constant `val` as `f32`, splatted to `target_ty` if `target_ty` is a float vector.
+priv fn ad_emit_splat(mut m: Module, mut insts: Vec<Inst>, target_ty: u32, f32_ty: u32, val: f32) -> u32 {
+    let s = ad_emit_f32(mut m, mut insts, f32_ty, val)
+    if target_ty.to_u64() < m.types.len() && m.types[target_ty.to_u64()] is Type.Vec { lanes, .. } {
+        let elems: Vec<u32> = Vec.filled(lanes.to_u64(), s)
+        return ad_emit_inst(mut m, mut insts, target_ty, InstKind.CompositeConstruct { elems })
+    }
+    s
+}
+
+/// Emit one forward-mode tangent pass for `src_func` (which must be single-block or structured straight-line)
+/// given `primal_map` (src SSA ID -> primal ID in new fn) and `seed_tangent` for param 0.
+/// Returns the tangent SSA ID corresponding to the returned value!
+priv fn emit_tangent_pass(
+    mut m: Module,
+    src_func: Func,
+    primal_map: Map<u32, u32>,
+    seed_param_id: u32,
+    seed_tangent: u32,
+    mut insts: Vec<Inst>,
+) -> Result<u32, AutodiffError> {
+    let f32_ty = m.ty_f32()
+    let bool_ty = m.ty_bool()
+    let tang = Map.new<u32, u32>()
+    let is_zero = Set.new<u32>()
+    let ty_of_src = Map.new<u32, u32>()
+    for (pid, pty) in src_func.params {
+        ty_of_src.insert(pid, pty)
+        if pid == seed_param_id {
+            tang.insert(pid, seed_tangent)
+        } else {
+            let z = ad_emit_zero(mut m, mut insts, pty)
+            tang.insert(pid, z)
+            let _ = is_zero.insert(pid)
+        }
+    }
+    for blk in src_func.blocks {
+        for inst in blk.insts {
+            if inst.id != 0u32 { ty_of_src.insert(inst.id, inst.ty) }
+        }
+    }
+
+    let ret_tangent: u32 = 0u32
+
+    for blk in src_func.blocks {
+        for inst in blk.insts {
+            if inst.id == 0u32 { continue }
+            let ty = inst.ty
+            let p_res = ad_p(primal_map, inst.id)
+            match inst.kind {
+                InstKind.ConstBool { .. } | InstKind.ConstI32 { .. } | InstKind.ConstU32 { .. }
+                | InstKind.ConstI64 { .. } | InstKind.ConstU64 { .. } | InstKind.ConstF16 { .. }
+                | InstKind.ConstF32 { .. } | InstKind.ConstComposite { .. } => {
+                    let z = ad_emit_zero(mut m, mut insts, ty)
+                    tang.insert(inst.id, z)
+                    let _ = is_zero.insert(inst.id)
+                }
+                InstKind.CopyObject { src, .. } => {
+                    let dt = tang.lookup(src) ?? ad_emit_zero(mut m, mut insts, ty)
+                    tang.insert(inst.id, dt)
+                    if is_zero.contains(src) { let _ = is_zero.insert(inst.id) }
+                }
+                InstKind.FNeg { src } => {
+                    if is_zero.contains(src) {
+                        tang.insert(inst.id, ad_emit_zero(mut m, mut insts, ty))
+                        let _ = is_zero.insert(inst.id)
+                    } else {
+                        let ds = tang.lookup(src) ?? ad_emit_zero(mut m, mut insts, ty)
+                        tang.insert(inst.id, ad_emit_inst(mut m, mut insts, ty, InstKind.FNeg { src: ds }))
+                    }
+                }
+                InstKind.FAdd { lhs, rhs } => {
+                    let dl = tang.lookup(lhs) ?? ad_emit_zero(mut m, mut insts, ty)
+                    let dr = tang.lookup(rhs) ?? ad_emit_zero(mut m, mut insts, ty)
+                    if is_zero.contains(lhs) && is_zero.contains(rhs) {
+                        tang.insert(inst.id, ad_emit_zero(mut m, mut insts, ty)); let _ = is_zero.insert(inst.id)
+                    } else if is_zero.contains(lhs) {
+                        tang.insert(inst.id, dr)
+                    } else if is_zero.contains(rhs) {
+                        tang.insert(inst.id, dl)
+                    } else {
+                        tang.insert(inst.id, ad_emit_inst(mut m, mut insts, ty, InstKind.FAdd { lhs: dl, rhs: dr }))
+                    }
+                }
+                InstKind.FSub { lhs, rhs } => {
+                    let dl = tang.lookup(lhs) ?? ad_emit_zero(mut m, mut insts, ty)
+                    let dr = tang.lookup(rhs) ?? ad_emit_zero(mut m, mut insts, ty)
+                    if is_zero.contains(lhs) && is_zero.contains(rhs) {
+                        tang.insert(inst.id, ad_emit_zero(mut m, mut insts, ty)); let _ = is_zero.insert(inst.id)
+                    } else if is_zero.contains(rhs) {
+                        tang.insert(inst.id, dl)
+                    } else if is_zero.contains(lhs) {
+                        tang.insert(inst.id, ad_emit_inst(mut m, mut insts, ty, InstKind.FNeg { src: dr }))
+                    } else {
+                        tang.insert(inst.id, ad_emit_inst(mut m, mut insts, ty, InstKind.FSub { lhs: dl, rhs: dr }))
+                    }
+                }
+                InstKind.FMul { lhs, rhs } => {
+                    let pl = ad_p(primal_map, lhs); let pr = ad_p(primal_map, rhs)
+                    let dl = tang.lookup(lhs) ?? ad_emit_zero(mut m, mut insts, ty)
+                    let dr = tang.lookup(rhs) ?? ad_emit_zero(mut m, mut insts, ty)
+                    if is_zero.contains(lhs) && is_zero.contains(rhs) {
+                        tang.insert(inst.id, ad_emit_zero(mut m, mut insts, ty)); let _ = is_zero.insert(inst.id)
+                    } else if is_zero.contains(lhs) {
+                        tang.insert(inst.id, ad_emit_inst(mut m, mut insts, ty, InstKind.FMul { lhs: pl, rhs: dr }))
+                    } else if is_zero.contains(rhs) {
+                        tang.insert(inst.id, ad_emit_inst(mut m, mut insts, ty, InstKind.FMul { lhs: dl, rhs: pr }))
+                    } else {
+                        // FMA(dl, pr, pl * dr)
+                        let t2 = ad_emit_inst(mut m, mut insts, ty, InstKind.FMul { lhs: pl, rhs: dr })
+                        let fma = ad_emit_inst(mut m, mut insts, ty, InstKind.GlslExt { op: GlslOp.Fma, args: [dl, pr, t2] })
+                        tang.insert(inst.id, fma)
+                    }
+                }
+                InstKind.FDiv { lhs, rhs } => {
+                    let pl = ad_p(primal_map, lhs); let pr = ad_p(primal_map, rhs)
+                    let dl = tang.lookup(lhs) ?? ad_emit_zero(mut m, mut insts, ty)
+                    let dr = tang.lookup(rhs) ?? ad_emit_zero(mut m, mut insts, ty)
+                    if is_zero.contains(lhs) && is_zero.contains(rhs) {
+                        tang.insert(inst.id, ad_emit_zero(mut m, mut insts, ty)); let _ = is_zero.insert(inst.id)
+                    } else if is_zero.contains(rhs) {
+                        tang.insert(inst.id, ad_emit_inst(mut m, mut insts, ty, InstKind.FDiv { lhs: dl, rhs: pr }))
+                    } else {
+                        let num1 = ad_emit_inst(mut m, mut insts, ty, InstKind.FMul { lhs: dl, rhs: pr })
+                        let num2 = ad_emit_inst(mut m, mut insts, ty, InstKind.FMul { lhs: pl, rhs: dr })
+                        let num = ad_emit_inst(mut m, mut insts, ty, InstKind.FSub { lhs: num1, rhs: num2 })
+                        let den = ad_emit_inst(mut m, mut insts, ty, InstKind.FMul { lhs: pr, rhs: pr })
+                        tang.insert(inst.id, ad_emit_inst(mut m, mut insts, ty, InstKind.FDiv { lhs: num, rhs: den }))
+                    }
+                }
+                InstKind.VectorTimesScalar { vec, scalar } => {
+                    let pv = ad_p(primal_map, vec); let ps = ad_p(primal_map, scalar)
+                    let dv = tang.lookup(vec) ?? ad_emit_zero(mut m, mut insts, ty)
+                    let ds = tang.lookup(scalar) ?? ad_emit_zero(mut m, mut insts, f32_ty)
+                    if is_zero.contains(vec) && is_zero.contains(scalar) {
+                        tang.insert(inst.id, ad_emit_zero(mut m, mut insts, ty)); let _ = is_zero.insert(inst.id)
+                    } else if is_zero.contains(scalar) {
+                        tang.insert(inst.id, ad_emit_inst(mut m, mut insts, ty, InstKind.VectorTimesScalar { vec: dv, scalar: ps }))
+                    } else if is_zero.contains(vec) {
+                        tang.insert(inst.id, ad_emit_inst(mut m, mut insts, ty, InstKind.VectorTimesScalar { vec: pv, scalar: ds }))
+                    } else {
+                        let t1 = ad_emit_inst(mut m, mut insts, ty, InstKind.VectorTimesScalar { vec: dv, scalar: ps })
+                        let t2 = ad_emit_inst(mut m, mut insts, ty, InstKind.VectorTimesScalar { vec: pv, scalar: ds })
+                        tang.insert(inst.id, ad_emit_inst(mut m, mut insts, ty, InstKind.FAdd { lhs: t1, rhs: t2 }))
+                    }
+                }
+                InstKind.Dot { lhs, rhs } => {
+                    let pl = ad_p(primal_map, lhs); let pr = ad_p(primal_map, rhs)
+                    let lty = ty_of_src.lookup(lhs) ?? ty
+                    let dl = tang.lookup(lhs) ?? ad_emit_zero(mut m, mut insts, lty)
+                    let dr = tang.lookup(rhs) ?? ad_emit_zero(mut m, mut insts, lty)
+                    if is_zero.contains(lhs) && is_zero.contains(rhs) {
+                        tang.insert(inst.id, ad_emit_zero(mut m, mut insts, ty)); let _ = is_zero.insert(inst.id)
+                    } else if is_zero.contains(rhs) {
+                        tang.insert(inst.id, ad_emit_inst(mut m, mut insts, ty, InstKind.Dot { lhs: dl, rhs: pr }))
+                    } else if is_zero.contains(lhs) {
+                        tang.insert(inst.id, ad_emit_inst(mut m, mut insts, ty, InstKind.Dot { lhs: pl, rhs: dr }))
+                    } else {
+                        let t1 = ad_emit_inst(mut m, mut insts, ty, InstKind.Dot { lhs: dl, rhs: pr })
+                        let t2 = ad_emit_inst(mut m, mut insts, ty, InstKind.Dot { lhs: pl, rhs: dr })
+                        tang.insert(inst.id, ad_emit_inst(mut m, mut insts, ty, InstKind.FAdd { lhs: t1, rhs: t2 }))
+                    }
+                }
+                InstKind.CompositeConstruct { elems } => {
+                    let all_z = true
+                    let d_elems: Vec<u32> = Vec.with_capacity(elems.len())
+                    for e in elems {
+                        if !is_zero.contains(e) { all_z = false }
+                        let ety = ty_of_src.lookup(e) ?? f32_ty
+                        d_elems.push(tang.lookup(e) ?? ad_emit_zero(mut m, mut insts, ety))
+                    }
+                    if all_z {
+                        tang.insert(inst.id, ad_emit_zero(mut m, mut insts, ty)); let _ = is_zero.insert(inst.id)
+                    } else {
+                        tang.insert(inst.id, ad_emit_inst(mut m, mut insts, ty, InstKind.CompositeConstruct { elems: d_elems }))
+                    }
+                }
+                InstKind.CompositeExtract { composite, index } => {
+                    if is_zero.contains(composite) {
+                        tang.insert(inst.id, ad_emit_zero(mut m, mut insts, ty)); let _ = is_zero.insert(inst.id)
+                    } else {
+                        let dc = tang.lookup(composite) ?? ad_emit_zero(mut m, mut insts, ty_of_src.lookup(composite) ?? ty)
+                        tang.insert(inst.id, ad_emit_inst(mut m, mut insts, ty, InstKind.CompositeExtract { composite: dc, index }))
+                    }
+                }
+                InstKind.CompositeInsert { elem, composite, index } => {
+                    let de = tang.lookup(elem) ?? ad_emit_zero(mut m, mut insts, ty_of_src.lookup(elem) ?? f32_ty)
+                    let dc = tang.lookup(composite) ?? ad_emit_zero(mut m, mut insts, ty)
+                    tang.insert(inst.id, ad_emit_inst(mut m, mut insts, ty, InstKind.CompositeInsert { elem: de, composite: dc, index }))
+                }
+                InstKind.VectorShuffle { v1, v2, components } => {
+                    let d1 = tang.lookup(v1) ?? ad_emit_zero(mut m, mut insts, ty_of_src.lookup(v1) ?? ty)
+                    let d2 = tang.lookup(v2) ?? ad_emit_zero(mut m, mut insts, ty_of_src.lookup(v2) ?? ty)
+                    tang.insert(inst.id, ad_emit_inst(mut m, mut insts, ty, InstKind.VectorShuffle { v1: d1, v2: d2, components: components.clone() }))
+                }
+                InstKind.Select { cond, true_val, false_val } => {
+                    let pc = ad_p(primal_map, cond)
+                    let dt = tang.lookup(true_val) ?? ad_emit_zero(mut m, mut insts, ty)
+                    let df = tang.lookup(false_val) ?? ad_emit_zero(mut m, mut insts, ty)
+                    tang.insert(inst.id, ad_emit_inst(mut m, mut insts, ty, InstKind.Select { cond: pc, true_val: dt, false_val: df }))
+                }
+                InstKind.GlslExt { op, args } => {
+                    match op {
+                        GlslOp.Sqrt => {
+                            let x = args[0]
+                            if is_zero.contains(x) {
+                                tang.insert(inst.id, ad_emit_zero(mut m, mut insts, ty)); let _ = is_zero.insert(inst.id)
+                            } else {
+                                let dx = tang.lookup(x) ?? ad_emit_zero(mut m, mut insts, ty)
+                                let half = ad_emit_splat(mut m, mut insts, ty, f32_ty, 0.5f32)
+                                let num = ad_emit_inst(mut m, mut insts, ty, InstKind.FMul { lhs: half, rhs: dx })
+                                tang.insert(inst.id, ad_emit_inst(mut m, mut insts, ty, InstKind.FDiv { lhs: num, rhs: p_res }))
+                            }
+                        }
+                        GlslOp.InverseSqrt => {
+                            let x = args[0]
+                            if is_zero.contains(x) {
+                                tang.insert(inst.id, ad_emit_zero(mut m, mut insts, ty)); let _ = is_zero.insert(inst.id)
+                            } else {
+                                let dx = tang.lookup(x) ?? ad_emit_zero(mut m, mut insts, ty)
+                                let neg_half = ad_emit_splat(mut m, mut insts, ty, f32_ty, -0.5f32)
+                                let sq = ad_emit_inst(mut m, mut insts, ty, InstKind.FMul { lhs: p_res, rhs: p_res })
+                                let cube = ad_emit_inst(mut m, mut insts, ty, InstKind.FMul { lhs: sq, rhs: p_res })
+                                let s = ad_emit_inst(mut m, mut insts, ty, InstKind.FMul { lhs: neg_half, rhs: cube })
+                                tang.insert(inst.id, ad_emit_inst(mut m, mut insts, ty, InstKind.FMul { lhs: s, rhs: dx }))
+                            }
+                        }
+                        GlslOp.Sin => {
+                            let x = args[0]
+                            let dx = tang.lookup(x) ?? ad_emit_zero(mut m, mut insts, ty)
+                            let c = ad_emit_inst(mut m, mut insts, ty, InstKind.GlslExt { op: GlslOp.Cos, args: [ad_p(primal_map, x)] })
+                            tang.insert(inst.id, ad_emit_inst(mut m, mut insts, ty, InstKind.FMul { lhs: dx, rhs: c }))
+                        }
+                        GlslOp.Cos => {
+                            let x = args[0]
+                            let dx = tang.lookup(x) ?? ad_emit_zero(mut m, mut insts, ty)
+                            let s = ad_emit_inst(mut m, mut insts, ty, InstKind.GlslExt { op: GlslOp.Sin, args: [ad_p(primal_map, x)] })
+                            let ns = ad_emit_inst(mut m, mut insts, ty, InstKind.FNeg { src: s })
+                            tang.insert(inst.id, ad_emit_inst(mut m, mut insts, ty, InstKind.FMul { lhs: dx, rhs: ns }))
+                        }
+                        GlslOp.Tan => {
+                            let x = args[0]
+                            let dx = tang.lookup(x) ?? ad_emit_zero(mut m, mut insts, ty)
+                            let c = ad_emit_inst(mut m, mut insts, ty, InstKind.GlslExt { op: GlslOp.Cos, args: [ad_p(primal_map, x)] })
+                            let c2 = ad_emit_inst(mut m, mut insts, ty, InstKind.FMul { lhs: c, rhs: c })
+                            tang.insert(inst.id, ad_emit_inst(mut m, mut insts, ty, InstKind.FDiv { lhs: dx, rhs: c2 }))
+                        }
+                        GlslOp.Exp => {
+                            let x = args[0]
+                            let dx = tang.lookup(x) ?? ad_emit_zero(mut m, mut insts, ty)
+                            tang.insert(inst.id, ad_emit_inst(mut m, mut insts, ty, InstKind.FMul { lhs: dx, rhs: p_res }))
+                        }
+                        GlslOp.Exp2 => {
+                            let x = args[0]
+                            let dx = tang.lookup(x) ?? ad_emit_zero(mut m, mut insts, ty)
+                            let ln2 = ad_emit_splat(mut m, mut insts, ty, f32_ty, 0.69314718f32)
+                            let s = ad_emit_inst(mut m, mut insts, ty, InstKind.FMul { lhs: ln2, rhs: p_res })
+                            tang.insert(inst.id, ad_emit_inst(mut m, mut insts, ty, InstKind.FMul { lhs: dx, rhs: s }))
+                        }
+                        GlslOp.Log => {
+                            let x = args[0]
+                            let dx = tang.lookup(x) ?? ad_emit_zero(mut m, mut insts, ty)
+                            tang.insert(inst.id, ad_emit_inst(mut m, mut insts, ty, InstKind.FDiv { lhs: dx, rhs: ad_p(primal_map, x) }))
+                        }
+                        GlslOp.Log2 => {
+                            let x = args[0]
+                            let dx = tang.lookup(x) ?? ad_emit_zero(mut m, mut insts, ty)
+                            let ln2 = ad_emit_splat(mut m, mut insts, ty, f32_ty, 0.69314718f32)
+                            let den = ad_emit_inst(mut m, mut insts, ty, InstKind.FMul { lhs: ad_p(primal_map, x), rhs: ln2 })
+                            tang.insert(inst.id, ad_emit_inst(mut m, mut insts, ty, InstKind.FDiv { lhs: dx, rhs: den }))
+                        }
+                        GlslOp.Cross => {
+                            let a = args[0]; let b = args[1]
+                            let pa = ad_p(primal_map, a); let pb = ad_p(primal_map, b)
+                            let da = tang.lookup(a) ?? ad_emit_zero(mut m, mut insts, ty)
+                            let db = tang.lookup(b) ?? ad_emit_zero(mut m, mut insts, ty)
+                            let c1 = ad_emit_inst(mut m, mut insts, ty, InstKind.GlslExt { op: GlslOp.Cross, args: [da, pb] })
+                            let c2 = ad_emit_inst(mut m, mut insts, ty, InstKind.GlslExt { op: GlslOp.Cross, args: [pa, db] })
+                            tang.insert(inst.id, ad_emit_inst(mut m, mut insts, ty, InstKind.FAdd { lhs: c1, rhs: c2 }))
+                        }
+                        GlslOp.Pow => {
+                            let x = args[0]; let y = args[1]
+                            let px = ad_p(primal_map, x); let py = ad_p(primal_map, y)
+                            let dx = tang.lookup(x) ?? ad_emit_zero(mut m, mut insts, ty)
+                            let dy = tang.lookup(y) ?? ad_emit_zero(mut m, mut insts, ty)
+                            let one = ad_emit_splat(mut m, mut insts, ty, f32_ty, 1.0f32)
+                            let ym1 = ad_emit_inst(mut m, mut insts, ty, InstKind.FSub { lhs: py, rhs: one })
+                            let p_ym1 = ad_emit_inst(mut m, mut insts, ty, InstKind.GlslExt { op: GlslOp.Pow, args: [px, ym1] })
+                            let y_p = ad_emit_inst(mut m, mut insts, ty, InstKind.FMul { lhs: py, rhs: p_ym1 })
+                            let term1 = ad_emit_inst(mut m, mut insts, ty, InstKind.FMul { lhs: y_p, rhs: dx })
+                            if is_zero.contains(y) {
+                                tang.insert(inst.id, term1)
+                            } else {
+                                let lx = ad_emit_inst(mut m, mut insts, ty, InstKind.GlslExt { op: GlslOp.Log, args: [px] })
+                                let p_lx = ad_emit_inst(mut m, mut insts, ty, InstKind.FMul { lhs: p_res, rhs: lx })
+                                let sum = ad_emit_inst(mut m, mut insts, ty, InstKind.GlslExt { op: GlslOp.Fma, args: [p_lx, dy, term1] })
+                                tang.insert(inst.id, sum)
+                            }
+                        }
+                        GlslOp.FAbs => {
+                            let x = args[0]
+                            let dx = tang.lookup(x) ?? ad_emit_zero(mut m, mut insts, ty)
+                            let sg = ad_emit_inst(mut m, mut insts, ty, InstKind.GlslExt { op: GlslOp.FSign, args: [ad_p(primal_map, x)] })
+                            tang.insert(inst.id, ad_emit_inst(mut m, mut insts, ty, InstKind.FMul { lhs: dx, rhs: sg }))
+                        }
+                        GlslOp.FMin => {
+                            let a = args[0]; let b = args[1]
+                            let da = tang.lookup(a) ?? ad_emit_zero(mut m, mut insts, ty)
+                            let db = tang.lookup(b) ?? ad_emit_zero(mut m, mut insts, ty)
+                            let cmp_ty = if ty.to_u64() < m.types.len() && m.types[ty.to_u64()] is Type.Vec { lanes, .. } { m.ty_vec(bool_ty, lanes) } else { bool_ty }
+                            let cond = ad_emit_inst(mut m, mut insts, cmp_ty, InstKind.FOrdLessThanEqual { lhs: ad_p(primal_map, a), rhs: ad_p(primal_map, b) })
+                            tang.insert(inst.id, ad_emit_inst(mut m, mut insts, ty, InstKind.Select { cond, true_val: da, false_val: db }))
+                        }
+                        GlslOp.FMax => {
+                            let a = args[0]; let b = args[1]
+                            let da = tang.lookup(a) ?? ad_emit_zero(mut m, mut insts, ty)
+                            let db = tang.lookup(b) ?? ad_emit_zero(mut m, mut insts, ty)
+                            let cmp_ty = if ty.to_u64() < m.types.len() && m.types[ty.to_u64()] is Type.Vec { lanes, .. } { m.ty_vec(bool_ty, lanes) } else { bool_ty }
+                            let cond = ad_emit_inst(mut m, mut insts, cmp_ty, InstKind.FOrdGreaterThanEqual { lhs: ad_p(primal_map, a), rhs: ad_p(primal_map, b) })
+                            tang.insert(inst.id, ad_emit_inst(mut m, mut insts, ty, InstKind.Select { cond, true_val: da, false_val: db }))
+                        }
+                        GlslOp.Clamp => {
+                            let x = args[0]; let lo = args[1]; let hi = args[2]
+                            let dx = tang.lookup(x) ?? ad_emit_zero(mut m, mut insts, ty)
+                            let dlo = tang.lookup(lo) ?? ad_emit_zero(mut m, mut insts, ty)
+                            let dhi = tang.lookup(hi) ?? ad_emit_zero(mut m, mut insts, ty)
+                            let cmp_ty = if ty.to_u64() < m.types.len() && m.types[ty.to_u64()] is Type.Vec { lanes, .. } { m.ty_vec(bool_ty, lanes) } else { bool_ty }
+                            let c_hi = ad_emit_inst(mut m, mut insts, cmp_ty, InstKind.FOrdGreaterThan { lhs: ad_p(primal_map, x), rhs: ad_p(primal_map, hi) })
+                            let s1 = ad_emit_inst(mut m, mut insts, ty, InstKind.Select { cond: c_hi, true_val: dhi, false_val: dx })
+                            let c_lo = ad_emit_inst(mut m, mut insts, cmp_ty, InstKind.FOrdLessThan { lhs: ad_p(primal_map, x), rhs: ad_p(primal_map, lo) })
+                            tang.insert(inst.id, ad_emit_inst(mut m, mut insts, ty, InstKind.Select { cond: c_lo, true_val: dlo, false_val: s1 }))
+                        }
+                        GlslOp.Mix => {
+                            let a = args[0]; let b = args[1]; let t = args[2]
+                            let pa = ad_p(primal_map, a); let pb = ad_p(primal_map, b); let pt = ad_p(primal_map, t)
+                            let da = tang.lookup(a) ?? ad_emit_zero(mut m, mut insts, ty)
+                            let db = tang.lookup(b) ?? ad_emit_zero(mut m, mut insts, ty)
+                            let dt = tang.lookup(t) ?? ad_emit_zero(mut m, mut insts, ty)
+                            let m_ab = ad_emit_inst(mut m, mut insts, ty, InstKind.GlslExt { op: GlslOp.Mix, args: [da, db, pt] })
+                            if is_zero.contains(t) {
+                                tang.insert(inst.id, m_ab)
+                            } else {
+                                let diff = ad_emit_inst(mut m, mut insts, ty, InstKind.FSub { lhs: pb, rhs: pa })
+                                tang.insert(inst.id, ad_emit_inst(mut m, mut insts, ty, InstKind.GlslExt { op: GlslOp.Fma, args: [diff, dt, m_ab] }))
+                            }
+                        }
+                        GlslOp.Fma => {
+                            let a = args[0]; let b = args[1]; let c = args[2]
+                            let da = tang.lookup(a) ?? ad_emit_zero(mut m, mut insts, ty)
+                            let db = tang.lookup(b) ?? ad_emit_zero(mut m, mut insts, ty)
+                            let dc = tang.lookup(c) ?? ad_emit_zero(mut m, mut insts, ty)
+                            let t1 = ad_emit_inst(mut m, mut insts, ty, InstKind.GlslExt { op: GlslOp.Fma, args: [ad_p(primal_map, a), db, dc] })
+                            tang.insert(inst.id, ad_emit_inst(mut m, mut insts, ty, InstKind.GlslExt { op: GlslOp.Fma, args: [da, ad_p(primal_map, b), t1] }))
+                        }
+                        GlslOp.Length => {
+                            let v = args[0]
+                            let vty = ty_of_src.lookup(v) ?? ty
+                            if is_zero.contains(v) {
+                                tang.insert(inst.id, ad_emit_zero(mut m, mut insts, ty)); let _ = is_zero.insert(inst.id)
+                            } else {
+                                let pv = ad_p(primal_map, v)
+                                let dv = tang.lookup(v) ?? ad_emit_zero(mut m, mut insts, vty)
+                                let num = if vty.to_u64() < m.types.len() && m.types[vty.to_u64()] is Type.Vec {
+                                    ad_emit_inst(mut m, mut insts, ty, InstKind.Dot { lhs: pv, rhs: dv })
+                                } else {
+                                    ad_emit_inst(mut m, mut insts, ty, InstKind.FMul { lhs: pv, rhs: dv })
+                                }
+                                let eps = ad_emit_f32(mut m, mut insts, f32_ty, 1.0e-20f32)
+                                let denom = ad_emit_inst(mut m, mut insts, ty, InstKind.GlslExt { op: GlslOp.FMax, args: [p_res, eps] })
+                                tang.insert(inst.id, ad_emit_inst(mut m, mut insts, ty, InstKind.FDiv { lhs: num, rhs: denom }))
+                            }
+                        }
+                        GlslOp.Distance => {
+                            let a = args[0]; let b = args[1]
+                            let vty = ty_of_src.lookup(a) ?? ty
+                            let diff = ad_emit_inst(mut m, mut insts, vty, InstKind.FSub { lhs: ad_p(primal_map, a), rhs: ad_p(primal_map, b) })
+                            let da = tang.lookup(a) ?? ad_emit_zero(mut m, mut insts, vty)
+                            let db = tang.lookup(b) ?? ad_emit_zero(mut m, mut insts, vty)
+                            let ddiff = ad_emit_inst(mut m, mut insts, vty, InstKind.FSub { lhs: da, rhs: db })
+                            let num = ad_emit_inst(mut m, mut insts, ty, InstKind.Dot { lhs: diff, rhs: ddiff })
+                            let eps = ad_emit_f32(mut m, mut insts, f32_ty, 1.0e-20f32)
+                            let denom = ad_emit_inst(mut m, mut insts, ty, InstKind.GlslExt { op: GlslOp.FMax, args: [p_res, eps] })
+                            tang.insert(inst.id, ad_emit_inst(mut m, mut insts, ty, InstKind.FDiv { lhs: num, rhs: denom }))
+                        }
+                        GlslOp.Normalize => {
+                            let v = args[0]
+                            let dv = tang.lookup(v) ?? ad_emit_zero(mut m, mut insts, ty)
+                            let len = ad_emit_inst(mut m, mut insts, f32_ty, InstKind.GlslExt { op: GlslOp.Length, args: [ad_p(primal_map, v)] })
+                            let eps = ad_emit_f32(mut m, mut insts, f32_ty, 1.0e-20f32)
+                            let safe_len = ad_emit_inst(mut m, mut insts, f32_ty, InstKind.GlslExt { op: GlslOp.FMax, args: [len, eps] })
+                            let one = ad_emit_f32(mut m, mut insts, f32_ty, 1.0f32)
+                            let inv_len = ad_emit_inst(mut m, mut insts, f32_ty, InstKind.FDiv { lhs: one, rhs: safe_len })
+                            let proj = ad_emit_inst(mut m, mut insts, f32_ty, InstKind.Dot { lhs: p_res, rhs: dv })
+                            let p_vec = ad_emit_inst(mut m, mut insts, ty, InstKind.VectorTimesScalar { vec: p_res, scalar: proj })
+                            let orth = ad_emit_inst(mut m, mut insts, ty, InstKind.FSub { lhs: dv, rhs: p_vec })
+                            tang.insert(inst.id, ad_emit_inst(mut m, mut insts, ty, InstKind.VectorTimesScalar { vec: orth, scalar: inv_len }))
+                        }
+                        GlslOp.SmoothStep => {
+                            let e0 = args[0]; let e1 = args[1]; let x = args[2]
+                            let pe0 = ad_p(primal_map, e0); let pe1 = ad_p(primal_map, e1); let px = ad_p(primal_map, x)
+                            let dx = tang.lookup(x) ?? ad_emit_zero(mut m, mut insts, ty)
+                            let span = ad_emit_inst(mut m, mut insts, ty, InstKind.FSub { lhs: pe1, rhs: pe0 })
+                            let num = ad_emit_inst(mut m, mut insts, ty, InstKind.FSub { lhs: px, rhs: pe0 })
+                            let raw_t = ad_emit_inst(mut m, mut insts, ty, InstKind.FDiv { lhs: num, rhs: span })
+                            let z = ad_emit_splat(mut m, mut insts, ty, f32_ty, 0.0f32)
+                            let one = ad_emit_splat(mut m, mut insts, ty, f32_ty, 1.0f32)
+                            let six = ad_emit_splat(mut m, mut insts, ty, f32_ty, 6.0f32)
+                            let t = ad_emit_inst(mut m, mut insts, ty, InstKind.GlslExt { op: GlslOp.Clamp, args: [raw_t, z, one] })
+                            let omt = ad_emit_inst(mut m, mut insts, ty, InstKind.FSub { lhs: one, rhs: t })
+                            let t_omt = ad_emit_inst(mut m, mut insts, ty, InstKind.FMul { lhs: t, rhs: omt })
+                            let ds_dt = ad_emit_inst(mut m, mut insts, ty, InstKind.FMul { lhs: six, rhs: t_omt })
+                            let dt_dx = ad_emit_inst(mut m, mut insts, ty, InstKind.FDiv { lhs: dx, rhs: span })
+                            tang.insert(inst.id, ad_emit_inst(mut m, mut insts, ty, InstKind.FMul { lhs: ds_dt, rhs: dt_dx }))
+                        }
+                        GlslOp.Floor | GlslOp.Ceil | GlslOp.Fract | GlslOp.Trunc | GlslOp.RoundEven | GlslOp.Step | GlslOp.FSign => {
+                            tang.insert(inst.id, ad_emit_zero(mut m, mut insts, ty))
+                            let _ = is_zero.insert(inst.id)
+                        }
+                        _ => {
+                            tang.insert(inst.id, ad_emit_zero(mut m, mut insts, ty))
+                            let _ = is_zero.insert(inst.id)
+                        }
+                    }
+                }
+                _ => {
+                    // Comparison/integer/bool helper ops carry zero tangent.
+                    tang.insert(inst.id, ad_emit_zero(mut m, mut insts, ty))
+                    let _ = is_zero.insert(inst.id)
+                }
+            }
+        }
+        if blk.term is Term.ReturnValue { val } {
+            ret_tangent = tang.lookup(val) ?? ad_emit_zero(mut m, mut insts, src_func.ret_ty)
+        }
+    }
+    Result.Ok(ret_tangent)
+}
+
+/// Remap SSA operand IDs inside a cloned primal instruction using `id_map`.
+priv fn remap_inst_kind(kind: InstKind, id_map: Map<u32, u32>) -> InstKind {
+    match kind {
+        InstKind.ConstComposite { elems } => InstKind.ConstComposite { elems: ad_mv(id_map, elems) }
+        InstKind.IAdd { lhs, rhs } => InstKind.IAdd { lhs: ad_m1(id_map, lhs), rhs: ad_m1(id_map, rhs) }
+        InstKind.ISub { lhs, rhs } => InstKind.ISub { lhs: ad_m1(id_map, lhs), rhs: ad_m1(id_map, rhs) }
+        InstKind.IMul { lhs, rhs } => InstKind.IMul { lhs: ad_m1(id_map, lhs), rhs: ad_m1(id_map, rhs) }
+        InstKind.SDiv { lhs, rhs } => InstKind.SDiv { lhs: ad_m1(id_map, lhs), rhs: ad_m1(id_map, rhs) }
+        InstKind.UDiv { lhs, rhs } => InstKind.UDiv { lhs: ad_m1(id_map, lhs), rhs: ad_m1(id_map, rhs) }
+        InstKind.SMod { lhs, rhs } => InstKind.SMod { lhs: ad_m1(id_map, lhs), rhs: ad_m1(id_map, rhs) }
+        InstKind.UMod { lhs, rhs } => InstKind.UMod { lhs: ad_m1(id_map, lhs), rhs: ad_m1(id_map, rhs) }
+        InstKind.SNeg { src } => InstKind.SNeg { src: ad_m1(id_map, src) }
+        InstKind.FAdd { lhs, rhs } => InstKind.FAdd { lhs: ad_m1(id_map, lhs), rhs: ad_m1(id_map, rhs) }
+        InstKind.FSub { lhs, rhs } => InstKind.FSub { lhs: ad_m1(id_map, lhs), rhs: ad_m1(id_map, rhs) }
+        InstKind.FMul { lhs, rhs } => InstKind.FMul { lhs: ad_m1(id_map, lhs), rhs: ad_m1(id_map, rhs) }
+        InstKind.FDiv { lhs, rhs } => InstKind.FDiv { lhs: ad_m1(id_map, lhs), rhs: ad_m1(id_map, rhs) }
+        InstKind.FRem { lhs, rhs } => InstKind.FRem { lhs: ad_m1(id_map, lhs), rhs: ad_m1(id_map, rhs) }
+        InstKind.FNeg { src } => InstKind.FNeg { src: ad_m1(id_map, src) }
+        InstKind.VectorTimesScalar { vec, scalar } => InstKind.VectorTimesScalar { vec: ad_m1(id_map, vec), scalar: ad_m1(id_map, scalar) }
+        InstKind.Dot { lhs, rhs } => InstKind.Dot { lhs: ad_m1(id_map, lhs), rhs: ad_m1(id_map, rhs) }
+        InstKind.BitAnd { lhs, rhs } => InstKind.BitAnd { lhs: ad_m1(id_map, lhs), rhs: ad_m1(id_map, rhs) }
+        InstKind.BitOr { lhs, rhs } => InstKind.BitOr { lhs: ad_m1(id_map, lhs), rhs: ad_m1(id_map, rhs) }
+        InstKind.BitXor { lhs, rhs } => InstKind.BitXor { lhs: ad_m1(id_map, lhs), rhs: ad_m1(id_map, rhs) }
+        InstKind.BitNot { src } => InstKind.BitNot { src: ad_m1(id_map, src) }
+        InstKind.Shl { lhs, rhs } => InstKind.Shl { lhs: ad_m1(id_map, lhs), rhs: ad_m1(id_map, rhs) }
+        InstKind.ShrLogical { lhs, rhs } => InstKind.ShrLogical { lhs: ad_m1(id_map, lhs), rhs: ad_m1(id_map, rhs) }
+        InstKind.ShrArith { lhs, rhs } => InstKind.ShrArith { lhs: ad_m1(id_map, lhs), rhs: ad_m1(id_map, rhs) }
+        InstKind.IEqual { lhs, rhs } => InstKind.IEqual { lhs: ad_m1(id_map, lhs), rhs: ad_m1(id_map, rhs) }
+        InstKind.INotEqual { lhs, rhs } => InstKind.INotEqual { lhs: ad_m1(id_map, lhs), rhs: ad_m1(id_map, rhs) }
+        InstKind.SLessThan { lhs, rhs } => InstKind.SLessThan { lhs: ad_m1(id_map, lhs), rhs: ad_m1(id_map, rhs) }
+        InstKind.SLessThanEqual { lhs, rhs } => InstKind.SLessThanEqual { lhs: ad_m1(id_map, lhs), rhs: ad_m1(id_map, rhs) }
+        InstKind.SGreaterThan { lhs, rhs } => InstKind.SGreaterThan { lhs: ad_m1(id_map, lhs), rhs: ad_m1(id_map, rhs) }
+        InstKind.SGreaterThanEqual { lhs, rhs } => InstKind.SGreaterThanEqual { lhs: ad_m1(id_map, lhs), rhs: ad_m1(id_map, rhs) }
+        InstKind.ULessThan { lhs, rhs } => InstKind.ULessThan { lhs: ad_m1(id_map, lhs), rhs: ad_m1(id_map, rhs) }
+        InstKind.ULessThanEqual { lhs, rhs } => InstKind.ULessThanEqual { lhs: ad_m1(id_map, lhs), rhs: ad_m1(id_map, rhs) }
+        InstKind.UGreaterThan { lhs, rhs } => InstKind.UGreaterThan { lhs: ad_m1(id_map, lhs), rhs: ad_m1(id_map, rhs) }
+        InstKind.UGreaterThanEqual { lhs, rhs } => InstKind.UGreaterThanEqual { lhs: ad_m1(id_map, lhs), rhs: ad_m1(id_map, rhs) }
+        InstKind.FOrdEqual { lhs, rhs } => InstKind.FOrdEqual { lhs: ad_m1(id_map, lhs), rhs: ad_m1(id_map, rhs) }
+        InstKind.FOrdNotEqual { lhs, rhs } => InstKind.FOrdNotEqual { lhs: ad_m1(id_map, lhs), rhs: ad_m1(id_map, rhs) }
+        InstKind.FOrdLessThan { lhs, rhs } => InstKind.FOrdLessThan { lhs: ad_m1(id_map, lhs), rhs: ad_m1(id_map, rhs) }
+        InstKind.FOrdLessThanEqual { lhs, rhs } => InstKind.FOrdLessThanEqual { lhs: ad_m1(id_map, lhs), rhs: ad_m1(id_map, rhs) }
+        InstKind.FOrdGreaterThan { lhs, rhs } => InstKind.FOrdGreaterThan { lhs: ad_m1(id_map, lhs), rhs: ad_m1(id_map, rhs) }
+        InstKind.FOrdGreaterThanEqual { lhs, rhs } => InstKind.FOrdGreaterThanEqual { lhs: ad_m1(id_map, lhs), rhs: ad_m1(id_map, rhs) }
+        InstKind.LogicalAnd { lhs, rhs } => InstKind.LogicalAnd { lhs: ad_m1(id_map, lhs), rhs: ad_m1(id_map, rhs) }
+        InstKind.LogicalOr { lhs, rhs } => InstKind.LogicalOr { lhs: ad_m1(id_map, lhs), rhs: ad_m1(id_map, rhs) }
+        InstKind.LogicalNot { src } => InstKind.LogicalNot { src: ad_m1(id_map, src) }
+        InstKind.Select { cond, true_val, false_val } => InstKind.Select { cond: ad_m1(id_map, cond), true_val: ad_m1(id_map, true_val), false_val: ad_m1(id_map, false_val) }
+        InstKind.ConvertSToF { src } => InstKind.ConvertSToF { src: ad_m1(id_map, src) }
+        InstKind.ConvertUToF { src } => InstKind.ConvertUToF { src: ad_m1(id_map, src) }
+        InstKind.SConvert { src } => InstKind.SConvert { src: ad_m1(id_map, src) }
+        InstKind.UConvert { src } => InstKind.UConvert { src: ad_m1(id_map, src) }
+        InstKind.FConvert { src } => InstKind.FConvert { src: ad_m1(id_map, src) }
+        InstKind.CompositeConstruct { elems } => InstKind.CompositeConstruct { elems: ad_mv(id_map, elems) }
+        InstKind.CompositeExtract { composite, index } => InstKind.CompositeExtract { composite: ad_m1(id_map, composite), index }
+        InstKind.CompositeInsert { elem, composite, index } => InstKind.CompositeInsert { elem: ad_m1(id_map, elem), composite: ad_m1(id_map, composite), index }
+        InstKind.VectorShuffle { v1, v2, components } => InstKind.VectorShuffle { v1: ad_m1(id_map, v1), v2: ad_m1(id_map, v2), components: components.clone() }
+        InstKind.GlslExt { op, args } => InstKind.GlslExt { op, args: ad_mv(id_map, args) }
+        InstKind.AccessChain { base, indices } => InstKind.AccessChain { base: ad_m1(id_map, base), indices: ad_mv(id_map, indices) }
+        InstKind.Load { ptr, align } => InstKind.Load { ptr: ad_m1(id_map, ptr), align }
+        InstKind.Store { ptr, val, align } => InstKind.Store { ptr: ad_m1(id_map, ptr), val: ad_m1(id_map, val), align }
+        InstKind.CopyObject { src, non_uniform } => InstKind.CopyObject { src: ad_m1(id_map, src), non_uniform }
+        InstKind.DPdx { src } => InstKind.DPdx { src: ad_m1(id_map, src) }
+        InstKind.DPdy { src } => InstKind.DPdy { src: ad_m1(id_map, src) }
+        InstKind.Fwidth { src } => InstKind.Fwidth { src: ad_m1(id_map, src) }
+        InstKind.GroupNonUniformFAdd { val } => InstKind.GroupNonUniformFAdd { val: ad_m1(id_map, val) }
+        InstKind.GroupNonUniformIAdd { val } => InstKind.GroupNonUniformIAdd { val: ad_m1(id_map, val) }
+        InstKind.FunctionCall { callee, args } => InstKind.FunctionCall { callee, args: ad_mv(id_map, args) }
+        other => other.clone()
+    }
+}
+
+/// Inline single-block pure helper `FunctionCall`s and promote Function-scope local `Variable` /
+/// `AccessChain` / `Load` / `Store` sequences (emitted by BIR lowering) into pure straight-line SSA
+/// so forward-mode dual differentiation propagates tangents through `let` bindings, `[f32; N]`
+/// indexing, and nested pure SDF helpers.
+priv fn ad_promote_pure_ssa(mut m: Module, func: Func, depth: u32) -> Func {
+    if func.blocks.len() != 1u64 || depth > 8u32 { return func.clone() }
+    let blk = func.blocks[0]
+    let out_insts: Vec<Inst> = Vec.with_capacity(blk.insts.len())
+    let fn_vars = Set.new<u32>()
+    let var_val = Map.new<u32, u32>()
+    let ac_info = Map.new<u32, (u32, Vec<u32>)>()
+    let const_idx = Map.new<u32, u32>()
+    let alias = Map.new<u32, u32>()
+
+    for inst in blk.insts {
+        let rkind = remap_inst_kind(inst.kind, alias)
+        match rkind {
+            InstKind.ConstU32 { value } => {
+                const_idx.insert(inst.id, value)
+                out_insts.push(Inst { id: inst.id, ty: inst.ty, kind: rkind, loc: inst.loc.clone() })
+            }
+            InstKind.ConstI32 { value } if value >= 0i32 => {
+                const_idx.insert(inst.id, value.to_u32())
+                out_insts.push(Inst { id: inst.id, ty: inst.ty, kind: rkind, loc: inst.loc.clone() })
+            }
+            InstKind.ConstU64 { value } if value <= 0xFFFFu64 => {
+                const_idx.insert(inst.id, value.to_u32())
+                out_insts.push(Inst { id: inst.id, ty: inst.ty, kind: rkind, loc: inst.loc.clone() })
+            }
+            InstKind.ConstI64 { value } if value >= 0i64 && value <= 0xFFFFi64 => {
+                const_idx.insert(inst.id, value.to_u32())
+                out_insts.push(Inst { id: inst.id, ty: inst.ty, kind: rkind, loc: inst.loc.clone() })
+            }
+            InstKind.UConvert { src } | InstKind.SConvert { src } | InstKind.CopyObject { src, .. } => {
+                if const_idx.lookup(src) is Option.Some(cv) { const_idx.insert(inst.id, cv) }
+                out_insts.push(Inst { id: inst.id, ty: inst.ty, kind: rkind, loc: inst.loc.clone() })
+            }
+            InstKind.Variable { storage: StorageClass.Function } => {
+                let _ = fn_vars.insert(inst.id)
+            }
+            InstKind.AccessChain { base, indices } => {
+                if fn_vars.contains(base) {
+                    let cidxs: Vec<u32> = Vec.with_capacity(indices.len())
+                    let all_const = true
+                    for idx_id in indices {
+                        match const_idx.lookup(idx_id) {
+                            Option.Some(cv) => cidxs.push(cv)
+                            Option.None => { all_const = false }
+                        }
+                    }
+                    if all_const && cidxs.len() > 0u64 {
+                        ac_info.insert(inst.id, (base, cidxs))
+                    } else {
+                        out_insts.push(Inst { id: inst.id, ty: inst.ty, kind: rkind, loc: inst.loc.clone() })
+                    }
+                } else {
+                    out_insts.push(Inst { id: inst.id, ty: inst.ty, kind: rkind, loc: inst.loc.clone() })
+                }
+            }
+            InstKind.Store { ptr, val, .. } => {
+                if fn_vars.contains(ptr) {
+                    var_val.insert(ptr, val)
+                } else if ac_info.lookup(ptr) is Option.Some((bvar, cidxs)) && cidxs.len() == 1u64 {
+                    if var_val.lookup(bvar) is Option.Some(cur_agg) {
+                        let agg_ty = for prev in blk.insts {
+                            if prev.id == bvar && prev.ty.to_u64() < m.types.len() {
+                                break match m.types[prev.ty.to_u64()] {
+                                    Type.Ptr { pointee, .. } => pointee
+                                    _ => 0u32
+                                }
+                            }
+                        } else { 0u32 }
+                        let nid = m.fresh_id()
+                        out_insts.push(Inst { id: nid, ty: agg_ty, kind: InstKind.CompositeInsert { elem: val, composite: cur_agg, index: cidxs[0] }, loc: inst.loc.clone() })
+                        var_val.insert(bvar, nid)
+                    }
+                } else {
+                    out_insts.push(Inst { id: inst.id, ty: inst.ty, kind: rkind, loc: inst.loc.clone() })
+                }
+            }
+            InstKind.Load { ptr, .. } => {
+                if fn_vars.contains(ptr) {
+                    if var_val.lookup(ptr) is Option.Some(v) {
+                        alias.insert(inst.id, v)
+                    } else {
+                        out_insts.push(Inst { id: inst.id, ty: inst.ty, kind: rkind, loc: inst.loc.clone() })
+                    }
+                } else if ac_info.lookup(ptr) is Option.Some((bvar, cidxs)) {
+                    if var_val.lookup(bvar) is Option.Some(cur_v) {
+                        let agg_id = cur_v
+                        let last_i = cidxs.len() - 1u64
+                        for ci in 0u64..last_i {
+                            let step_id = m.fresh_id()
+                            out_insts.push(Inst { id: step_id, ty: inst.ty, kind: InstKind.CompositeExtract { composite: agg_id, index: cidxs[ci] }, loc: inst.loc.clone() })
+                            agg_id = step_id
+                        }
+                        out_insts.push(Inst { id: inst.id, ty: inst.ty, kind: InstKind.CompositeExtract { composite: agg_id, index: cidxs[last_i] }, loc: inst.loc.clone() })
+                    } else {
+                        out_insts.push(Inst { id: inst.id, ty: inst.ty, kind: rkind, loc: inst.loc.clone() })
+                    }
+                } else {
+                    out_insts.push(Inst { id: inst.id, ty: inst.ty, kind: rkind, loc: inst.loc.clone() })
+                }
+            }
+            InstKind.FunctionCall { callee, args } => {
+                let inlined = false
+                if spirv_find_func(m, callee) is Option.Some(cfi) {
+                    let raw_callee = m.funcs[cfi].clone()
+                    if raw_callee.blocks.len() == 1u64 && raw_callee.params.len() == args.len() {
+                        let clean_callee = ad_promote_pure_ssa(mut m, raw_callee, depth + 1u32)
+                        let c_map = Map.new<u32, u32>()
+                        for pi in 0u64..clean_callee.params.len() {
+                            c_map.insert(clean_callee.params[pi].0, args[pi])
+                        }
+                        for cinst in clean_callee.blocks[0].insts {
+                            let nid = if cinst.id != 0u32 { m.fresh_id() } else { 0u32 }
+                            if cinst.id != 0u32 { c_map.insert(cinst.id, nid) }
+                            out_insts.push(Inst { id: nid, ty: cinst.ty, kind: remap_inst_kind(cinst.kind, c_map), loc: cinst.loc.clone() })
+                        }
+                        if clean_callee.blocks[0].term is Term.ReturnValue { val } {
+                            let rv = c_map.lookup(val) ?? val
+                            alias.insert(inst.id, rv)
+                            inlined = true
+                        }
+                    }
+                }
+                if !inlined {
+                    out_insts.push(Inst { id: inst.id, ty: inst.ty, kind: rkind, loc: inst.loc.clone() })
+                }
+            }
+            _ => out_insts.push(Inst { id: inst.id, ty: inst.ty, kind: rkind, loc: inst.loc.clone() })
+        }
+    }
+    let new_term = match blk.term {
+        Term.ReturnValue { val } => Term.ReturnValue { val: alias.lookup(val) ?? val }
+        other => other
+    }
+    Func {
+        id: func.id,
+        name: func.name.clone(),
+        ret_ty: func.ret_ty,
+        params: func.params.clone(),
+        blocks: [Block { id: blk.id, insts: out_insts, term: new_term }],
+        is_entry: func.is_entry,
+    }
+}
+
+/// Emit a `@grad` function from `src_func_id` (`f(x: f32|vecN|[f32; N], ...) -> f32`) returning
+/// `struct { value: f32, grad: f32|vecN|[f32; N] }`.
+pub fn emit_grad_fn(mut m: Module, src_func_id: u32, grad_name: str) -> Result<AutodiffResult, AutodiffError> {
+    let Option.Some(fi) = spirv_find_func(m, src_func_id) else {
+        return Result.Err(ad_err("source function ID ${src_func_id} not found for @grad", 0u32, Option.None))
+    }
+    let raw_func = m.funcs[fi].clone()
+    validate_differentiable(m, raw_func)?
+    let src_func = ad_promote_pure_ssa(mut m, raw_func, 0u32)
+    if src_func.params.len() == 0u64 {
+        return Result.Err(ad_err("@grad requires a function with at least one float/vector input parameter", 0u32, Option.None))
+    }
+    let (p0_src_id, p0_ty) = src_func.params[0]
+    let f32_ty = m.ty_f32()
+    let dim: u32 = match m.types[p0_ty.to_u64()] {
+        Type.F32 => 1u32
+        Type.Vec { lanes, .. } => lanes
+        Type.Array { elem, len, .. } if elem == f32_ty && len >= 2u32 && len <= 4u32 => len
+        _ => return Result.Err(ad_err("@grad input parameter 0 must be `f32`, `vec<f32, N>`, or `[f32; N]`", p0_src_id, Option.None))
+    }
+    if !(m.types[src_func.ret_ty.to_u64()] is Type.F32) {
+        return Result.Err(ad_err("@grad requires scalar `f32` return type (use `@jacobian` for vector outputs)", 0u32, Option.None))
+    }
+
+    let ret_struct_ty = m.add_type(Type.Struct {
+        name: "${grad_name}_Out",
+        fields: [
+            StructField { name: "value", ty: src_func.ret_ty, offset: 0u32 },
+            StructField { name: "grad", ty: p0_ty, offset: 4u32 },
+        ],
+        is_block: false,
+    })
+
+    let new_params: Vec<(u32, u32)> = Vec.with_capacity(src_func.params.len())
+    let primal_map = Map.new<u32, u32>()
+    for (pid, pty) in src_func.params {
+        let npid = m.fresh_id()
+        new_params.push((npid, pty))
+        primal_map.insert(pid, npid)
+    }
+
+    let insts: Vec<Inst> = []
+    let primal_ret: u32 = 0u32
+    for blk in src_func.blocks {
+        for inst in blk.insts {
+            if inst.id == 0u32 { continue }
+            let nid = m.fresh_id()
+            primal_map.insert(inst.id, nid)
+            insts.push(Inst { id: nid, ty: inst.ty, kind: remap_inst_kind(inst.kind, primal_map), loc: inst.loc.clone() })
+        }
+        if blk.term is Term.ReturnValue { val } {
+            primal_ret = primal_map.lookup(val) ?? val
+        }
+    }
+
+    // Emit one tangent pass per input coordinate (dim == 1 for scalar, dim == 2/3/4 for vec).
+    let partials: Vec<u32> = Vec.with_capacity(dim.to_u64())
+    for k in 0u32..dim {
+        let basis = ad_emit_basis(mut m, mut insts, p0_ty, k)
+        let df_dk = emit_tangent_pass(mut m, src_func, primal_map, p0_src_id, basis, mut insts)?
+        partials.push(df_dk)
+    }
+    let grad_val = if dim == 1u32 {
+        partials[0]
+    } else {
+        ad_emit_inst(mut m, mut insts, p0_ty, InstKind.CompositeConstruct { elems: partials })
+    }
+    let ret_val = ad_emit_inst(mut m, mut insts, ret_struct_ty, InstKind.CompositeConstruct { elems: [primal_ret, grad_val] })
+
+    let fn_id = m.fresh_id()
+    let bb_id = m.fresh_id()
+    m.funcs.push(Func {
+        id: fn_id,
+        name: grad_name.clone(),
+        ret_ty: ret_struct_ty,
+        params: new_params,
+        blocks: [Block { id: bb_id, insts, term: Term.ReturnValue { val: ret_val } }],
+        is_entry: false,
+    })
+    Result.Ok(AutodiffResult { func_id: fn_id, ret_struct_ty })
+}
+
+/// Emit a `@jacobian` function from `src_func_id` (`f(x: vecN, ...) -> vecM`) returning
+/// `struct { value: vecM, jacobian: matNxM }` (columns are `df/dx_0, ..., df/dx_{N-1}`).
+pub fn emit_jacobian_fn(mut m: Module, src_func_id: u32, jac_name: str) -> Result<AutodiffResult, AutodiffError> {
+    let Option.Some(fi) = spirv_find_func(m, src_func_id) else {
+        return Result.Err(ad_err("source function ID ${src_func_id} not found for @jacobian", 0u32, Option.None))
+    }
+    let raw_func = m.funcs[fi].clone()
+    validate_differentiable(m, raw_func)?
+    let src_func = ad_promote_pure_ssa(mut m, raw_func, 0u32)
+    if src_func.params.len() == 0u64 {
+        return Result.Err(ad_err("@jacobian requires at least one vector input parameter", 0u32, Option.None))
+    }
+    let (p0_src_id, p0_ty) = src_func.params[0]
+    let in_dim: u32 = match m.types[p0_ty.to_u64()] {
+        Type.Vec { lanes, .. } if lanes >= 2u32 && lanes <= 4u32 => lanes
+        _ => return Result.Err(ad_err("@jacobian input parameter 0 must be `vec2/vec3/vec4<f32>`", p0_src_id, Option.None))
+    }
+    let out_ty = src_func.ret_ty
+    if !(m.types[out_ty.to_u64()] is Type.Vec) {
+        return Result.Err(ad_err("@jacobian requires vector return type `vec2/vec3/vec4<f32>`", 0u32, Option.None))
+    }
+
+    let mat_ty = m.ty_mat(out_ty, in_dim)
+    let ret_struct_ty = m.add_type(Type.Struct {
+        name: "${jac_name}_Out",
+        fields: [
+            StructField { name: "value", ty: out_ty, offset: 0u32 },
+            StructField { name: "jacobian", ty: mat_ty, offset: 16u32 },
+        ],
+        is_block: false,
+    })
+
+    let new_params: Vec<(u32, u32)> = Vec.with_capacity(src_func.params.len())
+    let primal_map = Map.new<u32, u32>()
+    for (pid, pty) in src_func.params {
+        let npid = m.fresh_id()
+        new_params.push((npid, pty))
+        primal_map.insert(pid, npid)
+    }
+
+    let insts: Vec<Inst> = []
+    let primal_ret: u32 = 0u32
+    for blk in src_func.blocks {
+        for inst in blk.insts {
+            if inst.id == 0u32 { continue }
+            let nid = m.fresh_id()
+            primal_map.insert(inst.id, nid)
+            insts.push(Inst { id: nid, ty: inst.ty, kind: remap_inst_kind(inst.kind, primal_map), loc: inst.loc.clone() })
+        }
+        if blk.term is Term.ReturnValue { val } {
+            primal_ret = primal_map.lookup(val) ?? val
+        }
+    }
+
+    let cols: Vec<u32> = Vec.with_capacity(in_dim.to_u64())
+    for k in 0u32..in_dim {
+        let basis = ad_emit_basis(mut m, mut insts, p0_ty, k)
+        let col = emit_tangent_pass(mut m, src_func, primal_map, p0_src_id, basis, mut insts)?
+        cols.push(col)
+    }
+    let jac_mat = ad_emit_inst(mut m, mut insts, mat_ty, InstKind.CompositeConstruct { elems: cols })
+    let ret_val = ad_emit_inst(mut m, mut insts, ret_struct_ty, InstKind.CompositeConstruct { elems: [primal_ret, jac_mat] })
+
+    let fn_id = m.fresh_id()
+    let bb_id = m.fresh_id()
+    m.funcs.push(Func {
+        id: fn_id,
+        name: jac_name.clone(),
+        ret_ty: ret_struct_ty,
+        params: new_params,
+        blocks: [Block { id: bb_id, insts, term: Term.ReturnValue { val: ret_val } }],
+        is_entry: false,
+    })
+    Result.Ok(AutodiffResult { func_id: fn_id, ret_struct_ty })
+}

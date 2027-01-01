@@ -1,0 +1,318 @@
+/// `twin_01_faults`: Gate 2 deterministic GPU fault corpus runner.
+///
+/// Dispatches `--dev --emit spirv` instrumented broken shaders (`cs_normalize_zero` and
+/// `cs_slice_oob`) 5 consecutive times each on Vulkan 1.3 (RTX 3080 or Mesa `llvmpipe`) with
+/// `VK_LAYER_KHRONOS_validation` enabled, asserting 100% byte-identical `DecodedFault.to_json()`
+/// across all runs and zero validation errors/warnings.
+namespace twin_01_faults
+
+@derive(std.Json)
+priv struct FaultSiteJson {
+    pub site_id: u32
+    pub file: str
+    pub line: u32
+    pub col: u32
+    pub op_kind: str
+    pub fault_kind: str
+    pub fault_kind_code: u32
+}
+
+@derive(std.Json)
+priv struct FaultMetaJson {
+    pub schema_version: u32
+    pub shader_id: u32
+    pub fault_buf_offset: u32
+    pub draw_id_offset: u32
+    pub push_size: u32
+    pub fault_buffer_bytes: u32
+    pub header_bytes: u32
+    pub record_bytes: u32
+    pub ring_offset: u32
+    pub ring_slots: u32
+    pub sites: Vec<FaultSiteJson>
+    pub key_zero: u64
+}
+
+priv struct RunnerArgs {
+    pub spv_dir: str = "/tmp/twin01-spv"
+    pub software: bool = false
+    pub runs: u64 = 5u64
+    pub draw_id: u32 = 7u32
+}
+
+priv fn parse_u64_str(s: str) -> Option<u64> {
+    let b = std.bytes.of_str(s)
+    if b.len() == 0u64 { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..b.len() {
+        let ch = b[i]
+        if ch < '0' || ch > '9' { return .None }
+        acc = acc * 10u64 + (ch - '0').to_u64()
+    }
+    .Some(acc)
+}
+
+priv fn parse_args() -> Result<RunnerArgs, str> needs { std.sys.Env } {
+    let out = RunnerArgs {}
+    let i: u64 = 0u64
+    while std.sys.Env.arg(i) is .Some(arg) {
+        if arg == "--spv-dir" {
+            i += 1u64
+            let .Some(v) = std.sys.Env.arg(i) else { return .Err("--spv-dir requires a path") }
+            out.spv_dir = v
+        } else if arg == "--software" {
+            out.software = true
+        } else if arg == "--runs" {
+            i += 1u64
+            let .Some(raw) = std.sys.Env.arg(i) else { return .Err("--runs requires an integer") }
+            let .Some(v) = parse_u64_str(raw) else { return .Err("invalid --runs: ${raw}") }
+            if v == 0u64 { return .Err("--runs must be >= 1") }
+            out.runs = v
+        } else if arg == "--draw-id" {
+            i += 1u64
+            let .Some(raw) = std.sys.Env.arg(i) else { return .Err("--draw-id requires an integer") }
+            let .Some(v) = parse_u64_str(raw) else { return .Err("invalid --draw-id: ${raw}") }
+            out.draw_id = v.to_u32()
+        } else {
+            return .Err("unknown argument: ${arg}")
+        }
+        i += 1u64
+    }
+    .Ok(out)
+}
+
+priv fn out_line(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.of_str("${s}\n")
+    let _ = try { std.sys.Stdio.write_out(b.view_of())?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn build_fault_table(meta: FaultMetaJson) -> gpu.FaultTable {
+    let tbl = gpu.FaultTable.new()
+    for s in meta.sites {
+        tbl.register(gpu.FaultSite {
+            shader_id: meta.shader_id
+            site_id: s.site_id
+            file: s.file.clone()
+            line: s.line
+            col: s.col
+            op_kind: s.op_kind.clone()
+        })
+    }
+    tbl
+}
+
+priv fn run_fault_case(
+    label: str,
+    spv_path: str,
+    faults_json_path: str,
+    expected_kind: gpu.FaultKind,
+    runs: u64,
+    draw_id: u32,
+    user_push: [u8],
+) -> Result<str, str> needs { gpu.Gpu, gpu.vulkan.Control, std.sys.Fs, std.sys.Stdio } {
+    let spv_bytes = try { std.sys.Fs.read(spv_path)? } catch {
+        std.sys.IoError { kind, .. } => return .Err("${label}: cannot read ${spv_path}: ${kind}")
+    }
+    let meta_bytes = try { std.sys.Fs.read(faults_json_path)? } catch {
+        std.sys.IoError { kind, .. } => return .Err("${label}: cannot read ${faults_json_path}: ${kind}")
+    }
+    let meta = try { std.json.decode_bytes<FaultMetaJson>(meta_bytes.view_of())? } catch {
+        bad => return .Err("${label}: failed to decode ${faults_json_path}: ${bad}")
+    }
+    if meta.push_size < user_push.len().to_u32() {
+        return .Err("${label}: push_size ${meta.push_size} < user_push ${user_push.len()}")
+    }
+    let table = build_fault_table(meta)
+
+    let sh = try { gpu.Gpu.compile_shader(.Spirv, spv_bytes.view_of())? } catch {
+        e => return .Err("${label}: compile_shader failed: ${e}")
+    }
+    defer gpu.Gpu.destroy_shader(move sh)
+
+    let pipe = try { gpu.Gpu.create_compute_pipeline(sh, "main", meta.push_size)? } catch {
+        e => return .Err("${label}: create_compute_pipeline failed: ${e}")
+    }
+    defer gpu.Gpu.destroy_compute_pipeline(move pipe)
+
+    let fault_addr = gpu.vulkan.Control.fault_buffer_addr()
+    if fault_addr == 0u64 { return .Err("${label}: fault_buffer_addr is 0") }
+
+    if meta.push_size > 128u32 {
+        return .Err("${label}: push_size ${meta.push_size} > 128")
+    }
+    let push_buf: [u8; 128] = [0u8; 128]
+    for bi in 0u64..user_push.len() {
+        push_buf[bi] = user_push[bi]
+    }
+    std.bytes.store_u64_le_slice(mut push_buf, meta.fault_buf_offset.to_u64(), fault_addr)
+    std.bytes.store_u32_le_slice(mut push_buf, meta.draw_id_offset.to_u64(), draw_id)
+    let push_len = meta.push_size.to_u64()
+
+    let canonical_json: str = ""
+    let r: u64 = 0u64
+    while r < runs {
+        let hdr = try {
+            gpu.vulkan.Control.reset_fault_buffer()?
+            let enc = gpu.Gpu.begin_encoder(.Graphics)?
+            let pass = gpu.Gpu.begin_compute(move enc, gpu.ComputePassDesc {})?
+            let d_res: Result<(), gpu.Error> = try {
+                gpu.Gpu.set_compute_pipeline(mut pass, pipe)?
+                gpu.Gpu.push_compute_constants(mut pass, push_buf[0u64..push_len])?
+                gpu.Gpu.dispatch(mut pass, 1u32, 1u32, 1u32)?
+                .Ok(())
+            } catch { e => .Err(e) }
+            let enc2 = gpu.Gpu.end_compute(move pass)?
+            match d_res {
+                .Ok(()) => ()
+                .Err(e) => { gpu.Gpu.discard_encoder(move enc2); fail e }
+            }
+            let cmd = gpu.Gpu.finish(move enc2)?
+            let fence = gpu.Gpu.submit(move cmd, [])?
+            gpu.Gpu.wait_fence(fence)?
+            gpu.vulkan.Control.read_fault_buffer()?
+        } catch {
+            e => return .Err("${label}: run ${r} dispatch failed: ${e}")
+        }
+
+        if !hdr.has_fault() || hdr.total_faults == 0u32 || hdr.winning_key == gpu.FAULT_KEY_NONE {
+            return .Err("${label}: run ${r} recorded no fault (total=${hdr.total_faults}, key=${hdr.winning_key})")
+        }
+        let .Some(decoded) = gpu.decode_fault(hdr, table) else {
+            return .Err("${label}: run ${r} decode_fault returned None")
+        }
+        if decoded.kind != expected_kind {
+            return .Err("${label}: run ${r} expected fault_kind=${expected_kind}, got ${decoded.kind}")
+        }
+        if decoded.invocation_x != 0u32 || decoded.invocation_y != 0u32 || decoded.invocation_z != 0u32 {
+            return .Err("${label}: run ${r} expected invocation (0,0,0), got (${decoded.invocation_x},${decoded.invocation_y},${decoded.invocation_z})")
+        }
+        if decoded.key.draw_id.to_u32() != draw_id {
+            return .Err("${label}: run ${r} expected draw_id=${draw_id}, got ${decoded.key.draw_id}")
+        }
+        if decoded.file == "<unknown>" || decoded.line == 0u32 {
+            return .Err("${label}: run ${r} missing source location (file=${decoded.file}, line=${decoded.line})")
+        }
+        let j = decoded.to_json()
+        if r == 0u64 {
+            canonical_json = j
+        } else if j != canonical_json {
+            return .Err("${label}: non-deterministic JSON on run ${r}!\n  run 0: ${canonical_json}\n  run ${r}: ${j}")
+        }
+        r += 1u64
+    }
+    out_line("${label} (${runs}/${runs} byte-identical): ${canonical_json}")
+    .Ok(canonical_json)
+}
+
+priv fn run_all(args: RunnerArgs) -> u8 needs { gpu.Gpu, gpu.vulkan.Control, std.sys.Fs, std.sys.Stdio } {
+    let dev_name = gpu.vulkan.Control.device_name()
+    out_line("twin01-faults: device=${dev_name} runs=${args.runs} draw_id=${args.draw_id}")
+
+    // Allocate 16-element f32 data buffer + 16-element f32 output buffer with BDA enabled.
+    let data_res = try gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: 64u64
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_DEVICE_ADDR | gpu.BUF_MAP_WRITE)
+        memory: .HostUpload
+    })
+    let data_buf = match move data_res {
+        .Ok(b) => move b
+        .Err(e) => { std.sys.Stdio.eprintln("twin01-faults: create data_buf failed: ${e}"); return 1u8 }
+    }
+    defer gpu.Gpu.destroy_buffer(move data_buf)
+
+    let out_res = try gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: 64u64
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_DEVICE_ADDR | gpu.BUF_MAP_READ)
+        memory: .HostReadback
+    })
+    let out_buf = match move out_res {
+        .Ok(b) => move b
+        .Err(e) => { std.sys.Stdio.eprintln("twin01-faults: create out_buf failed: ${e}"); return 1u8 }
+    }
+    defer gpu.Gpu.destroy_buffer(move out_buf)
+
+    let .Some(data_slice) = data_buf.slice_bytes<f32>(0u64, 16u32, 4u64) else {
+        std.sys.Stdio.eprintln("twin01-faults: failed to create data Slice<f32>")
+        return 1u8
+    }
+    let .Some(out_slice) = out_buf.mut_slice_bytes<f32>(0u64, 16u32, 4u64) else {
+        std.sys.Stdio.eprintln("twin01-faults: failed to create out MutSlice<f32>")
+        return 1u8
+    }
+
+    // Case 1: NormFaultPush { out: MutSlice<f32> (16B), scale: f32 (4B), _pad: f32 (4B) } = 24B
+    let norm_push: [u8; 24] = [0u8; 24]
+    std.bytes.store_u64_le_slice(mut norm_push, 0u64, out_slice.addr)
+    std.bytes.store_u32_le_slice(mut norm_push, 8u64, out_slice.count)
+    std.bytes.store_u32_le_slice(mut norm_push, 12u64, out_slice.flags)
+    std.bytes.store_u32_le_slice(mut norm_push, 16u64, 1.0f32.to_bits())
+    std.bytes.store_u32_le_slice(mut norm_push, 20u64, 0u32)
+
+    let spv1 = std.path.join(args.spv_dir, "cs_normalize_zero.spv")
+    let fjs1 = "${spv1}.faults.json"
+    if run_fault_case("cs_normalize_zero", spv1, fjs1, .NormalizeZero, args.runs, args.draw_id, norm_push) is .Err(msg) {
+        std.sys.Stdio.eprintln("twin01-faults: FAIL ${msg}")
+        return 3u8
+    }
+
+    // Case 2: OobFaultPush { data: Slice<f32> (16B), out: MutSlice<f32> (16B) } = 32B
+    let oob_push: [u8; 32] = [0u8; 32]
+    std.bytes.store_u64_le_slice(mut oob_push, 0u64, data_slice.addr)
+    std.bytes.store_u32_le_slice(mut oob_push, 8u64, data_slice.count)
+    std.bytes.store_u32_le_slice(mut oob_push, 12u64, data_slice.flags)
+    std.bytes.store_u64_le_slice(mut oob_push, 16u64, out_slice.addr)
+    std.bytes.store_u32_le_slice(mut oob_push, 24u64, out_slice.count)
+    std.bytes.store_u32_le_slice(mut oob_push, 28u64, out_slice.flags)
+
+    let spv2 = std.path.join(args.spv_dir, "cs_slice_oob.spv")
+    let fjs2 = "${spv2}.faults.json"
+    if run_fault_case("cs_slice_oob", spv2, fjs2, .SliceOob, args.runs, args.draw_id, oob_push) is .Err(msg) {
+        std.sys.Stdio.eprintln("twin01-faults: FAIL ${msg}")
+        return 3u8
+    }
+
+    let errs = gpu.vulkan.Control.validation_errors()
+    let warns = gpu.vulkan.Control.validation_warnings()
+    out_line("twin01-faults: validation errors=${errs} warnings=${warns}")
+    if errs > 0u64 || warns > 0u64 {
+        std.sys.Stdio.eprintln("twin01-faults: Vulkan validation gate FAILED (errors=${errs}, warnings=${warns})")
+        return 4u8
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.SystemStdio,
+        std.sys.Clock.Live,
+    } {
+        let args = match parse_args() {
+            .Ok(a) => a
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("twin01-faults: ${msg}")
+                return 2u8
+            }
+        }
+        let vk_cfg = gpu.vulkan.Config {
+            enable_validation: true
+            prefer_software: args.software
+            enable_fault_buffer: true
+        }
+        let rc: Result<u8, gpu.Error> = try {
+            provide { gpu.vulkan.Sys, gpu.vulkan.Gpu.Vulkan(vk_cfg) } {
+                .Ok(run_all(args))
+            }
+        } catch {
+            e => .Err(e)
+        }
+        match rc {
+            .Ok(code) => code
+            .Err(e) => {
+                std.sys.Stdio.eprintln("twin01-faults: Vulkan init failed: ${e}")
+                1u8
+            }
+        }
+    }
+}

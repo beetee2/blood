@@ -1,0 +1,426 @@
+/// Static `ShaderAccessSummary` extractor and Vulkan 1.3 scalar block layout verification.
+///
+/// Computes exact `Offset`, `ArrayStride`, and `MatrixStride` matching `compiler/codegen/layout.blood`
+/// (`VK_EXT_scalar_block_layout`), enforces the `<= 128 B` push-constant ceiling, and extracts
+/// read/write/atomic resource accesses per push-struct field for `pkg/gpu/hazard.blood`.
+namespace compiler.spirv;
+
+pub const MAX_PUSH_BYTES: u32 = 128u32
+
+pub const ACCESS_READ: u32 = 1u32
+pub const ACCESS_WRITE: u32 = 2u32
+pub const ACCESS_ATOMIC: u32 = 4u32
+
+pub const STAGE_VERTEX: u32 = 1u32
+pub const STAGE_FRAGMENT: u32 = 2u32
+pub const STAGE_COMPUTE: u32 = 4u32
+pub const STAGE_TASK: u32 = 8u32
+pub const STAGE_MESH: u32 = 16u32
+
+/// One statically accessed resource handle field inside a shader's push-constant struct.
+pub struct PushFieldAccess {
+    pub field_index: u32
+    pub field_name: str
+    pub offset: u32
+    pub size: u32
+    pub handle_kind: ResourceHandleKind
+    pub access_flags: u32
+    pub stage_mask: u32
+}
+
+/// Static reflection summary paired with every compiled SPIR-V entry point.
+pub struct ShaderAccessSummary {
+    pub entry_name: str
+    pub stage_mask: u32
+    pub push_size: u32
+    pub uses_dynamic_pool: bool
+    pub accesses: Vec<PushFieldAccess>
+}
+
+/// Round `off` up to the nearest multiple of `align` (`align >= 1`).
+pub fn scalar_align_up(off: u32, align: u32) -> u32 {
+    if align <= 1u32 { return off }
+    let rem = off % align
+    if rem == 0u32 { off } else { off + (align - rem) }
+}
+
+/// Compute scalar-block `(size, align)` in bytes for `ty_id` (matching `VK_EXT_scalar_block_layout`
+/// and `compiler/codegen/layout.blood` `@repr(C)` scalar rules).
+pub fn scalar_type_size_align(m: Module, ty_id: u32) -> (u32, u32) {
+    if ty_id.to_u64() >= m.types.len() { return (0u32, 1u32) }
+    match m.types[ty_id.to_u64()] {
+        Type.Void => (0u32, 1u32)
+        Type.Bool => (4u32, 4u32)
+        Type.F16 => (2u32, 2u32)
+        Type.I32 | Type.U32 | Type.F32 => (4u32, 4u32)
+        Type.I64 | Type.U64 => (8u32, 8u32)
+        Type.Vec { elem, lanes } => {
+            let (esz, eal) = scalar_type_size_align(m, elem)
+            // Scalar block layout aligns vectors to their element scalar alignment (matching C/scalar layout).
+            (esz * lanes, eal)
+        }
+        Type.Mat { col_ty, cols } => {
+            let (csz, cal) = scalar_type_size_align(m, col_ty)
+            (csz * cols, cal)
+        }
+        Type.Array { elem, len, .. } => {
+            let (esz, eal) = scalar_type_size_align(m, elem)
+            let stride = scalar_align_up(esz, eal)
+            (stride * len, eal)
+        }
+        Type.Struct { fields, .. } => {
+            let off: u32 = 0u32
+            let max_al: u32 = 1u32
+            for f in fields {
+                let (fsz, fal) = scalar_type_size_align(m, f.ty)
+                if fal > max_al { max_al = fal }
+                off = scalar_align_up(off, fal) + fsz
+            }
+            (scalar_align_up(off, max_al), max_al)
+        }
+        Type.Ptr { storage, .. } => match storage {
+            StorageClass.PhysicalStorageBuffer => (8u32, 8u32)
+            _ => (0u32, 1u32)
+        }
+        Type.RuntimeArray { .. } | Type.SampledImage2D { .. } | Type.StorageImage2D { .. }
+        | Type.Sampler | Type.CombinedImageSampler { .. } | Type.RayQueryKHR
+        | Type.AccelerationStructureKHR => (0u32, 1u32)
+    }
+}
+
+/// Populate exact scalar-block `Offset`, `ArrayStride`, and `MatrixStride` on `struct_ty_id`
+/// (and any nested structs/arrays it contains) in place, returning `(total_size, align)`.
+pub fn compute_struct_scalar_layout(mut m: Module, struct_ty_id: u32) -> (u32, u32) fails { ShaderError } {
+    if struct_ty_id.to_u64() >= m.types.len() {
+        fail ShaderError { message: "invalid struct type index ${struct_ty_id}" }
+    }
+    let Type.Struct { name, fields, is_block } = m.types[struct_ty_id.to_u64()].clone() else {
+        fail ShaderError { message: "type ${struct_ty_id} is not a struct" }
+    }
+    let off: u32 = 0u32
+    let max_al: u32 = 1u32
+    let new_fields: Vec<StructField> = Vec.with_capacity(fields.len())
+    for f in fields {
+        // Recursively lay out nested structs and compute explicit array strides.
+        let field_ty = f.ty
+        if field_ty.to_u64() < m.types.len() {
+            match m.types[field_ty.to_u64()].clone() {
+                Type.Struct { .. } => {
+                    let _ = compute_struct_scalar_layout(mut m, field_ty)?
+                }
+                Type.Array { elem, len, .. } => {
+                    let (esz, eal) = scalar_type_size_align(m, elem)
+                    let stride = scalar_align_up(esz, eal)
+                    field_ty = m.intern_type(Type.Array { elem, len, stride })
+                }
+                _ => ()
+            }
+        }
+        let (fsz, fal) = scalar_type_size_align(m, field_ty)
+        let mat_stride: u32 = if field_ty.to_u64() < m.types.len() {
+            match m.types[field_ty.to_u64()] {
+                Type.Mat { col_ty, .. } => {
+                    let (csz, cal) = scalar_type_size_align(m, col_ty)
+                    scalar_align_up(csz, cal)
+                }
+                _ => 0u32
+            }
+        } else { 0u32 }
+        if fal > max_al { max_al = fal }
+        let aligned_off = scalar_align_up(off, fal)
+        new_fields.push(StructField {
+            name: f.name.clone(),
+            ty: field_ty,
+            offset: aligned_off,
+            matrix_stride: mat_stride,
+            builtin: f.builtin,
+            location: f.location,
+            handle_kind: f.handle_kind,
+        })
+        off = aligned_off + fsz
+    }
+    let total = scalar_align_up(off, max_al)
+    m.types[struct_ty_id.to_u64()] = Type.Struct { name, fields: new_fields, is_block }
+    (total, max_al)
+}
+
+/// Verify push-constant struct size is `<= 128` bytes; returns total byte size or a diagnostic naming `Slice<T>`.
+pub fn verify_push_constant_layout(mut m: Module, push_struct_ty: u32) -> u32 fails { ShaderError } {
+    let (size, _) = compute_struct_scalar_layout(mut m, push_struct_ty)?
+    if size > MAX_PUSH_BYTES {
+        fail ShaderError { message: "push-constant struct is ${size} bytes, exceeding the ${MAX_PUSH_BYTES}-byte GPU limit; move bulk data into a Slice<T> buffer" }
+    }
+    size
+}
+
+/// Convert `Stage` to stage bitmask.
+pub fn stage_mask_of(stage: Stage) -> u32 {
+    match stage {
+        Stage.Vertex => STAGE_VERTEX
+        Stage.Fragment => STAGE_FRAGMENT
+        Stage.Compute { .. } => STAGE_COMPUTE
+        Stage.Task { .. } => STAGE_TASK
+        Stage.Mesh { .. } => STAGE_MESH
+    }
+}
+
+/// Canonical string name of `ResourceHandleKind`.
+pub fn handle_kind_name(k: ResourceHandleKind) -> str {
+    match k {
+        ResourceHandleKind.Tex2d => "Tex2d"
+        ResourceHandleKind.StorageTex2d => "StorageTex2d"
+        ResourceHandleKind.SamplerId => "SamplerId"
+        ResourceHandleKind.Slice => "Slice"
+        ResourceHandleKind.MutSlice => "MutSlice"
+        ResourceHandleKind.TlasId => "TlasId"
+    }
+}
+
+/// Extract static `ShaderAccessSummary` for `m.entry_points[entry_idx]` by tracing push-struct
+/// field projections to loads, stores, image ops, and atomics across all reachable functions.
+pub fn extract_access_summary(m: Module, entry_idx: u64) -> ShaderAccessSummary {
+    if entry_idx >= m.entry_points.len() {
+        return ShaderAccessSummary { entry_name: "", stage_mask: 0u32, push_size: 0u32, uses_dynamic_pool: false, accesses: [] }
+    }
+    let ep = m.entry_points[entry_idx]
+    let smask = stage_mask_of(ep.stage)
+    let push_size: u32 = match m.push_struct_ty {
+        Option.Some(pty) => scalar_type_size_align(m, pty).0
+        Option.None => 0u32
+    }
+    let uses_dynamic = false
+    let field_flags = Map.new<u32, u32>()
+    let push_var = m.push_var_id ?? 0u32
+
+    // Map SSA ID -> push field index (for values derived from AccessChain(push_var, field_idx)).
+    let id_field = Map.new<u32, u32>()
+    let const_u32_map = Map.new<u32, u32>()
+    let fn_vars = Set.new<u32>()
+    let psb_ptrs = Set.new<u32>()
+
+    for f in m.funcs {
+        for blk in f.blocks {
+            for inst in blk.insts {
+                match inst.kind {
+                    InstKind.ConstU32 { value } => const_u32_map.insert(inst.id, value)
+                    InstKind.ConstI32 { value } if value >= 0i32 => const_u32_map.insert(inst.id, value.to_u32())
+                    InstKind.Variable { storage: StorageClass.Function } => { let _ = fn_vars.insert(inst.id) }
+                    InstKind.ConvertUToPtr { .. } => { let _ = psb_ptrs.insert(inst.id) }
+                    _ => ()
+                }
+            }
+        }
+    }
+
+    // Propagate push-field origin through AccessChain / Load / CompositeExtract / CompositeConstruct / FunctionCall / IAdd / ConvertUToPtr / CopyObject / local Store.
+    for _pass in 0u64..6u64 {
+        for f in m.funcs {
+            for blk in f.blocks {
+                for inst in blk.insts {
+                    match inst.kind {
+                        InstKind.AccessChain { base, indices } => {
+                            if psb_ptrs.contains(base) { let _ = psb_ptrs.insert(inst.id) }
+                            if base == push_var && indices.len() >= 1u64 {
+                                if const_u32_map.lookup(indices[0]) is Option.Some(fi) {
+                                    id_field.insert(inst.id, fi)
+                                }
+                            } else if id_field.lookup(base) is Option.Some(fi) {
+                                id_field.insert(inst.id, fi)
+                            }
+                        }
+                        InstKind.Load { ptr, .. } => {
+                            if id_field.lookup(ptr) is Option.Some(fi) {
+                                id_field.insert(inst.id, fi)
+                                // Load from a BDA pointer derived from a Slice/MutSlice marks READ.
+                                if psb_ptrs.contains(ptr) {
+                                    let prev = field_flags.lookup(fi) ?? 0u32
+                                    field_flags.insert(fi, prev | ACCESS_READ)
+                                }
+                            }
+                        }
+                        InstKind.CompositeExtract { composite, .. } => {
+                            if id_field.lookup(composite) is Option.Some(fi) { id_field.insert(inst.id, fi) }
+                        }
+                        InstKind.CompositeConstruct { elems } => {
+                            if elems.len() > 0u64 {
+                                if id_field.lookup(elems[0]) is Option.Some(fi) {
+                                    id_field.insert(inst.id, fi)
+                                }
+                            }
+                        }
+                        InstKind.FunctionCall { callee, args } => {
+                            for cf in m.funcs {
+                                if cf.id == callee {
+                                    for ai in 0u64..args.len() {
+                                        if ai < cf.params.len() {
+                                            if id_field.lookup(args[ai]) is Option.Some(fi) {
+                                                id_field.insert(cf.params[ai].0, fi)
+                                            }
+                                        }
+                                    }
+                                    break
+                                }
+                            }
+                        }
+                        InstKind.ConvertUToPtr { addr } => {
+                            if id_field.lookup(addr) is Option.Some(fi) { id_field.insert(inst.id, fi) }
+                        }
+                        InstKind.IAdd { lhs, rhs } => {
+                            if id_field.lookup(lhs) is Option.Some(fi) { id_field.insert(inst.id, fi) }
+                            else if id_field.lookup(rhs) is Option.Some(fi) { id_field.insert(inst.id, fi) }
+                        }
+                        InstKind.CopyObject { src, non_uniform } => {
+                            if non_uniform { uses_dynamic = true }
+                            if id_field.lookup(src) is Option.Some(fi) { id_field.insert(inst.id, fi) }
+                        }
+                        InstKind.Store { ptr, val, .. } => {
+                            if fn_vars.contains(ptr) {
+                                if id_field.lookup(val) is Option.Some(fi) { id_field.insert(ptr, fi) }
+                            } else if id_field.lookup(ptr) is Option.Some(fi) {
+                                let prev = field_flags.lookup(fi) ?? 0u32
+                                field_flags.insert(fi, prev | ACCESS_WRITE)
+                            }
+                        }
+                        InstKind.AtomicIAdd { ptr, .. } | InstKind.AtomicUMin { ptr, .. }
+                        | InstKind.AtomicUMax { ptr, .. } | InstKind.AtomicExchange { ptr, .. }
+                        | InstKind.AtomicCompareExchange { ptr, .. } | InstKind.AtomicAnd { ptr, .. }
+                        | InstKind.AtomicOr { ptr, .. } | InstKind.AtomicStore { ptr, .. } => {
+                            if id_field.lookup(ptr) is Option.Some(fi) {
+                                let prev = field_flags.lookup(fi) ?? 0u32
+                                field_flags.insert(fi, prev | ACCESS_READ | ACCESS_WRITE | ACCESS_ATOMIC)
+                            }
+                        }
+                        InstKind.AtomicLoad { ptr } => {
+                            if id_field.lookup(ptr) is Option.Some(fi) {
+                                let prev = field_flags.lookup(fi) ?? 0u32
+                                field_flags.insert(fi, prev | ACCESS_READ | ACCESS_ATOMIC)
+                            }
+                        }
+                        InstKind.SampledImage { image, sampler } => {
+                            if id_field.lookup(image) is Option.Some(fi) {
+                                let prev = field_flags.lookup(fi) ?? 0u32
+                                field_flags.insert(fi, prev | ACCESS_READ)
+                                id_field.insert(inst.id, fi)
+                            }
+                            if id_field.lookup(sampler) is Option.Some(fi) {
+                                let prev = field_flags.lookup(fi) ?? 0u32
+                                field_flags.insert(fi, prev | ACCESS_READ)
+                            }
+                        }
+                        InstKind.ImageRead { image, .. } => {
+                            if id_field.lookup(image) is Option.Some(fi) {
+                                let prev = field_flags.lookup(fi) ?? 0u32
+                                field_flags.insert(fi, prev | ACCESS_READ)
+                            }
+                        }
+                        InstKind.ImageWrite { image, .. } => {
+                            if id_field.lookup(image) is Option.Some(fi) {
+                                let prev = field_flags.lookup(fi) ?? 0u32
+                                field_flags.insert(fi, prev | ACCESS_WRITE)
+                            }
+                        }
+                        InstKind.RayQueryInitialize { accel, .. } => {
+                            if id_field.lookup(accel) is Option.Some(fi) {
+                                let prev = field_flags.lookup(fi) ?? 0u32
+                                field_flags.insert(fi, prev | ACCESS_READ)
+                            }
+                        }
+                        _ => ()
+                    }
+                    // Also track bindless descriptor array indexing from a push-field handle ID.
+                    if inst.kind is InstKind.AccessChain { base, indices } && indices.len() == 1u64 {
+                        let is_bindless = (m.bindless_tex_var is Option.Some(tv) && base == tv)
+                            || (m.bindless_storage_var is Option.Some(sv) && base == sv)
+                            || (m.bindless_sampler_var is Option.Some(smv) && base == smv)
+                            || (m.bindless_tlas_var is Option.Some(tlv) && base == tlv)
+                        if is_bindless {
+                            if id_field.lookup(indices[0]) is Option.Some(fi) {
+                                id_field.insert(inst.id, fi)
+                            } else {
+                                uses_dynamic = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let accesses: Vec<PushFieldAccess> = []
+    if m.push_struct_ty is Option.Some(pty) && pty.to_u64() < m.types.len() {
+        if m.types[pty.to_u64()] is Type.Struct { fields, .. } {
+            for fi in 0u64..fields.len() {
+                let f = fields[fi]
+                let eff_hk: Option<ResourceHandleKind> = match f.handle_kind {
+                    Option.Some(ResourceHandleKind.Slice) => {
+                        let fl = field_flags.lookup(fi.to_u32()) ?? 0u32
+                        if (fl & ACCESS_WRITE) != 0u32 { Option.Some(ResourceHandleKind.MutSlice) } else { Option.Some(ResourceHandleKind.Slice) }
+                    }
+                    other => other
+                }
+                if eff_hk is Option.Some(hk) {
+                    let flags = field_flags.lookup(fi.to_u32()) ?? match hk {
+                        ResourceHandleKind.Tex2d | ResourceHandleKind.SamplerId | ResourceHandleKind.Slice | ResourceHandleKind.TlasId => ACCESS_READ
+                        ResourceHandleKind.StorageTex2d | ResourceHandleKind.MutSlice => ACCESS_READ | ACCESS_WRITE
+                    }
+                    let (fsz, _) = scalar_type_size_align(m, f.ty)
+                    accesses.push(PushFieldAccess {
+                        field_index: fi.to_u32(),
+                        field_name: f.name.clone(),
+                        offset: f.offset,
+                        size: fsz,
+                        handle_kind: hk,
+                        access_flags: flags,
+                        stage_mask: smask,
+                    })
+                }
+            }
+        }
+    }
+    ShaderAccessSummary {
+        entry_name: ep.name.clone(),
+        stage_mask: smask,
+        push_size,
+        uses_dynamic_pool: uses_dynamic,
+        accesses,
+    }
+}
+
+/// Serialize a `ShaderAccessSummary` into canonical `schema_version: 1` JSON.
+pub fn access_summary_to_json(s: ShaderAccessSummary) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"schema_version\":1,\"entry_name\":\"")
+    b.push_str(s.entry_name)
+    b.push_str("\",\"stage_mask\":")
+    b.push_u64(s.stage_mask.to_u64())
+    b.push_str(",\"push_size\":")
+    b.push_u64(s.push_size.to_u64())
+    b.push_str(",\"uses_dynamic_pool\":")
+    b.push_str(if s.uses_dynamic_pool { "true" } else { "false" })
+    b.push_str(",\"accesses\":[")
+    for i in 0u64..s.accesses.len() {
+        if i > 0u64 { b.push_str(",") }
+        let a = s.accesses[i]
+        b.push_str("{\"field_index\":")
+        b.push_u64(a.field_index.to_u64())
+        b.push_str(",\"field_name\":\"")
+        b.push_str(a.field_name)
+        b.push_str("\",\"offset\":")
+        b.push_u64(a.offset.to_u64())
+        b.push_str(",\"size\":")
+        b.push_u64(a.size.to_u64())
+        b.push_str(",\"handle_kind\":\"")
+        b.push_str(handle_kind_name(a.handle_kind))
+        b.push_str("\",\"read\":")
+        b.push_str(if (a.access_flags & ACCESS_READ) != 0u32 { "true" } else { "false" })
+        b.push_str(",\"write\":")
+        b.push_str(if (a.access_flags & ACCESS_WRITE) != 0u32 { "true" } else { "false" })
+        b.push_str(",\"atomic\":")
+        b.push_str(if (a.access_flags & ACCESS_ATOMIC) != 0u32 { "true" } else { "false" })
+        b.push_str(",\"stage_mask\":")
+        b.push_u64(a.stage_mask.to_u64())
+        b.push_str("}")
+    }
+    b.push_str("]}")
+    try { b.to_str()? } catch { std.Malformed { .. } => "{}" }
+}

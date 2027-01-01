@@ -1,0 +1,115 @@
+/// World 3 (`temple`): Submerged Sunlit Temple Colonnade & Bioluminescent Relic.
+///
+/// Rippling reflective turquoise water (`wave_height`), stepped white marble sanctuary,
+/// 6 fluted classical columns supporting a carved ring architrave, and a floating
+/// glowing cyan-emerald relic — all rendered with compiler `@grad` normals & 1-bounce reflections.
+namespace sdf_world
+
+@grad
+pub fn world_sdf(p: [f32; 3], t: f32) -> f32 {
+    // Rippled reflective ocean surface
+    let water = p[1] - wave_height(p[0], p[2], t)
+
+    // Stepped circular sanctuary dais rising out of the water
+    let step1 = sd_cylinder([p[0], p[1] - 0.14f32, p[2]], 3.35f32, 0.18f32) - 0.04f32
+    let step2 = sd_cylinder([p[0], p[1] - 0.34f32, p[2]], 2.85f32, 0.14f32) - 0.03f32
+    let altar = sd_cylinder([p[0], p[1] - 0.62f32, p[2]], 0.92f32, 0.24f32) - 0.04f32
+    let basin_cut = sd_sphere([p[0], p[1] - 1.05f32, p[2]], 0.65f32)
+    let dais = smin(smin(step1, step2, 0.08f32), sdiff(altar, basin_cut, 0.08f32), 0.12f32)
+
+    // Six classical columns positioned at radius 2.35 (branchless 6-fold symmetry via explicit coordinates!)
+    let cr = 2.35f32
+    let c0 = sd_cylinder([p[0] - cr, p[1] - 1.75f32, p[2]], 0.20f32, 1.38f32)
+    let c1 = sd_cylinder([p[0] + cr, p[1] - 1.75f32, p[2]], 0.20f32, 1.38f32)
+    let hx = cr * 0.5f32
+    let hz = cr * 0.8660254f32
+    let c2 = sd_cylinder([p[0] - hx, p[1] - 1.75f32, p[2] - hz], 0.20f32, 1.38f32)
+    let c3 = sd_cylinder([p[0] + hx, p[1] - 1.75f32, p[2] - hz], 0.20f32, 1.38f32)
+    let c4 = sd_cylinder([p[0] - hx, p[1] - 1.75f32, p[2] + hz], 0.20f32, 1.38f32)
+    let c5 = sd_cylinder([p[0] + hx, p[1] - 1.75f32, p[2] + hz], 0.20f32, 1.38f32)
+    let cols_raw = gpu_min(gpu_min(gpu_min(c0, c1), gpu_min(c2, c3)), gpu_min(c4, c5))
+    // Subtle vertical fluting & capital rings on every column
+    let flute = 0.015f32 * gpu_sin(p[0] * 14.0f32) * gpu_cos(p[2] * 14.0f32)
+    let cols = cols_raw + flute
+
+    // Upper carved circular temple architrave crown + recessed cornice ring
+    let crown_outer = sd_torus([p[0], p[1] - 3.22f32, p[2]], 2.35f32, 0.30f32)
+    let crown_trim = sd_torus([p[0], p[1] - 3.46f32, p[2]], 2.52f32, 0.12f32)
+    let crown = smin(crown_outer, crown_trim, 0.10f32)
+
+    let temple = smin(smin(dais, cols, 0.14f32), crown, 0.16f32)
+
+    // Floating bioluminescent relic & orbiting pearl torus above the sanctuary altar
+    let hover = 1.82f32 + 0.16f32 * gpu_sin(t * 1.4f32)
+    let rp = rot_y(rot_x([p[0], p[1] - hover, p[2]], 0.38f32), t * 0.85f32)
+    let crystal = sd_octahedron(rp, 0.56f32) - 0.05f32
+    let orb_ring = sd_torus(rot_z(rp, 0.72f32), 0.88f32, 0.075f32)
+    let relic = smin(crystal, orb_ring, 0.12f32)
+
+    gpu_min(gpu_min(water, temple), relic)
+}
+
+pub fn world_material(p: [f32; 3], n: [f32; 3], t: f32) -> WorldMat {
+    let hover = 1.82f32 + 0.16f32 * gpu_sin(t * 1.4f32)
+    let rel_d = len3([p[0], p[1] - hover, p[2]])
+
+    // Default: sun-bleached veined travertine marble with turquoise moss near waterline
+    let vein = 0.5f32 + 0.5f32 * gpu_sin(p[0] * 3.1f32 + p[1] * 5.2f32 + gpu_cos(p[2] * 2.7f32) * 1.4f32)
+    let marble = v3_mix([0.78f32, 0.75f32, 0.69f32], [0.92f32, 0.89f32, 0.82f32], vein)
+    let wet = gpu_smoothstep(0.45f32, 0.08f32, p[1])
+    let moss = gpu_smoothstep(0.55f32, 0.15f32, p[1]) * gpu_smoothstep(0.3f32, 0.9f32, n[1])
+    let col = v3_mix(marble, [0.16f32, 0.38f32, 0.30f32], moss * 0.55f32)
+    let altar_glow = gpu_exp(-len2(p[0], p[2]) * 1.8f32) * gpu_smoothstep(0.4f32, 0.9f32, p[1]) * 0.35f32
+    let mat = WorldMat {
+        albedo: v3_scale(col, 1.0f32 - wet * 0.25f32)
+        roughness: gpu_mix(0.58f32, 0.16f32, wet)
+        metallic: 0.02f32
+        emissive: v3_scale([0.12f32, 0.85f32, 0.92f32], altar_glow)
+    }
+
+    // Rippling reflective turquoise ocean water
+    let wh = wave_height(p[0], p[2], t)
+    if p[1] < wh + 0.03f32 {
+        let r = len2(p[0], p[2])
+        let shallow = gpu_smoothstep(6.5f32, 3.2f32, r)
+        let foam = gpu_smoothstep(3.62f32, 3.36f32, r) * (0.5f32 + 0.5f32 * gpu_sin(r * 16.0f32 - t * 3.0f32))
+        let deep_c = [0.02f32, 0.14f32, 0.22f32]
+        let shallow_c = [0.04f32, 0.38f32, 0.44f32]
+        let water_c = v3_mix(v3_mix(deep_c, shallow_c, shallow), [0.76f32, 0.90f32, 0.94f32], foam * 0.45f32)
+        mat = WorldMat {
+            albedo: water_c
+            roughness: gpu_mix(0.06f32, 0.35f32, foam)
+            metallic: 0.15f32
+            emissive: [0.0f32, 0.0f32, 0.0f32]
+        }
+    }
+
+    // Glowing turquoise bioluminescent crystal relic
+    if rel_d < 1.05f32 {
+        if p[1] > 1.05f32 {
+            let pulse = 0.85f32 + 0.35f32 * gpu_sin(t * 2.6f32)
+            let core_w = gpu_smoothstep(0.95f32, 0.45f32, rel_d)
+            mat = WorldMat {
+                albedo: v3_mix([0.82f32, 0.90f32, 0.96f32], [0.22f32, 0.96f32, 0.92f32], core_w)
+                roughness: 0.08f32
+                metallic: 0.55f32
+                emissive: v3_scale([0.18f32, 2.20f32, 2.40f32], (0.45f32 + core_w * 0.95f32) * pulse)
+            }
+        }
+    }
+    mat
+}
+
+pub fn world_env(t: f32) -> WorldEnv {
+    let _ = t
+    WorldEnv {
+        sun_dir: gpu_normalize([0.58f32, 0.56f32, -0.59f32])
+        sun_color: [1.95f32, 1.72f32, 1.38f32]
+        sky_zenith: [0.08f32, 0.28f32, 0.56f32]
+        sky_horizon: [0.58f32, 0.80f32, 0.88f32]
+        fog_color: [0.38f32, 0.62f32, 0.72f32]
+        fog_density: 0.0010f32
+        ambient_up: [0.28f32, 0.44f32, 0.58f32]
+        ambient_down: [0.08f32, 0.26f32, 0.30f32]
+    }
+}

@@ -1,0 +1,76 @@
+namespace vice_city_host
+
+test "gamepad ignores held buttons on connect, keeps a tap and preserves diagonals" {
+    let pad = Gamepad {}
+    pad.buttons[4] = pad_button(0x13b)
+    pad.axes[3] = 16
+    pad.axes[5] = 17
+    pad_event(mut pad, 129, 4, 1)
+    assert pad.input.held == PAD_MENU
+    assert pad.input.pressed == 0
+    pad_event(mut pad, 1, 4, 0)
+    pad_event(mut pad, 1, 4, 1)
+    pad_event(mut pad, 1, 4, 0)
+    assert pad.input.held == 0
+    assert pad.input.pressed == PAD_MENU
+    pad_event(mut pad, 2, 3, 32767)
+    pad_event(mut pad, 2, 5, -32767)
+    assert pad.input.held == (PAD_RIGHT | PAD_UP)
+    pad_event(mut pad, 2, 3, -32767)
+    assert pad.input.held == (PAD_LEFT | PAD_UP)
+    pad_event(mut pad, 2, 5, 0)
+    assert pad.input.held == PAD_LEFT
+}
+
+test "gamepad calibrates remapped triggers and sticks with neutral dead zones" {
+    let pad = Gamepad {}
+    pad.axes[0] = 5
+    pad.axes[1] = 2
+    pad.axes[2] = 0
+    pad_event(mut pad, 130, 0, -32767)
+    pad_event(mut pad, 130, 1, -32500)
+    pad_event(mut pad, 130, 2, 1000)
+    assert pad.input.lt == 0.0 && pad.input.rt == 0.0 && pad.input.lx == 0.0
+    pad_event(mut pad, 2, 0, 32767)
+    pad_event(mut pad, 2, 1, 0)
+    pad_event(mut pad, 2, 2, -32768)
+    assert pad.input.lt > 0.48 && pad.input.lt < 0.5
+    assert pad.input.rt == 1.0 && pad.input.lx == -1.0
+}
+
+test "gamepad packed axes leave digital inputs intact at full travel" {
+    assert pad_input_bits(PadInput {}) == 0
+    let centered = pad_input_bits(PadInput { connected: true })
+    assert centered == (IN_PAD | (63u32 << 11u32))
+    let full = pad_input_bits(PadInput {
+        connected: true, lx: 1.0, rt: 1.0, lt: 1.0, pressed: PAD_MENU, held: PAD_A | PAD_B
+    })
+    assert (full & 2047) == (IN_PAD | IN_HELP | IN_HANDBRAKE | IN_BOOST)
+    assert ((full >> 11u32) & 127) == 126
+    assert ((full >> 18u32) & 127) == 127
+    assert (full >> 25u32) == 127
+}
+
+test "gamepad idle reads keep analog input until disconnect and clear tap edges" {
+    provide { std.os.Libc } {
+        let (reader, writer) = std.os.unix_pair_nonblocking()?
+        let pad = Gamepad { fd: std.os.into_raw(move reader), input: PadInput { connected: true } }
+        defer gamepad_close(pad)
+        pad.buttons[7] = PAD_MENU
+        pad.axes[6] = 5
+        let events: [u8; 24] = [
+            0, 0, 0, 0, 255, 127, 2, 6,
+            0, 0, 0, 0, 1, 0, 1, 7,
+            0, 0, 0, 0, 0, 0, 1, 7,
+        ]
+        let sent = try std.os.write_all(writer, events)
+        let tap = gamepad_poll(mut pad, 0)
+        let idle = gamepad_poll(mut pad, 1)
+        std.os.close(move writer)?
+        let gone = gamepad_poll(mut pad, 2)
+        assert sent.is_ok()
+        assert tap.pressed == PAD_MENU && tap.held == 0 && tap.rt == 1.0
+        assert idle.pressed == 0 && idle.rt == 1.0 && idle.connected
+        assert !gone.connected && gone.rt == 0.0
+    }
+}

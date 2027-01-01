@@ -1,0 +1,376 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>twin-02-pbr — Three.js WebGPU PBR Reference Twin</title>
+  <link rel="icon" href="data:,">
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #000;
+    }
+    canvas {
+      display: block;
+      width: 1920px;
+      height: 1080px;
+    }
+  </style>
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "/vendor/three/build/three.webgpu.js",
+      "three/webgpu": "/vendor/three/build/three.webgpu.js",
+      "three/tsl": "/vendor/three/build/three.tsl.js"
+    }
+  }
+  </script>
+</head>
+<body>
+  <script type="module">
+    import * as THREE from 'three/webgpu';
+
+    const WIDTH = 1920;
+    const HEIGHT = 1080;
+
+    const params = new URLSearchParams(window.location.search);
+    const hasTimeParam = params.has('time');
+    const isStaticParam = params.get('static') === '1' || params.get('static') === 'true';
+    const hasStaticGlobal = typeof window.__STATIC_TIME__ === 'number';
+    const fixedTime = hasTimeParam
+      ? Number(params.get('time'))
+      : hasStaticGlobal
+        ? window.__STATIC_TIME__
+        : isStaticParam
+          ? 0.0
+          : null;
+
+    function linearColor(r, g, b) {
+      return new THREE.Color().setRGB(r, g, b, THREE.LinearSRGBColorSpace);
+    }
+
+    // Procedural 256x256 mipmapped RGBA8 sRGB checker texture with seam/grout lines.
+    // DataTexture uses flipY = false so row y=0 maps directly to texture coordinate v=0 in WebGPU/Vulkan.
+    function makeProceduralTexture({ size, tileSize, evenRGBA, oddRGBA, seamRGBA }) {
+      const data = new Uint8Array(size * size * 4);
+      for (let y = 0; y < size; y++) {
+        const cy = Math.floor(y / tileSize);
+        const ySeam = (y % tileSize) === 0;
+        for (let x = 0; x < size; x++) {
+          const cx = Math.floor(x / tileSize);
+          const xSeam = (x % tileSize) === 0;
+          const odd = (cx + cy) & 1;
+          const c = (xSeam || ySeam) ? seamRGBA : (odd ? oddRGBA : evenRGBA);
+          const idx = (y * size + x) * 4;
+          data[idx] = c[0];
+          data[idx + 1] = c[1];
+          data[idx + 2] = c[2];
+          data[idx + 3] = c[3];
+        }
+      }
+      const tex = new THREE.DataTexture(data, size, size, THREE.RGBAFormat, THREE.UnsignedByteType);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      tex.wrapS = THREE.RepeatWrapping;
+      tex.wrapT = THREE.RepeatWrapping;
+      tex.magFilter = THREE.LinearFilter;
+      tex.minFilter = THREE.LinearMipmapLinearFilter;
+      tex.generateMipmaps = true;
+      tex.flipY = false;
+      tex.needsUpdate = true;
+      return tex;
+    }
+
+    // Deterministic parametric sphere (CCW outward winding).
+    // For iy = 0..segV, ix = 0..segU:
+    //   u = ix / segU, v = iy / segV
+    //   phi = u * 2*PI, theta = v * PI
+    //   n = (-cos(phi)*sin(theta), cos(theta), sin(phi)*sin(theta))
+    //   pos = r * n, uv = (u * 2.0, v * 1.0)
+    // Triangles per quad (a, c, b) and (b, c, d).
+    function buildSphere(r, segU, segV) {
+      const row = segU + 1;
+      const vertCount = (segV + 1) * row;
+      const positions = new Float32Array(vertCount * 3);
+      const normals = new Float32Array(vertCount * 3);
+      const uvs = new Float32Array(vertCount * 2);
+
+      let pOff = 0;
+      let nOff = 0;
+      let uvOff = 0;
+      for (let iy = 0; iy <= segV; iy++) {
+        const v = iy / segV;
+        const theta = v * Math.PI;
+        const sinTheta = Math.sin(theta);
+        const cosTheta = Math.cos(theta);
+        for (let ix = 0; ix <= segU; ix++) {
+          const u = ix / segU;
+          const phi = u * Math.PI * 2.0;
+          const nx = -Math.cos(phi) * sinTheta;
+          const ny = cosTheta;
+          const nz = Math.sin(phi) * sinTheta;
+
+          positions[pOff++] = r * nx;
+          positions[pOff++] = r * ny;
+          positions[pOff++] = r * nz;
+
+          normals[nOff++] = nx;
+          normals[nOff++] = ny;
+          normals[nOff++] = nz;
+
+          uvs[uvOff++] = u * 2.0;
+          uvs[uvOff++] = v * 1.0;
+        }
+      }
+
+      const indices = new Uint32Array(segU * segV * 6);
+      let iOff = 0;
+      for (let iy = 0; iy < segV; iy++) {
+        for (let ix = 0; ix < segU; ix++) {
+          const a = iy * row + ix;
+          const b = a + 1;
+          const c = (iy + 1) * row + ix;
+          const d = c + 1;
+          indices[iOff++] = a;
+          indices[iOff++] = c;
+          indices[iOff++] = b;
+          indices[iOff++] = b;
+          indices[iOff++] = c;
+          indices[iOff++] = d;
+        }
+      }
+
+      const geom = new THREE.BufferGeometry();
+      geom.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+      geom.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+      geom.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+      geom.setIndex(new THREE.BufferAttribute(indices, 1));
+      return geom;
+    }
+
+    // Deterministic parametric torus (CCW outward winding).
+    // For iv = 0..segV, iu = 0..segU:
+    //   u = (iu / segU) * 2*PI, v = (iv / segV) * 2*PI
+    //   pos = ((R + r*cos(v))*cos(u), (R + r*cos(v))*sin(u), r*sin(v))
+    //   n   = (cos(v)*cos(u), cos(v)*sin(u), sin(v))
+    //   uv  = (iu / segU, iv / segV)
+    // Triangles per quad (a, b, c) and (b, d, c).
+    function buildTorus(R, r, segU, segV) {
+      const row = segU + 1;
+      const vertCount = (segV + 1) * row;
+      const positions = new Float32Array(vertCount * 3);
+      const normals = new Float32Array(vertCount * 3);
+      const uvs = new Float32Array(vertCount * 2);
+
+      let pOff = 0;
+      let nOff = 0;
+      let uvOff = 0;
+      for (let iv = 0; iv <= segV; iv++) {
+        const vNorm = iv / segV;
+        const v = vNorm * Math.PI * 2.0;
+        const cosV = Math.cos(v);
+        const sinV = Math.sin(v);
+        const ringR = R + r * cosV;
+        for (let iu = 0; iu <= segU; iu++) {
+          const uNorm = iu / segU;
+          const u = uNorm * Math.PI * 2.0;
+          const cosU = Math.cos(u);
+          const sinU = Math.sin(u);
+
+          positions[pOff++] = ringR * cosU;
+          positions[pOff++] = ringR * sinU;
+          positions[pOff++] = r * sinV;
+
+          normals[nOff++] = cosV * cosU;
+          normals[nOff++] = cosV * sinU;
+          normals[nOff++] = sinV;
+
+          uvs[uvOff++] = uNorm;
+          uvs[uvOff++] = vNorm;
+        }
+      }
+
+      const indices = new Uint32Array(segU * segV * 6);
+      let iOff = 0;
+      for (let iv = 0; iv < segV; iv++) {
+        for (let iu = 0; iu < segU; iu++) {
+          const a = iv * row + iu;
+          const b = a + 1;
+          const c = (iv + 1) * row + iu;
+          const d = c + 1;
+          indices[iOff++] = a;
+          indices[iOff++] = b;
+          indices[iOff++] = c;
+          indices[iOff++] = b;
+          indices[iOff++] = d;
+          indices[iOff++] = c;
+        }
+      }
+
+      const geom = new THREE.BufferGeometry();
+      geom.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+      geom.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+      geom.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+      geom.setIndex(new THREE.BufferAttribute(indices, 1));
+      return geom;
+    }
+
+    // Deterministic horizontal plane at y=0 (CCW upward winding).
+    // Vertices: (-w/2,0,-d/2), (-w/2,0,+d/2), (+w/2,0,+d/2), (+w/2,0,-d/2)
+    // Triangles: (0, 1, 2), (0, 2, 3) -> normal (0, +1, 0).
+    function buildPlane(w, d, uvRepeat) {
+      const hw = w * 0.5;
+      const hd = d * 0.5;
+      const positions = new Float32Array([
+        -hw, 0.0, -hd,
+        -hw, 0.0,  hd,
+         hw, 0.0,  hd,
+         hw, 0.0, -hd,
+      ]);
+      const normals = new Float32Array([
+        0.0, 1.0, 0.0,
+        0.0, 1.0, 0.0,
+        0.0, 1.0, 0.0,
+        0.0, 1.0, 0.0,
+      ]);
+      const uvs = new Float32Array([
+        0.0,      0.0,
+        0.0,      uvRepeat,
+        uvRepeat, uvRepeat,
+        uvRepeat, 0.0,
+      ]);
+      const indices = new Uint32Array([0, 1, 2, 0, 2, 3]);
+
+      const geom = new THREE.BufferGeometry();
+      geom.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+      geom.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+      geom.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+      geom.setIndex(new THREE.BufferAttribute(indices, 1));
+      return geom;
+    }
+
+    async function init() {
+      const renderer = new THREE.WebGPURenderer({ antialias: false });
+      renderer.setPixelRatio(1);
+      renderer.setSize(WIDTH, HEIGHT, false);
+      renderer.toneMapping = THREE.NoToneMapping;
+      renderer.outputColorSpace = THREE.SRGBColorSpace;
+      document.body.appendChild(renderer.domElement);
+
+      await renderer.init();
+
+      const scene = new THREE.Scene();
+      scene.background = linearColor(0.04, 0.06, 0.10);
+
+      const camera = new THREE.PerspectiveCamera(42, WIDTH / HEIGHT, 0.1, 50.0);
+      camera.position.set(0.0, 2.2, 5.2);
+      camera.lookAt(0.0, 0.75, 0.0);
+      camera.updateMatrixWorld();
+
+      // Analytical lights (no shadows)
+      const keyLight = new THREE.DirectionalLight(linearColor(1.0, 0.96, 0.90), 3.0);
+      keyLight.position.set(0.6, 0.85, 0.55);
+      keyLight.name = 'KeyLight';
+      scene.add(keyLight);
+
+      const fillLight = new THREE.DirectionalLight(linearColor(0.55, 0.72, 1.0), 0.9);
+      fillLight.position.set(-0.7, 0.45, 0.4);
+      fillLight.name = 'FillLight';
+      scene.add(fillLight);
+
+      const hemiLight = new THREE.HemisphereLight(
+        linearColor(0.22, 0.30, 0.44),
+        linearColor(0.10, 0.09, 0.08),
+        0.6
+      );
+      hemiLight.name = 'HemiLight';
+      scene.add(hemiLight);
+
+      // Procedural mipmapped sRGB textures
+      const sphereTex = makeProceduralTexture({
+        size: 256,
+        tileSize: 32,
+        evenRGBA: [218, 92, 62, 255],
+        oddRGBA: [235, 224, 210, 255],
+        seamRGBA: [70, 58, 54, 255],
+      });
+
+      const floorTex = makeProceduralTexture({
+        size: 256,
+        tileSize: 64,
+        evenRGBA: [96, 104, 118, 255],
+        oddRGBA: [154, 162, 174, 255],
+        seamRGBA: [56, 62, 72, 255],
+      });
+
+      // 1. Textured ceramic sphere
+      const sphereMat = new THREE.MeshStandardNodeMaterial({
+        map: sphereTex,
+        metalness: 0.05,
+        roughness: 0.32,
+      });
+      const sphereMesh = new THREE.Mesh(buildSphere(0.85, 64, 32), sphereMat);
+      sphereMesh.name = 'CeramicSphere';
+      sphereMesh.position.set(-1.05, 0.85, 0.0);
+      sphereMesh.rotation.order = 'XYZ';
+      sphereMesh.rotation.set(0.0, 0.0, 0.0);
+      scene.add(sphereMesh);
+
+      // 2. Metallic gold torus
+      const torusMat = new THREE.MeshStandardNodeMaterial({
+        color: linearColor(0.95, 0.72, 0.30),
+        metalness: 0.92,
+        roughness: 0.22,
+      });
+      const torusMesh = new THREE.Mesh(buildTorus(0.70, 0.24, 64, 32), torusMat);
+      torusMesh.name = 'GoldTorus';
+      torusMesh.position.set(1.05, 0.90, 0.15);
+      torusMesh.rotation.order = 'XYZ';
+      torusMesh.rotation.set(0.45, -0.35, 0.0);
+      scene.add(torusMesh);
+
+      // 3. Tiled floor plane
+      const floorMat = new THREE.MeshStandardNodeMaterial({
+        map: floorTex,
+        metalness: 0.0,
+        roughness: 0.65,
+      });
+      const floorMesh = new THREE.Mesh(buildPlane(9.0, 9.0, 4.0), floorMat);
+      floorMesh.name = 'TiledFloor';
+      floorMesh.position.set(0.0, 0.0, 0.0);
+      scene.add(floorMesh);
+
+      window.renderer = renderer;
+      window.scene = scene;
+      window.camera = camera;
+      window.sphereMesh = sphereMesh;
+      window.torusMesh = torusMesh;
+      window.floorMesh = floorMesh;
+      window.__BACKEND__ = renderer.backend?.constructor?.name ?? 'unknown';
+      console.log('twin-02-pbr backend:', window.__BACKEND__, 'isWebGPU:', Boolean(renderer.backend?.isWebGPUBackend));
+
+      const startMs = performance.now();
+
+      function renderFrame(nowMs) {
+        const t = fixedTime !== null ? fixedTime : (nowMs - startMs) * 0.001;
+        sphereMesh.rotation.set(0.0, t * 0.5, 0.0);
+        torusMesh.rotation.set(0.45, -0.35 + t * 0.6, 0.0);
+
+        renderer.render(scene, camera);
+        if (!window.__READY__) {
+          window.__READY__ = true;
+        }
+        requestAnimationFrame(renderFrame);
+      }
+
+      requestAnimationFrame(renderFrame);
+    }
+
+    init().catch((err) => {
+      console.error('twin-02-pbr init failed:', err);
+      window.__ERROR__ = String(err && err.stack ? err.stack : err);
+    });
+  </script>
+</body>
+</html>

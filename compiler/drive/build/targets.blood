@@ -20,6 +20,11 @@ pub struct V2BuildShape {
     /// The library's `@export` consts in the export scope, which `--emit-header` publishes.
     consts: Vec<blood_core.DefId> = []
     state: Option<blood_core.DefId> = Option<blood_core.DefId>.None
+    /// GPU shader metadata populated when `--emit=spirv` targets a `@vertex`/`@fragment`/`@compute` entry.
+    shader_stage: Option<blood.ShaderStage> = Option<blood.ShaderStage>.None
+    shader_param_bindings: Vec<Option<blood.ShaderBinding>> = []
+    shader_ret_bindings: Vec<Option<blood.ShaderBinding>> = []
+    shader_file: str = ""
 }
 
 /// The stored form of one prepared member, decoded through the same sidecar the binder wrote,
@@ -339,8 +344,56 @@ priv fn qv2_library_exports_in(
 
 /// Everything a K2 `build` needs resolved before its query is asked.
 pub fn qv2_build_shape(mut owner: blood.store_v2.Session, decls: Vec<V2Decl>, program: blood.drive_core.PkgProgram, cmd: Command) -> V2BuildShape needs { std.sys.Fs } fails { HostRefusal } {
-    let .Build { entry, kind, state_type, emit_ir, .. } = cmd else { return V2BuildShape {} }
+    let .Build { entry, kind, state_type, emit_ir, emit_spirv, .. } = cmd else { return V2BuildShape {} }
     let shape = V2BuildShape { kind }
+    if emit_spirv {
+        let idx = qv2_exact(decls, entry) ?? fail HostRefusal { text: "not found: shader entry `$entry`" }
+        let id = qv2_id(mut owner, decls[idx].name)?
+        let member = qv2_member_form(mut owner, decls[idx].name, id) ?? fail HostRefusal { text: "cannot read shader definition `$entry`" }
+        let def_opt: Option<blood.Def> = try blood.ingest.hydrate_slot_def(member.form, member.targets)
+        let def = def_opt ?? fail HostRefusal { text: "cannot hydrate shader definition `$entry`" }
+        let blood.DefKind.Fn { func } = def.kind else {
+            fail HostRefusal { text: "`$entry` is not a function; --emit=spirv requires a @vertex, @fragment, or @compute entry point" }
+        }
+        let Option.Some(stage) = func.shader_stage else {
+            fail HostRefusal { text: "`$entry` is missing a shader stage attribute (@vertex, @fragment, or @compute(X, Y, Z))" }
+        }
+        let ret_bindings: Vec<Option<blood.ShaderBinding>> = []
+        if func.ret.id < def.types.len() {
+            if def.types[func.ret.id] is std.meta.TyNode.Named { def: ret_ref, .. } {
+                if ret_ref.id < def.refs.len() && def.refs[ret_ref.id] is blood.DefRef.External { slot } {
+                    let sidx = slot.to_u64()
+                    let target_lin: Option<blood.ingest.Lineage> = if sidx < def.slots.len() {
+                        match blood.slot_lineage_words(def.slots[sidx].target) {
+                            .Some((hi, lo)) => .Some(blood.ingest.Lineage { hi, lo })
+                            .None => .None
+                        }
+                    } else { .None }
+                    let target_lin2: Option<blood.ingest.Lineage> = match target_lin {
+                        .Some(l) => .Some(l)
+                        .None => if sidx < member.targets.len() && member.targets[sidx] is blood.ingest.Target.Follow { lineage } {
+                            .Some(lineage)
+                        } else { .None }
+                    }
+                    if target_lin2 is .Some(lineage) {
+                        let rid = blood.query.as_id(lineage)
+                        if qv2_member_def(mut owner, decls[idx].name, rid) is .Some(rdef) && rdef.kind is blood.DefKind.Struct { fields, .. } {
+                            ret_bindings = [f.shader_binding for f in fields]
+                        }
+                    }
+                }
+            }
+        }
+        shape.kind = .CDylib
+        shape.canonical_name = blood.declared_join(decls[idx].name.ns, decls[idx].name.label)
+        shape.exports = [id]
+        shape.anchor_path = .Some(decls[idx].path.clone())
+        shape.shader_stage = Option.Some(stage)
+        shape.shader_param_bindings = [p.shader_binding for p in func.params]
+        shape.shader_ret_bindings = ret_bindings
+        shape.shader_file = decls[idx].path.clone()
+        return shape
+    }
     if blood.drive_core.link_is_library(kind) {
         let scope = qv2_library_exports(mut owner, decls, program, entry, emit_ir, qv2_target_triple(cmd))?
         shape.canonical_name = move scope.canonical_name
@@ -457,6 +510,15 @@ priv fn qv2_decode_session_member(mut cs: blood.query.QuerySession, id: blood_co
         blood.Unsupported { .. } => fail HostRefusal { text: "unsupported form for export ${name.label}" }
     }
     (member, def)
+}
+
+/// Returns the `@spec_const(ID)` SPIR-V specialization ID on a `const` definition, if declared.
+pub fn shader_const_spec_id(mut cs: blood.query.QuerySession, id: blood_core.DefId) -> Option<u32> needs { std.sys.Fs } {
+    let .Some((_, def)) = (try qv2_decode_session_member(mut cs, id)).ok() else { return .None }
+    match def.kind {
+        blood.DefKind.Const { spec_const, .. } => spec_const
+        _ => .None
+    }
 }
 
 /// One export's C symbol and the source parameter names a `--emit-header` build prints.

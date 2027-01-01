@@ -19,6 +19,53 @@ pub const TAIL_TARGET: u8 = 128;
 pub const EXPORT_SIGNAL_SAFE: u8 = 128;
 /// Optional trailer byte for top-level `@interpolator` functions (distinct from `LANG_TRAILER` = 76).
 pub const INTERPOLATOR_TRAILER: u8 = 73u8;
+/// Optional trailer byte for GPU shader metadata (`@vertex`/`@fragment`/`@compute`/`@grad`/`@jacobian`/`@builtin`/`@location`), distinct from `INTERPOLATOR_TRAILER` (73) and `LANG_TRAILER` (76).
+pub const SHADER_TRAILER: u8 = 83u8;
+
+/// Encode a `ShaderBinding` into `out` (`0` = none, `1..=7` = builtin, `8` + u32 LE = location).
+pub fn put_shader_binding_opt(b: Option<blood.ShaderBinding>, mut out: Vec<u8>) {
+    match b {
+        Option.None => out.push(0u8)
+        Option.Some(blood.ShaderBinding.Builtin { kind }) => {
+            let tag: u8 = match kind {
+                blood.ShaderBuiltin.GlobalId => 1u8
+                blood.ShaderBuiltin.LocalId => 2u8
+                blood.ShaderBuiltin.WorkgroupId => 3u8
+                blood.ShaderBuiltin.VertexId => 4u8
+                blood.ShaderBuiltin.InstanceId => 5u8
+                blood.ShaderBuiltin.FragCoord => 6u8
+                blood.ShaderBuiltin.ClipPos => 7u8
+            }
+            out.push(tag)
+        }
+        Option.Some(blood.ShaderBinding.Location { index }) => {
+            out.push(8u8)
+            put_le(mut out, index.to_u64(), 4)
+        }
+    }
+}
+
+/// Decode an optional `ShaderBinding` written by `put_shader_binding_opt`.
+pub fn read_shader_binding_opt(bs: [u8], mut r: Reader) -> Option<blood.ShaderBinding> fails { Malformed } {
+    let at = r.at
+    let tag = read_le(bs, mut r, 1)?.to_u8()
+    match tag {
+        0u8 => Option.None
+        1u8 => Option.Some(blood.ShaderBinding.Builtin { kind: blood.ShaderBuiltin.GlobalId })
+        2u8 => Option.Some(blood.ShaderBinding.Builtin { kind: blood.ShaderBuiltin.LocalId })
+        3u8 => Option.Some(blood.ShaderBinding.Builtin { kind: blood.ShaderBuiltin.WorkgroupId })
+        4u8 => Option.Some(blood.ShaderBinding.Builtin { kind: blood.ShaderBuiltin.VertexId })
+        5u8 => Option.Some(blood.ShaderBinding.Builtin { kind: blood.ShaderBuiltin.InstanceId })
+        6u8 => Option.Some(blood.ShaderBinding.Builtin { kind: blood.ShaderBuiltin.FragCoord })
+        7u8 => Option.Some(blood.ShaderBinding.Builtin { kind: blood.ShaderBuiltin.ClipPos })
+        8u8 => {
+            let idx = read_le(bs, mut r, 4)?
+            if idx > 63u64 { fail Malformed { at } }
+            Option.Some(blood.ShaderBinding.Location { index: idx.to_u32() })
+        }
+        _ => fail Malformed { at }
+    }
+}
 /// When `(tail & TAIL_MODE) == TAIL_MODE` (`3`, unused by `OverflowMode`), one extension byte
 /// immediately follows `tail`: low 2 bits hold the real `OverflowMode` (`0..=2`), bit 2 holds
 /// `@inline(never)`, and bit 3 flags a trailing 2-byte LE `target_features` mask. Both are
@@ -137,6 +184,64 @@ pub fn read_fn_at(bs: [u8], mut r: Reader, mut d: blood.Def, mut iface: Vec<u8>,
         if (tail & TAIL_INTRINSIC) != 0 { fail Malformed { at: r.at } }
         r.at = r.at + 1
     }
+    let shader_start = r.at
+    let shader_stage: Option<blood.ShaderStage> = Option.None
+    let shader_diff: Option<blood.ShaderDiff> = Option.None
+    if site is FnSite.Item && r.at < bs.len && bs[r.at] == SHADER_TRAILER {
+        if (tail & TAIL_INTRINSIC) != 0 { fail Malformed { at: r.at } }
+        r.at = r.at + 1
+        let fl_at = r.at
+        let fl = read_le(bs, mut r, 1)?.to_u8()
+        if (fl & 63u8) != fl || fl == 0u8 { fail Malformed { at: fl_at } }
+        let stage_bits = (fl & 3u8) | (if (fl & 32u8) != 0u8 { 4u8 } else { 0u8 })
+        let diff_bits = (fl >> 2u8) & 3u8
+        let has_pb = (fl & 16u8) != 0u8
+        shader_stage = match stage_bits {
+            0u8 => Option.None
+            1u8 => Option.Some(blood.ShaderStage.Vertex)
+            2u8 => Option.Some(blood.ShaderStage.Fragment)
+            3u8 => {
+                let x = read_le(bs, mut r, 4)?.to_u32()
+                let y = read_le(bs, mut r, 4)?.to_u32()
+                let z = read_le(bs, mut r, 4)?.to_u32()
+                if x == 0u32 || y == 0u32 || z == 0u32 { fail Malformed { at: fl_at } }
+                Option.Some(blood.ShaderStage.Compute { x, y, z })
+            }
+            5u8 => {
+                let x = read_le(bs, mut r, 4)?.to_u32()
+                let y = read_le(bs, mut r, 4)?.to_u32()
+                let z = read_le(bs, mut r, 4)?.to_u32()
+                if x == 0u32 || y == 0u32 || z == 0u32 { fail Malformed { at: fl_at } }
+                Option.Some(blood.ShaderStage.Task { x, y, z })
+            }
+            6u8 => {
+                let x = read_le(bs, mut r, 4)?.to_u32()
+                let y = read_le(bs, mut r, 4)?.to_u32()
+                let z = read_le(bs, mut r, 4)?.to_u32()
+                let max_verts = read_le(bs, mut r, 4)?.to_u32()
+                let max_prims = read_le(bs, mut r, 4)?.to_u32()
+                if x == 0u32 || y == 0u32 || z == 0u32 || max_verts == 0u32 || max_prims == 0u32 { fail Malformed { at: fl_at } }
+                Option.Some(blood.ShaderStage.Mesh { x, y, z, max_verts, max_prims })
+            }
+            _ => fail Malformed { at: fl_at }
+        }
+        shader_diff = match diff_bits {
+            0u8 => Option.None
+            1u8 => Option.Some(blood.ShaderDiff.Grad)
+            2u8 => Option.Some(blood.ShaderDiff.Jacobian)
+            _ => fail Malformed { at: fl_at }
+        }
+        if has_pb {
+            let any_pb = false
+            for i: u64 in 0..n {
+                let sb = read_shader_binding_opt(bs, mut r)?
+                if sb is Option.Some { any_pb = true }
+                params[i] = blood.Param { binder: params[i].binder, attrs: params[i].attrs.clone(), default: params[i].default, shader_binding: sb }
+            }
+            if !any_pb { fail Malformed { at: fl_at } }
+        }
+    }
+    let shader_end = r.at
     let iface_start = match site { FnSite.Member { start } => start, FnSite.Item => 0 }
     if end > iface_start { iface.reserve((end - iface_start) + 6) }
     project_span(bs, r.projected, r.uses, iface_start, end, mut iface)?
@@ -144,9 +249,10 @@ pub fn read_fn_at(bs: [u8], mut r: Reader, mut d: blood.Def, mut iface: Vec<u8>,
     put_intrinsic_suffix(intrinsic, mut iface)
     if export_name is Option.Some { value } { put_str(mut iface, value) }
     if interpolator { iface.push(INTERPOLATOR_TRAILER) }
+    if shader_end > shader_start { iface.push_bytes(bs[shader_start..shader_end]) }
     r.locals = base; r.in_iface = true
     if site is FnSite.Member { r.type_params = ty_base }
-    blood.DefFn { type_params, budget, todo, params, ret, from_clause, errors, services, pre, post, body, overflow: mode, always_inline: inline_always, inline_hint: inline_marked && !inline_always, cold, inline_never, export_name, intrinsic, target_mask, signal_safe, interpolator, target_features }
+    blood.DefFn { type_params, budget, todo, params, ret, from_clause, errors, services, pre, post, body, overflow: mode, always_inline: inline_always, inline_hint: inline_marked && !inline_always, cold, inline_never, export_name, intrinsic, target_mask, signal_safe, interpolator, target_features, shader_stage, shader_diff }
 }
 
 @inline
@@ -209,6 +315,45 @@ pub fn put_fn_at(d: blood.Def, f: blood.DefFn, mut out: Vec<u8>, base: u64) fail
     if f.interpolator {
         if !(d.kind is blood.DefKind.Fn) || f.intrinsic is Option.Some { fail Malformed { at: out.len() } }
         out.push(INTERPOLATOR_TRAILER)
+    }
+    let has_pb = for pm in f.params { if pm.shader_binding is Option.Some { break true } } else { false }
+    if f.shader_stage is Option.Some || f.shader_diff is Option.Some || has_pb {
+        if !(d.kind is blood.DefKind.Fn) || f.intrinsic is Option.Some { fail Malformed { at: out.len() } }
+        out.push(SHADER_TRAILER)
+        let stage_bits: u8 = match f.shader_stage {
+            Option.None => 0u8
+            Option.Some(blood.ShaderStage.Vertex) => 1u8
+            Option.Some(blood.ShaderStage.Fragment) => 2u8
+            Option.Some(blood.ShaderStage.Compute { .. }) => 3u8
+            Option.Some(blood.ShaderStage.Task { .. }) => 33u8
+            Option.Some(blood.ShaderStage.Mesh { .. }) => 34u8
+        }
+        let diff_bits: u8 = match f.shader_diff {
+            Option.None => 0u8
+            Option.Some(blood.ShaderDiff.Grad) => 1u8
+            Option.Some(blood.ShaderDiff.Jacobian) => 2u8
+        }
+        out.push(stage_bits | (diff_bits << 2u8) | (if has_pb { 16u8 } else { 0u8 }))
+        match f.shader_stage {
+            Option.Some(blood.ShaderStage.Compute { x, y, z }) | Option.Some(blood.ShaderStage.Task { x, y, z }) => {
+                if x == 0u32 || y == 0u32 || z == 0u32 { fail Malformed { at: out.len() } }
+                put_le(mut out, x.to_u64(), 4)
+                put_le(mut out, y.to_u64(), 4)
+                put_le(mut out, z.to_u64(), 4)
+            }
+            Option.Some(blood.ShaderStage.Mesh { x, y, z, max_verts, max_prims }) => {
+                if x == 0u32 || y == 0u32 || z == 0u32 || max_verts == 0u32 || max_prims == 0u32 { fail Malformed { at: out.len() } }
+                put_le(mut out, x.to_u64(), 4)
+                put_le(mut out, y.to_u64(), 4)
+                put_le(mut out, z.to_u64(), 4)
+                put_le(mut out, max_verts.to_u64(), 4)
+                put_le(mut out, max_prims.to_u64(), 4)
+            }
+            _ => ()
+        }
+        if has_pb {
+            for pm in f.params { put_shader_binding_opt(pm.shader_binding, mut out) }
+        }
     }
 }
 

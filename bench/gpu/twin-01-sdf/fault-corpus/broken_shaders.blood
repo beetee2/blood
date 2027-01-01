@@ -1,0 +1,41 @@
+/// Intentionally broken Blood compute shaders for Gate 2 deterministic GPU fault verification.
+///
+/// Compiled with `blood build --dev --emit spirv` so the compiler injects `OpAtomicUMin`
+/// fault recording + exact Blood source file/line/col metadata into `.faults.json`.
+/// Uses canonical `pkg/gpu/shader.blood` intrinsics directly with zero local stub declarations.
+namespace twin_01_faults
+
+/// Push constants for `cs_normalize_zero` (`16 + 8 = 24 B`; dev mode appends fault buffer + draw_id).
+@repr(C)
+@derive(Copy)
+pub struct NormFaultPush {
+    pub out: gpu.MutSlice<f32>
+    pub scale: f32
+    pub _pad: f32
+}
+
+/// Push constants for `cs_slice_oob` (`16 + 16 = 32 B`; dev mode appends fault buffer + draw_id).
+@repr(C)
+@derive(Copy)
+pub struct OobFaultPush {
+    pub data: gpu.Slice<f32>
+    pub out: gpu.MutSlice<f32>
+}
+
+/// Broken compute shader #1: normalizes a zero-length 3D vector across 8 parallel invocations.
+/// Deterministic `OpAtomicUMin` must elect invocation `(0, 0, 0)` with `fault_kind: "normalize_zero"`.
+@compute(8, 1, 1)
+pub fn cs_normalize_zero(push: NormFaultPush, @builtin(global_id) gid: [u32; 3]) {
+    let zero_v: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let n = gpu.normalize(zero_v)
+    gpu.mut_slice_store_f32(push.out, gid[0], n[0] * push.scale)
+}
+
+/// Broken compute shader #2: indexes `push.data` (`count = 16`) at `gid[0] + 100` (out of bounds).
+/// Deterministic `OpAtomicUMin` must elect invocation `(0, 0, 0)` with `fault_kind: "slice_oob"`.
+@compute(8, 1, 1)
+pub fn cs_slice_oob(push: OobFaultPush, @builtin(global_id) gid: [u32; 3]) {
+    let idx = gid[0] + 100u32
+    let v = gpu.slice_load_f32(push.data, idx)
+    gpu.mut_slice_store_f32(push.out, gid[0], v)
+}

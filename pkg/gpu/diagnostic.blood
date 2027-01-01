@@ -1,0 +1,449 @@
+/// Deterministic GPU fault buffer ABI, fault-site decoder, pass-census JSON, and Active
+/// Diagnostic Hypothesis Replay schemas (`schema_version: 1`).
+///
+/// Parallel GPU warps compete via `atomicMin` on a packed 64-bit `winning_key`
+/// `(draw_id, stage, z, y, x)` (plus `atomicAdd` on `total_faults`) so the primary reported
+/// fault is deterministic across runs regardless of hardware warp scheduling order.
+namespace gpu
+
+/// Sentinel `winning_key` meaning no shader fault has occurred.
+pub const FAULT_KEY_NONE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+/// Number of secondary ring slots following `FaultBufferHeader` in the device fault buffer.
+pub const FAULT_RING_SLOTS: u32 = 16u32
+/// Byte size of one encoded `@repr(C)` `FaultRecord`.
+pub const FAULT_RECORD_BYTES: u64 = 48u64
+/// Byte size of one encoded `@repr(C)` `FaultBufferHeader`.
+pub const FAULT_HEADER_BYTES: u64 = 64u64
+/// JSON schema version emitted by all `pkg/gpu` diagnostic payloads.
+pub const DIAGNOSTIC_SCHEMA_VERSION: u32 = 1u32
+
+/// Dev-mode shader fault classification recorded in `FaultRecord.fault_kind`.
+@repr(u32)
+@derive(Copy, Eq, Show)
+pub enum FaultKind {
+    None
+    NaN
+    Inf
+    DivByZero
+    NormalizeZero
+    NegPow
+    NegSqrt
+    SliceOob
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn FaultKind.to_u32(k: FaultKind) -> u32 {
+    match k {
+        .None => 0u32
+        .NaN => 1u32
+        .Inf => 2u32
+        .DivByZero => 3u32
+        .NormalizeZero => 4u32
+        .NegPow => 5u32
+        .NegSqrt => 6u32
+        .SliceOob => 7u32
+    }
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn FaultKind.from_u32(v: u32) -> FaultKind {
+    match v {
+        1u32 => .NaN
+        2u32 => .Inf
+        3u32 => .DivByZero
+        4u32 => .NormalizeZero
+        5u32 => .NegPow
+        6u32 => .NegSqrt
+        7u32 => .SliceOob
+        _ => .None
+    }
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn FaultKind.label(k: FaultKind) -> str {
+    match k {
+        .None => "none"
+        .NaN => "nan"
+        .Inf => "inf"
+        .DivByZero => "div_by_zero"
+        .NormalizeZero => "normalize_zero"
+        .NegPow => "neg_pow"
+        .NegSqrt => "neg_sqrt"
+        .SliceOob => "slice_oob"
+    }
+}
+
+/// Unpacked components of a deterministic 64-bit `atomicMin` fault key.
+@derive(Copy, Eq, Show)
+pub struct FaultKey {
+    pub draw_id: u16
+    pub stage: u8
+    pub z: u16
+    pub y: u16
+    pub x: u16
+}
+
+/// Packs `(draw_id: 16b, stage: 4b, z: 12b, y: 16b, x: 16b)` into a lexicographically ordered
+/// `u64` key so unsigned `atomicMin` selects the earliest deterministic invocation across warps.
+@inline @budget(max_heap_allocs: 0)
+pub fn pack_fault_key(draw_id: u16, stage: u8, z: u16, y: u16, x: u16) -> u64 {
+    let d = draw_id.to_u64() << 48u64
+    let s = (stage.to_u64() & 0xFu64) << 44u64
+    let zz = (z.to_u64() & 0xFFFu64) << 32u64
+    let yy = y.to_u64() << 16u64
+    let xx = x.to_u64()
+    d | s | zz | yy | xx
+}
+
+/// Unpacks a 64-bit `winning_key` back into `(draw_id, stage, z, y, x)`.
+@inline @budget(max_heap_allocs: 0)
+pub fn unpack_fault_key(key: u64) -> FaultKey {
+    FaultKey {
+        draw_id: ((key >> 48u64) & 0xFFFFu64).to_u16()
+        stage: ((key >> 44u64) & 0xFu64).to_u8()
+        z: ((key >> 32u64) & 0xFFFu64).to_u16()
+        y: ((key >> 16u64) & 0xFFFFu64).to_u16()
+        x: (key & 0xFFFFu64).to_u16()
+    }
+}
+
+/// Binary-stable 48-byte `@repr(C)` GPU fault payload written by instrumented SPIR-V shaders.
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct FaultRecord {
+    pub key: u64 = FAULT_KEY_NONE
+    pub shader_id: u32 = 0u32
+    pub site_id: u32 = 0u32
+    pub stage: u32 = 0u32
+    pub fault_kind: u32 = 0u32
+    pub invocation_x: u32 = 0u32
+    pub invocation_y: u32 = 0u32
+    pub invocation_z: u32 = 0u32
+    pub operand_a_bits: u32 = 0u32
+    pub operand_b_bits: u32 = 0u32
+    pub _pad: u32 = 0u32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn FaultRecord.encode_le(r: FaultRecord, mut dst: [u8]) -> bool {
+    if dst.len() < FAULT_RECORD_BYTES { return false }
+    std.bytes.store_u64_le_slice(mut dst, 0u64, r.key)
+    std.bytes.store_u32_le_slice(mut dst, 8u64, r.shader_id)
+    std.bytes.store_u32_le_slice(mut dst, 12u64, r.site_id)
+    std.bytes.store_u32_le_slice(mut dst, 16u64, r.stage)
+    std.bytes.store_u32_le_slice(mut dst, 20u64, r.fault_kind)
+    std.bytes.store_u32_le_slice(mut dst, 24u64, r.invocation_x)
+    std.bytes.store_u32_le_slice(mut dst, 28u64, r.invocation_y)
+    std.bytes.store_u32_le_slice(mut dst, 32u64, r.invocation_z)
+    std.bytes.store_u32_le_slice(mut dst, 36u64, r.operand_a_bits)
+    std.bytes.store_u32_le_slice(mut dst, 40u64, r.operand_b_bits)
+    std.bytes.store_u32_le_slice(mut dst, 44u64, r._pad)
+    true
+}
+
+@budget(max_heap_allocs: 0)
+pub fn FaultRecord.decode_le(src: [u8]) -> Option<FaultRecord> {
+    if src.len() < FAULT_RECORD_BYTES { return .None }
+    .Some(FaultRecord {
+        key: std.bytes.load_u64_le(src, 0u64)
+        shader_id: std.bytes.load_u32_le(src, 8u64)
+        site_id: std.bytes.load_u32_le(src, 12u64)
+        stage: std.bytes.load_u32_le(src, 16u64)
+        fault_kind: std.bytes.load_u32_le(src, 20u64)
+        invocation_x: std.bytes.load_u32_le(src, 24u64)
+        invocation_y: std.bytes.load_u32_le(src, 28u64)
+        invocation_z: std.bytes.load_u32_le(src, 32u64)
+        operand_a_bits: std.bytes.load_u32_le(src, 36u64)
+        operand_b_bits: std.bytes.load_u32_le(src, 40u64)
+        _pad: std.bytes.load_u32_le(src, 44u64)
+    })
+}
+
+/// Binary-stable 64-byte `@repr(C)` header at offset 0 of the host-readback GPU fault buffer.
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct FaultBufferHeader {
+    pub total_faults: u32 = 0u32
+    pub ring_write_cursor: u32 = 0u32
+    pub winning_key: u64 = FAULT_KEY_NONE
+    pub primary: FaultRecord = FaultRecord {}
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn FaultBufferHeader.empty() -> FaultBufferHeader { FaultBufferHeader {} }
+
+@inline @budget(max_heap_allocs: 0)
+pub fn FaultBufferHeader.has_fault(h: FaultBufferHeader) -> bool {
+    h.total_faults > 0u32 && h.winning_key != FAULT_KEY_NONE
+}
+
+/// Simulates one GPU invocation reporting `rec` using the exact `atomicAdd` + `atomicMin` rule.
+@budget(max_heap_allocs: 0)
+pub fn FaultBufferHeader.record_fault(mut h: FaultBufferHeader, rec: FaultRecord) {
+    if h.total_faults < 0xFFFF_FFFFu32 { h.total_faults += 1u32 }
+    h.ring_write_cursor = (h.ring_write_cursor + 1u32) % FAULT_RING_SLOTS
+    if rec.key < h.winning_key {
+        h.winning_key = rec.key
+        h.primary = rec
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn FaultBufferHeader.encode_le(h: FaultBufferHeader, mut dst: [u8]) -> bool {
+    if dst.len() < FAULT_HEADER_BYTES { return false }
+    std.bytes.store_u32_le_slice(mut dst, 0u64, h.total_faults)
+    std.bytes.store_u32_le_slice(mut dst, 4u64, h.ring_write_cursor)
+    std.bytes.store_u64_le_slice(mut dst, 8u64, h.winning_key)
+    h.primary.encode_le(mut dst[16u64..FAULT_HEADER_BYTES])
+}
+
+@budget(max_heap_allocs: 0)
+pub fn FaultBufferHeader.decode_le(src: [u8]) -> Option<FaultBufferHeader> {
+    if src.len() < FAULT_HEADER_BYTES { return .None }
+    let primary = FaultRecord.decode_le(src[16u64..FAULT_HEADER_BYTES])?
+    .Some(FaultBufferHeader {
+        total_faults: std.bytes.load_u32_le(src, 0u64)
+        ring_write_cursor: std.bytes.load_u32_le(src, 4u64)
+        winning_key: std.bytes.load_u64_le(src, 8u64)
+        primary
+    })
+}
+
+/// Compiler-emitted source mapping for one instrumented shader fault site.
+@derive(Eq, Show)
+pub struct FaultSite {
+    pub shader_id: u32
+    pub site_id: u32
+    pub file: str
+    pub line: u32
+    pub col: u32
+    pub op_kind: str
+}
+
+/// Lookup table mapping `(shader_id, site_id)` to exact Blood source locations.
+pub struct FaultTable {
+    priv sites: Vec<FaultSite>
+}
+
+pub fn FaultTable.new() -> FaultTable {
+    FaultTable { sites: [] }
+}
+
+pub fn FaultTable.register(mut t: FaultTable, move site: FaultSite) {
+    let i: u64 = 0u64
+    while i < t.sites.len() {
+        if t.sites[i].shader_id == site.shader_id && t.sites[i].site_id == site.site_id {
+            t.sites[i] = move site
+            return
+        }
+        i += 1u64
+    }
+    t.sites.push(move site)
+}
+
+pub fn FaultTable.len(t: FaultTable) -> u64 { t.sites.len() }
+
+pub fn FaultTable.lookup(t: FaultTable, shader_id: u32, site_id: u32) -> Option<FaultSite> {
+    let i: u64 = 0u64
+    while i < t.sites.len() {
+        let s = t.sites[i]
+        if s.shader_id == shader_id && s.site_id == site_id {
+            return .Some(FaultSite {
+                shader_id: s.shader_id
+                site_id: s.site_id
+                file: s.file.clone()
+                line: s.line
+                col: s.col
+                op_kind: s.op_kind.clone()
+            })
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Human- and agent-readable decoded primary GPU fault ready for JSON emission.
+@derive(Eq, Show)
+pub struct DecodedFault {
+    pub total_faults: u32
+    pub winning_key: u64
+    pub key: FaultKey
+    pub kind: FaultKind
+    pub shader_id: u32
+    pub site_id: u32
+    pub invocation_x: u32
+    pub invocation_y: u32
+    pub invocation_z: u32
+    pub operand_a_bits: u32
+    pub operand_b_bits: u32
+    pub file: str
+    pub line: u32
+    pub col: u32
+    pub op_kind: str
+}
+
+/// Decodes the deterministic primary fault from `hdr` using `table` (returns `.None` if no fault).
+pub fn decode_fault(hdr: FaultBufferHeader, table: FaultTable) -> Option<DecodedFault> {
+    if !hdr.has_fault() { return .None }
+    let rec = hdr.primary
+    let (file, line, col, op_kind) = match table.lookup(rec.shader_id, rec.site_id) {
+        .Some(site) => (site.file, site.line, site.col, site.op_kind)
+        .None => ("<unknown>", 0u32, 0u32, "unknown")
+    }
+    .Some(DecodedFault {
+        total_faults: hdr.total_faults
+        winning_key: hdr.winning_key
+        key: unpack_fault_key(hdr.winning_key)
+        kind: FaultKind.from_u32(rec.fault_kind)
+        shader_id: rec.shader_id
+        site_id: rec.site_id
+        invocation_x: rec.invocation_x
+        invocation_y: rec.invocation_y
+        invocation_z: rec.invocation_z
+        operand_a_bits: rec.operand_a_bits
+        operand_b_bits: rec.operand_b_bits
+        file
+        line
+        col
+        op_kind
+    })
+}
+
+// --- Active Diagnostic Hypothesis Replay structs ---
+
+/// Direct hardware pipeline-statistics and target-census observations for one draw.
+@derive(Copy, Eq, Show)
+pub struct ObservedFacts {
+    pub vertices: u64 = 0u64
+    pub input_primitives: u64 = 0u64
+    pub clipping_primitives: u64 = 0u64
+    pub fragment_invocations: u64 = 0u64
+    pub visible_samples: u64 = 0u64
+    pub fault_count: u32 = 0u32
+}
+
+/// Selective replay probe sample counts proving why a draw produced zero visible samples.
+@derive(Copy, Eq, Show)
+pub struct ReplayProbes {
+    pub cull_none_visible_samples: u64 = 0u64
+    pub depth_always_visible_samples: u64 = 0u64
+    pub solid_color_visible_samples: u64 = 0u64
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn ReplayProbes.infer_cause(facts: ObservedFacts, probes: ReplayProbes) -> str {
+    if facts.fault_count > 0u32 { return "shader_fault" }
+    if facts.visible_samples > 0u64 { return "ok" }
+    if probes.cull_none_visible_samples > 0u64 { return "backface_culled" }
+    if probes.depth_always_visible_samples > 0u64 { return "depth_rejected" }
+    if probes.solid_color_visible_samples > 0u64 { return "constant_black_or_zero_alpha" }
+    "clipped_or_offscreen"
+}
+
+/// Full structured diagnostic emitted on render/compute failure (matches `gpu-platform.md` §7.2).
+@derive(Eq, Show)
+pub struct ReplayDiagnostic {
+    pub frame: u64 = 0u64
+    pub pass: str = ""
+    pub draw: u32 = 0u32
+    pub shader: str = ""
+    pub observed_facts: ObservedFacts = ObservedFacts {}
+    pub replay_probes: ReplayProbes = ReplayProbes {}
+    pub verified_cause: str = ""
+    pub replay_capsule: str = ""
+}
+
+// --- Deterministic JSON emitters (`schema_version: 1`) ---
+
+priv fn diag_push_kv_str(mut out: std.bytes.Bytes, key: str, val: str, comma: bool) {
+    if comma { out.push_byte(',') }
+    out.push_byte('"')
+    out.push_str(key)
+    out.push_str("\":")
+    std.json.push_str(mut out, val)
+}
+
+priv fn diag_push_kv_u64(mut out: std.bytes.Bytes, key: str, val: u64, comma: bool) {
+    if comma { out.push_byte(',') }
+    out.push_byte('"')
+    out.push_str(key)
+    out.push_str("\":")
+    out.push_u64(val)
+}
+
+priv fn diag_finish_json(move out: std.bytes.Bytes) -> str {
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Emits deterministic `schema_version: 1` JSON for a decoded GPU shader fault.
+pub fn DecodedFault.to_json(f: DecodedFault) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_byte('{')
+    diag_push_kv_u64(mut out, "schema_version", DIAGNOSTIC_SCHEMA_VERSION.to_u64(), false)
+    diag_push_kv_u64(mut out, "total_faults", f.total_faults.to_u64(), true)
+    diag_push_kv_u64(mut out, "winning_key", f.winning_key, true)
+    diag_push_kv_str(mut out, "fault_kind", f.kind.label(), true)
+    diag_push_kv_u64(mut out, "draw_id", f.key.draw_id.to_u64(), true)
+    diag_push_kv_u64(mut out, "stage", f.key.stage.to_u64(), true)
+    diag_push_kv_u64(mut out, "shader_id", f.shader_id.to_u64(), true)
+    diag_push_kv_u64(mut out, "site_id", f.site_id.to_u64(), true)
+    diag_push_kv_str(mut out, "file", f.file, true)
+    diag_push_kv_u64(mut out, "line", f.line.to_u64(), true)
+    diag_push_kv_u64(mut out, "col", f.col.to_u64(), true)
+    diag_push_kv_str(mut out, "op_kind", f.op_kind, true)
+    out.push_str(",\"invocation\":[")
+    out.push_u64(f.invocation_x.to_u64())
+    out.push_byte(',')
+    out.push_u64(f.invocation_y.to_u64())
+    out.push_byte(',')
+    out.push_u64(f.invocation_z.to_u64())
+    out.push_byte(']')
+    diag_push_kv_u64(mut out, "operand_a_bits", f.operand_a_bits.to_u64(), true)
+    diag_push_kv_u64(mut out, "operand_b_bits", f.operand_b_bits.to_u64(), true)
+    out.push_byte('}')
+    diag_finish_json(move out)
+}
+
+/// Emits deterministic `schema_version: 1` JSON for hardware `PassStats` census counters.
+pub fn PassStats.to_json(s: PassStats) -> str {
+    let out = std.bytes.Bytes.with_capacity(224u64)
+    out.push_byte('{')
+    diag_push_kv_u64(mut out, "schema_version", DIAGNOSTIC_SCHEMA_VERSION.to_u64(), false)
+    diag_push_kv_u64(mut out, "gpu_ns", s.gpu_ns, true)
+    diag_push_kv_u64(mut out, "input_vertices", s.input_vertices, true)
+    diag_push_kv_u64(mut out, "input_primitives", s.input_primitives, true)
+    diag_push_kv_u64(mut out, "vertex_invocations", s.vertex_invocations, true)
+    diag_push_kv_u64(mut out, "clipping_invocations", s.clipping_invocations, true)
+    diag_push_kv_u64(mut out, "clipping_primitives", s.clipping_primitives, true)
+    diag_push_kv_u64(mut out, "fragment_invocations", s.fragment_invocations, true)
+    diag_push_kv_u64(mut out, "compute_invocations", s.compute_invocations, true)
+    out.push_byte('}')
+    diag_finish_json(move out)
+}
+
+/// Emits deterministic `schema_version: 1` JSON for an Active Diagnostic Hypothesis Replay report.
+pub fn ReplayDiagnostic.to_json(d: ReplayDiagnostic) -> str {
+    let out = std.bytes.Bytes.with_capacity(384u64)
+    out.push_byte('{')
+    diag_push_kv_u64(mut out, "schema_version", DIAGNOSTIC_SCHEMA_VERSION.to_u64(), false)
+    diag_push_kv_u64(mut out, "frame", d.frame, true)
+    diag_push_kv_str(mut out, "pass", d.pass, true)
+    diag_push_kv_u64(mut out, "draw", d.draw.to_u64(), true)
+    diag_push_kv_str(mut out, "shader", d.shader, true)
+    out.push_str(",\"observed_facts\":{")
+    diag_push_kv_u64(mut out, "vertices", d.observed_facts.vertices, false)
+    diag_push_kv_u64(mut out, "input_primitives", d.observed_facts.input_primitives, true)
+    diag_push_kv_u64(mut out, "clipping_primitives", d.observed_facts.clipping_primitives, true)
+    diag_push_kv_u64(mut out, "fragment_invocations", d.observed_facts.fragment_invocations, true)
+    diag_push_kv_u64(mut out, "visible_samples", d.observed_facts.visible_samples, true)
+    diag_push_kv_u64(mut out, "fault_count", d.observed_facts.fault_count.to_u64(), true)
+    out.push_str("},\"replay_probes\":{")
+    diag_push_kv_u64(mut out, "cull_none_visible_samples", d.replay_probes.cull_none_visible_samples, false)
+    diag_push_kv_u64(mut out, "depth_always_visible_samples", d.replay_probes.depth_always_visible_samples, true)
+    diag_push_kv_u64(mut out, "solid_color_visible_samples", d.replay_probes.solid_color_visible_samples, true)
+    out.push_byte('}')
+    diag_push_kv_str(mut out, "verified_cause", d.verified_cause, true)
+    diag_push_kv_str(mut out, "replay_capsule", d.replay_capsule, true)
+    out.push_byte('}')
+    diag_finish_json(move out)
+}

@@ -1,0 +1,277 @@
+/// Canonical Blood GPU shaders (`@vertex`, `@fragment`, `@grad`) and shared CPU reference
+/// evaluator for Twin Rung 1 (`twin-01-sdf`).
+///
+/// Uses canonical `pkg/gpu/shader.blood` intrinsics and zero-cost `@repr(transparent)` phantom
+/// space/color types (`gpu.Point<gpu.World>`, `gpu.Direction<gpu.World>`, `gpu.UnitDir<gpu.World>`,
+/// `gpu.Normal<gpu.World>`, `gpu.Color<gpu.Linear>`, `gpu.Color<gpu.Srgb>`) shared verbatim
+/// between CPU reference execution and SPIR-V 1.6 compilation.
+namespace twin_01_sdf
+
+// ---------------------------------------------------------------------------
+// Push-constant & vertex-output ABI structs (scalar block layout, <= 128 B)
+// ---------------------------------------------------------------------------
+
+/// Inline 16-byte push-constant payload for the fullscreen SDF pass (`<= 128 B`).
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct SdfPush {
+    pub width: f32
+    pub height: f32
+    pub time: f32
+    pub _pad: f32
+}
+
+/// Fullscreen triangle vertex output.
+@repr(C)
+@derive(Copy)
+pub struct VsOut {
+    @builtin(clip_pos) pub pos: [f32; 4]
+    @location(0) pub uv: [f32; 2]
+}
+
+/// CPU fallback for compiler-generated analytical `@grad` of `sdf_scene`.
+/// On `--emit spirv`, `compiler/spirv` replaces this call with exact forward-mode
+/// dual-number differentiation of `sdf_scene`.
+priv fn gpu_grad_sdf_scene(p: gpu.Point<gpu.World>, time: f32) -> [f32; 4] {
+    let val = sdf_scene(p, time)
+    let eps = 0.0005f32
+    let d1 = sdf_scene(gpu.Point.new<gpu.World>(p.x() + eps, p.y() - eps, p.z() - eps), time)
+    let d2 = sdf_scene(gpu.Point.new<gpu.World>(p.x() - eps, p.y() - eps, p.z() + eps), time)
+    let d3 = sdf_scene(gpu.Point.new<gpu.World>(p.x() - eps, p.y() + eps, p.z() - eps), time)
+    let d4 = sdf_scene(gpu.Point.new<gpu.World>(p.x() + eps, p.y() + eps, p.z() + eps), time)
+    let inv = 0.25f32 / eps
+    let gx = (d1 - d2 - d3 + d4) * inv
+    let gy = (-d1 - d2 + d3 + d4) * inv
+    let gz = (-d1 + d2 - d3 + d4) * inv
+    [val, gx, gy, gz]
+}
+
+// ---------------------------------------------------------------------------
+// Locked SDF scene specification (exact match to `three/index.html`)
+// ---------------------------------------------------------------------------
+
+/// Smooth polynomial minimum matching `three/index.html`.
+@inline
+priv fn sdf_smin(a: f32, b: f32, k: f32) -> f32 {
+    let h = gpu.clamp(0.5f32 + (b - a) * 0.5f32 / k, 0.0f32, 1.0f32)
+    gpu.mix(b, a, h) - k * h * (1.0f32 - h)
+}
+
+/// Evaluates `[d_obj, d_plane]` at world-space point `p` and animation `time`.
+pub fn sdf_parts(p: gpu.Point<gpu.World>, time: f32) -> [f32; 2] {
+    let ang = time * 0.7f32
+
+    let c1 = gpu.Point.new<gpu.World>(0.0f32, 0.85f32 + gpu.sin(time * 1.4f32) * 0.12f32, 0.0f32)
+    let d_sphere1 = gpu.length(p.sub(c1).to_array()) - 0.75f32
+
+    let c2 = gpu.Point.new<gpu.World>(
+        gpu.cos(ang) * 1.15f32,
+        0.85f32 + gpu.sin(ang * 1.5f32) * 0.25f32,
+        gpu.sin(ang) * 1.15f32,
+    )
+    let d_sphere2 = gpu.length(p.sub(c2).to_array()) - 0.38f32
+
+    let qx = p.x()
+    let qy = p.y() - 0.85f32
+    let qz = p.z()
+    let ca = 0.85252452f32
+    let sa = 0.52268723f32
+    let qrx = qx
+    let qry = ca * qy - sa * qz
+    let qrz = sa * qy + ca * qz
+    let r_xz = gpu.sqrt(gpu.max(qrx * qrx + qrz * qrz, 1.0e-20f32)) - 1.05f32
+    let d_torus = gpu.sqrt(gpu.max(r_xz * r_xz + qry * qry, 1.0e-20f32)) - 0.18f32
+
+    let d_obj = sdf_smin(sdf_smin(d_sphere1, d_torus, 0.35f32), d_sphere2, 0.30f32)
+    let d_plane = p.y()
+    [d_obj, d_plane]
+}
+
+/// Differentiable signed distance field for Twin Rung 1 (`@grad` produces exact analytical normals).
+@grad
+pub fn sdf_scene(p: gpu.Point<gpu.World>, time: f32) -> f32 {
+    let ang = time * 0.7f32
+    let pr = p.to_array()
+
+    let c1x = 0.0f32
+    let c1y = 0.85f32 + gpu.sin(time * 1.4f32) * 0.12f32
+    let c1z = 0.0f32
+    let d_sphere1 = gpu.length([pr[0] - c1x, pr[1] - c1y, pr[2] - c1z]) - 0.75f32
+
+    let c2x = gpu.cos(ang) * 1.15f32
+    let c2y = 0.85f32 + gpu.sin(ang * 1.5f32) * 0.25f32
+    let c2z = gpu.sin(ang) * 1.15f32
+    let d_sphere2 = gpu.length([pr[0] - c2x, pr[1] - c2y, pr[2] - c2z]) - 0.38f32
+
+    let qx = pr[0]
+    let qy = pr[1] - 0.85f32
+    let qz = pr[2]
+    let ca = 0.85252452f32
+    let sa = 0.52268723f32
+    let qrx = qx
+    let qry = ca * qy - sa * qz
+    let qrz = sa * qy + ca * qz
+    let r_xz = gpu.sqrt(gpu.max(qrx * qrx + qrz * qrz, 1.0e-20f32)) - 1.05f32
+    let d_torus = gpu.sqrt(gpu.max(r_xz * r_xz + qry * qry, 1.0e-20f32)) - 0.18f32
+
+    let h1 = gpu.clamp(0.5f32 + (d_torus - d_sphere1) * 0.5f32 / 0.35f32, 0.0f32, 1.0f32)
+    let u1 = gpu.mix(d_torus, d_sphere1, h1) - 0.35f32 * h1 * (1.0f32 - h1)
+
+    let h2 = gpu.clamp(0.5f32 + (d_sphere2 - u1) * 0.5f32 / 0.30f32, 0.0f32, 1.0f32)
+    let d_obj = gpu.mix(d_sphere2, u1, h2) - 0.30f32 * h2 * (1.0f32 - h2)
+
+    gpu.min(d_obj, pr[1])
+}
+
+/// Soft shadows: 32 steps from `origin` along `light_dir`.
+priv fn calc_soft_shadow(origin: gpu.Point<gpu.World>, light_dir: gpu.UnitDir<gpu.World>, time: f32) -> f32 {
+    let res = 1.0f32
+    let ts = 0.02f32
+    let step: u32 = 0u32
+    while step < 32u32 {
+        if ts >= 12.0f32 { break }
+        let d = sdf_scene(origin.add_dir(light_dir.as_dir().scale(ts)), time)
+        res = gpu.min(res, gpu.clamp(d * 10.0f32 / ts, 0.0f32, 1.0f32))
+        ts = ts + gpu.clamp(d, 0.02f32, 0.35f32)
+        step = step + 1u32
+    }
+    res
+}
+
+/// Ambient occlusion: 5 steps `i = 1..=5`.
+priv fn calc_ao(p: gpu.Point<gpu.World>, n: gpu.Normal<gpu.World>, time: f32) -> f32 {
+    let occ = 0.0f32
+    let sca = 1.0f32
+    let i: u32 = 1u32
+    while i < 6u32 {
+        let h = i.to_f32() * 0.08f32
+        let d = sdf_scene(p.add_dir(n.as_dir().scale(h)), time)
+        occ = occ + (h - d) * sca
+        sca = sca * 0.5f32
+        i = i + 1u32
+    }
+    gpu.clamp(1.0f32 - occ * 0.85f32, 0.15f32, 1.0f32)
+}
+
+// ---------------------------------------------------------------------------
+// Entry points: `@vertex vs_fullscreen` & `@fragment fs_sdf`
+// ---------------------------------------------------------------------------
+
+/// Fullscreen triangle covering `[-1, 1] x [-1, 1]` with zero vertex buffers.
+@vertex
+pub fn vs_fullscreen(@builtin(vertex_id) vid: u32) -> VsOut {
+    let x = ((vid & 1u32) << 2u32).to_f32() - 1.0f32
+    let y = ((vid & 2u32) << 1u32).to_f32() - 1.0f32
+    VsOut {
+        pos: [x, y, 0.0f32, 1.0f32]
+        uv: [(x + 1.0f32) * 0.5f32, (y + 1.0f32) * 0.5f32]
+    }
+}
+
+/// Raymarched SDF fragment shader using compiler-generated `@grad` analytical normals
+/// and phantom-typed `Point<World>`, `UnitDir<World>`, `Normal<World>`, and `Color<Linear|Srgb>`.
+@fragment
+pub fn fs_sdf(push: SdfPush, @builtin(frag_coord) frag_coord: [f32; 4]) -> gpu.Color<gpu.Srgb> {
+    let u = (2.0f32 * frag_coord[0] / push.width) - 1.0f32
+    let v = 1.0f32 - (2.0f32 * frag_coord[1] / push.height)
+    let aspect = push.width / push.height
+
+    let ro = gpu.Point.new<gpu.World>(0.0f32, 1.35f32, 4.2f32)
+    let target = gpu.Point.new<gpu.World>(0.0f32, 0.75f32, 0.0f32)
+    let fwd = target.sub(ro).normalize_unit()
+    let right = fwd.as_dir().cross(gpu.Direction.new<gpu.World>(0.0f32, 1.0f32, 0.0f32)).normalize_unit()
+    let up = right.as_dir().cross(fwd.as_dir())
+    let focal = 1.8f32
+    let rd = right.as_dir().scale(u * aspect).add(up.scale(v)).add(fwd.as_dir().scale(focal)).normalize_unit()
+
+    let sky_col = gpu.Color.linear_rgb(0.32f32, 0.42f32, 0.58f32).lerp(
+        gpu.Color.linear_rgb(0.06f32, 0.10f32, 0.22f32),
+        gpu.clamp(rd.y() * 0.9f32 + 0.1f32, 0.0f32, 1.0f32),
+    )
+
+    // Raymarch: 96 steps, t = 0.0, t_max = 30.0, hit_eps = 0.001
+    let t = 0.0f32
+    let hit = 0.0f32
+    let step: u32 = 0u32
+    while step < 96u32 {
+        let p = ro.add_dir(rd.as_dir().scale(t))
+        let d = sdf_scene(p, push.time)
+        if d < 0.001f32 {
+            hit = 1.0f32
+            break
+        }
+        t = t + d
+        if t > 30.0f32 { break }
+        step = step + 1u32
+    }
+
+    let col = sky_col
+
+    if hit > 0.5f32 {
+        let p = ro.add_dir(rd.as_dir().scale(t))
+        let g = gpu_grad_sdf_scene(p, push.time)
+        let n = gpu.Normal.normalize<gpu.World>(gpu.Direction.new<gpu.World>(g[1], g[2], g[3]))
+        let light_dir = gpu.Direction.new<gpu.World>(0.65f32, 0.80f32, 0.55f32).normalize_unit()
+        let shadow = calc_soft_shadow(p.add_dir(n.as_dir().scale(0.01f32)), light_dir, push.time)
+        let ao = calc_ao(p, n, push.time)
+
+        let parts = sdf_parts(p, push.time)
+        let d_obj = parts[0]
+        let d_plane = parts[1]
+
+        // Floored mod(floor(p.x * 1.5) + floor(p.z * 1.5), 2.0)
+        let cell_sum = gpu.floor(p.x() * 1.5f32) + gpu.floor(p.z() * 1.5f32)
+        let checker = cell_sum - gpu.floor(cell_sum * 0.5f32) * 2.0f32
+        let ground_albedo = if checker < 0.5f32 {
+            gpu.Color.linear_rgb(0.14f32, 0.16f32, 0.19f32)
+        } else {
+            gpu.Color.linear_rgb(0.34f32, 0.37f32, 0.42f32)
+        }
+        let obj_albedo = gpu.Color.linear_rgb(0.72f32, 0.32f32, 0.18f32).lerp(
+            gpu.Color.linear_rgb(0.18f32, 0.48f32, 0.72f32),
+            gpu.clamp(p.y() * 0.5f32, 0.0f32, 1.0f32),
+        )
+        let albedo = if d_plane < d_obj { ground_albedo } else { obj_albedo }
+
+        let ndotl = gpu.max(n.dot_unit(light_dir), 0.0f32)
+        let half_v = light_dir.as_dir().sub(rd.as_dir()).normalize_unit()
+        let spec = gpu.pow(gpu.max(n.dot_unit(half_v), 0.0f32), 48.0f32) * 0.35f32 * shadow
+        let sky_amb = gpu.Color.linear_rgb(0.08f32, 0.09f32, 0.12f32).lerp(
+            gpu.Color.linear_rgb(0.18f32, 0.24f32, 0.36f32),
+            gpu.clamp(n.y() * 0.5f32 + 0.5f32, 0.0f32, 1.0f32),
+        )
+
+        let diffuse = sky_amb.scale(ao).add(gpu.Color.linear_rgb(1.15f32, 1.08f32, 0.96f32).scale(ndotl * shadow))
+        let lit = albedo.mul(diffuse).add(gpu.Color.linear_rgb(1.0f32, 0.96f32, 0.90f32).scale(spec))
+
+        let fog = 1.0f32 - gpu.exp(t * t * -0.0045f32)
+        col = lit.lerp(sky_col, fog)
+    }
+
+    // Reinhard tone map + exact IEC 61966-2-1 sRGB encode
+    col.reinhard().to_srgb_clamped()
+}
+
+// ---------------------------------------------------------------------------
+// CPU Blood reference pixel evaluator (calls the exact same `fs_sdf` / `sdf_scene`)
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn float_to_u8(c: f32) -> u8 {
+    let clamped = gpu.clamp(c, 0.0f32, 1.0f32)
+    let scaled = clamped * 255.0f32 + 0.5f32
+    if scaled <= 0.0f32 { 0u8 } else if scaled >= 255.0f32 { 255u8 } else { scaled.to_u32().to_u8() }
+}
+
+/// Evaluates one RGBA8 pixel on the CPU using the exact same `fs_sdf` / `sdf_scene` shader source.
+pub fn render_sdf_pixel_cpu(px: u32, py: u32, w: u32, h: u32, time: f32) -> [u8; 4] {
+    let push = SdfPush {
+        width: w.to_f32()
+        height: h.to_f32()
+        time
+        _pad: 0.0f32
+    }
+    let fc: [f32; 4] = [px.to_f32() + 0.5f32, py.to_f32() + 0.5f32, 0.0f32, 1.0f32]
+    let rgba = fs_sdf(push, fc).to_array()
+    [float_to_u8(rgba[0]), float_to_u8(rgba[1]), float_to_u8(rgba[2]), float_to_u8(rgba[3])]
+}

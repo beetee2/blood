@@ -864,7 +864,14 @@ test "blood guide lists, overview and every registered topic render in human and
         let list_j = drive_run_default(mut disk, ["guide", "list", "--json"], "nonexistent-store", id.clone())
         assert list_j.code == 0u8 && list_j.text.len() > 0u64 && ct_valid_json(list_j.text)
         let parsed: GuideListJson = std.json.decode<GuideListJson>(list_j.text)?
-        assert parsed.topics.len() == 19u64
+        assert parsed.topics.len() == 20u64
+        let has_ui = false
+        let has_tui = false
+        for topic in parsed.topics {
+            if topic.id == "ui" { has_ui = true }
+            if topic.id == "tui" { has_tui = true }
+        }
+        assert has_ui && has_tui
         let ov = drive_run_default(mut disk, ["guide", "overview"], "nonexistent-store", id.clone())
         assert ov.code == 0u8 && ov.text.len() > 0u64 && ov.text.contains("Blood guide")
         for info in parsed.topics {
