@@ -22,6 +22,7 @@ pub enum SpirvStorageClass {
     PhysicalStorageBuffer
     Workgroup
     Private
+    TaskPayloadWorkgroupEXT
 }
 
 /// SPIR-V BuiltIn decorations supported in Blood's canonical shader surface.
@@ -311,7 +312,7 @@ pub enum SpirvTerm {
     LoopMergeCond { merge_bb: u32, continue_bb: u32, cond: u32, true_bb: u32, false_bb: u32 }
     Return
     ReturnValue { val: u32 }
-    EmitMeshTasksEXT { x: u32, y: u32, z: u32 }
+    EmitMeshTasksEXT { x: u32, y: u32, z: u32, payload: Option<u32> = Option<u32>.None }
     Unreachable
 }
 
@@ -331,6 +332,8 @@ pub struct SpirvGlobalVar {
     pub name: str
     pub builtin: Option<SpirvBuiltin> = Option<SpirvBuiltin>.None
     pub location: Option<u32> = Option<u32>.None
+    pub flat: bool = false
+    pub per_primitive: bool = false
     pub set: Option<u32> = Option<u32>.None
     pub binding: Option<u32> = Option<u32>.None
 }
@@ -731,9 +734,12 @@ pub fn validate_module(m: SpirvModule) -> Result<(), Vec<str>> {
                 SpirvTerm.ReturnValue { val } => {
                     if !all_defs.contains(val) { errs.push("function `${f.name}` block ${blk.id} return uses undefined val ${val}") }
                 }
-                SpirvTerm.EmitMeshTasksEXT { x, y, z } => {
+                SpirvTerm.EmitMeshTasksEXT { x, y, z, payload } => {
                     if !all_defs.contains(x) || !all_defs.contains(y) || !all_defs.contains(z) {
                         errs.push("function `${f.name}` block ${blk.id} EmitMeshTasksEXT uses undefined dimension")
+                    }
+                    if payload is Option.Some(pid) && !all_defs.contains(pid) {
+                        errs.push("function `${f.name}` block ${blk.id} EmitMeshTasksEXT uses undefined payload ${pid}")
                     }
                 }
                 _ => ()

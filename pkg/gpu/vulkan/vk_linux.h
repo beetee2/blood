@@ -354,6 +354,14 @@ int32_t blood_vk_refit_tlas(
     const BloodVkTlasInstance *instances,
     size_t instance_count
 );
+int32_t blood_vk_cmd_refit_tlas(
+    uint64_t dev,
+    uint64_t enc,
+    uint64_t tlas_handle,
+    uint64_t instance_buf,
+    uint64_t instance_offset,
+    uint32_t instance_count
+);
 void    blood_vk_destroy_tlas(uint64_t dev, uint64_t tlas_handle);
 
 int32_t blood_vk_compile_shader(uint64_t dev, const uint8_t *spirv_bytes, size_t spirv_len, uint64_t *out_handle);
@@ -469,6 +477,14 @@ int32_t blood_vk_draw_indexed_indirect_count(
     uint32_t max_draw_count, uint32_t stride
 );
 int32_t blood_vk_draw_mesh_tasks(uint64_t dev, uint64_t enc, uint32_t x, uint32_t y, uint32_t z);
+int32_t blood_vk_draw_mesh_tasks_indirect(
+    uint64_t dev,
+    uint64_t enc,
+    uint64_t indirect_buf,
+    uint64_t offset,
+    uint32_t draw_count,
+    uint32_t stride
+);
 int32_t blood_vk_replay_render_tape(
     uint64_t dev,
     uint64_t enc,

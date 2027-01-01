@@ -53,10 +53,12 @@ priv const DEC_COL_MAJOR: u32 = 5u32
 priv const DEC_ARRAY_STRIDE: u32 = 6u32
 priv const DEC_MATRIX_STRIDE: u32 = 7u32
 priv const DEC_BUILTIN: u32 = 11u32
+priv const DEC_FLAT: u32 = 14u32
 priv const DEC_LOCATION: u32 = 30u32
 priv const DEC_BINDING: u32 = 33u32
 priv const DEC_DESCRIPTOR_SET: u32 = 34u32
 priv const DEC_OFFSET: u32 = 35u32
+priv const DEC_PER_PRIMITIVE_EXT: u32 = 5271u32
 priv const DEC_NON_UNIFORM: u32 = 5300u32
 
 // Opcodes
@@ -217,6 +219,7 @@ priv fn storage_class_code(s: SpirvStorageClass) -> u32 {
         SpirvStorageClass.Function => 7u32
         SpirvStorageClass.PushConstant => 9u32
         SpirvStorageClass.PhysicalStorageBuffer => 5349u32
+        SpirvStorageClass.TaskPayloadWorkgroupEXT => 5402u32
     }
 }
 
@@ -387,6 +390,9 @@ priv fn collect_entry_interface(m: SpirvModule, root_fn_id: u32, explicit: Vec<u
                     stack.push(callee)
                 }
             }
+            if blk.term is SpirvTerm.EmitMeshTasksEXT { payload: Option.Some(pid), .. } {
+                if global_set.contains(pid) && used.insert(pid) { out.push(pid) }
+            }
         }
     }
     out
@@ -443,6 +449,11 @@ pub fn encode_spirv_words(m: SpirvModule) -> Result<Vec<u32>, str> {
 
     for ep in m.entry_points {
         if ep.stage is SpirvStage.Task { .. } || ep.stage is SpirvStage.Mesh { .. } {
+            need_mesh_ext = true
+        }
+    }
+    for g in m.globals {
+        if g.per_primitive || g.storage is SpirvStorageClass.TaskPayloadWorkgroupEXT {
             need_mesh_ext = true
         }
     }
@@ -743,6 +754,8 @@ pub fn encode_spirv_words(m: SpirvModule) -> Result<Vec<u32>, str> {
     for g in m.globals {
         if g.builtin is Option.Some(b) { emit_op(mut body, OP_DECORATE, [g.id, DEC_BUILTIN, builtin_code(b)]) }
         if g.location is Option.Some(loc) { emit_op(mut body, OP_DECORATE, [g.id, DEC_LOCATION, loc]) }
+        if g.flat { emit_op(mut body, OP_DECORATE, [g.id, DEC_FLAT]) }
+        if g.per_primitive { emit_op(mut body, OP_DECORATE, [g.id, DEC_PER_PRIMITIVE_EXT]) }
         if g.set is Option.Some(s) { emit_op(mut body, OP_DECORATE, [g.id, DEC_DESCRIPTOR_SET, s]) }
         if g.binding is Option.Some(bnd) { emit_op(mut body, OP_DECORATE, [g.id, DEC_BINDING, bnd]) }
     }
@@ -1174,7 +1187,10 @@ pub fn encode_spirv_words(m: SpirvModule) -> Result<Vec<u32>, str> {
                 }
                 SpirvTerm.Return => emit_op(mut body, OP_RETURN, [])
                 SpirvTerm.ReturnValue { val } => emit_op(mut body, OP_RETURN_VALUE, [val])
-                SpirvTerm.EmitMeshTasksEXT { x, y, z } => emit_op(mut body, OP_EMIT_MESH_TASKS_EXT, [x, y, z])
+                SpirvTerm.EmitMeshTasksEXT { x, y, z, payload } => match payload {
+                    Option.Some(pid) => emit_op(mut body, OP_EMIT_MESH_TASKS_EXT, [x, y, z, pid])
+                    Option.None => emit_op(mut body, OP_EMIT_MESH_TASKS_EXT, [x, y, z])
+                }
                 SpirvTerm.Unreachable => emit_op(mut body, OP_UNREACHABLE, [])
             }
         }

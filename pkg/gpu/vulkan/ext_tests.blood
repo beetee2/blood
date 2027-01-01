@@ -636,6 +636,45 @@ priv fn run_mesh_shader_suite(prefer_software: bool) needs { Sys, std.r#test.Ass
         assert tpx[0u64] == 0u8 && tpx[1u64] == 255u8 && tpx[2u64] == 255u8 && tpx[3u64] == 255u8
         assert tpx[tpx.len() - 4u64] == 0u8 && tpx[tpx.len() - 3u64] == 255u8
 
+        // (c) `HotMeshPipeline` reload + fail-closed preservation + deferred fence retirement
+        let hot_m = HotMeshPipeline.new(
+            task_spv.view_of(), "main",
+            mesh_spv.view_of(), "main",
+            frag_spv.view_of(), "main",
+            gpu.RenderPipelineDesc { color_format: .Rgba8Unorm },
+        )?
+        defer HotMeshPipeline.destroy(move hot_m)
+        assert hot_m.generation() == 1u64
+
+        let ev_ok = hot_m.try_reload(task_spv.view_of(), mesh_spv.view_of(), frag_spv.view_of(), 42u64)
+        assert ev_ok.ok && ev_ok.generation == 2u64 && hot_m.generation() == 2u64
+
+        let bad_spv: [u8; 8] = [0u8; 8]
+        let ev_bad = hot_m.try_reload(task_spv.view_of(), bad_spv, frag_spv.view_of(), 11u64)
+        assert !ev_bad.ok && ev_bad.generation == 2u64 && hot_m.generation() == 2u64
+
+        let hm_enc = gpu.Gpu.begin_encoder(.Graphics)?
+        let hm_pass = gpu.Gpu.begin_render(move hm_enc, tex, gpu.RenderPassDesc {
+            load: .Clear
+            store: .Store
+            clear: gpu.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+        })?
+        let hm_ok: Result<(), gpu.Error> = try {
+            hot_m.bind(mut hm_pass)?
+            Control.draw_mesh_tasks(mut hm_pass, 1u32, 1u32, 1u32)?
+            .Ok(())
+        } catch { e => .Err(e) }
+        let hm_enc2 = gpu.Gpu.end_render(move hm_pass)?
+        match hm_ok {
+            .Ok(()) => ()
+            .Err(e) => { gpu.Gpu.discard_encoder(move hm_enc2); fail e }
+        }
+        let hm_cmd = gpu.Gpu.finish(move hm_enc2)?
+        let hm_fence = gpu.Gpu.submit(move hm_cmd, [])?
+        gpu.Gpu.wait_fence(hm_fence)?
+        let hpx = read_texture_rgba8(tex)?
+        assert hpx[0u64] == 0u8 && hpx[1u64] == 255u8 && hpx[2u64] == 255u8 && hpx[3u64] == 255u8
+
         assert Control.validation_errors() == 0u64
         assert Control.validation_warnings() == 0u64
     }

@@ -145,8 +145,11 @@ priv fn is_gpu_builtin_intrinsic(cname: str, arity: u64) -> bool {
     // Mesh shader (`SPV_EXT_mesh_shader`) & ray query (`SPV_KHR_ray_query`) intrinsics
     if is_gpu_any && op == "emit_mesh_tasks" && arity == 3u64 { return true }
     if is_gpu_any && op == "set_mesh_outputs" && arity == 2u64 { return true }
-    if is_gpu_any && (op == "mesh_set_vertex_pos" || op == "mesh_set_vertex_color") && arity == 2u64 { return true }
+    if is_gpu_any && (op == "mesh_set_vertex_pos" || op == "mesh_set_vertex_color" || op == "mesh_set_prim_u32") && arity == 2u64 { return true }
     if is_gpu_any && op == "mesh_set_triangle_indices" && arity == 4u64 { return true }
+    if is_gpu_any && op == "task_payload_store_u32" && arity == 2u64 { return true }
+    if is_gpu_any && op == "task_payload_load_u32" && arity == 1u64 { return true }
+    if is_gpu_any && op == "frag_prim_u32" && arity == 0u64 { return true }
     if is_gpu_any && op == "ray_query_init" && arity == 7u64 { return true }
     if is_gpu_any && (op == "ray_query_terminate" || op == "ray_query_proceed" || op == "ray_query_committed_type"
         || op == "ray_query_committed_t" || op == "ray_query_committed_instance_id"
@@ -511,6 +514,9 @@ priv struct LowerCtx {
     priv mesh_verts_var: Option<u32> = Option<u32>.None
     priv mesh_color_var: Option<u32> = Option<u32>.None
     priv mesh_prims_var: Option<u32> = Option<u32>.None
+    priv mesh_prim_u32_var: Option<u32> = Option<u32>.None
+    priv frag_prim_u32_var: Option<u32> = Option<u32>.None
+    priv task_payload_var: Option<u32> = Option<u32>.None
     priv ray_query_var: Option<u32> = Option<u32>.None
     priv source_file: str
 }
@@ -587,6 +593,56 @@ priv fn lb_ensure_mesh_prims(mut cx: LowerCtx, max_prims: u32) -> u32 {
     })
     cx.mesh_prims_var = Option.Some(vid)
     vid
+}
+
+priv fn lb_ensure_mesh_prim_u32(mut cx: LowerCtx, max_prims: u32) -> u32 {
+    if cx.mesh_prim_u32_var is Option.Some(v) { return v }
+    let u32_ty = cx.spv.ty_u32()
+    let arr_ty = cx.spv.intern_type(SpirvType.Array { elem: u32_ty, len: max_prims, stride: 0u32 })
+    let ptr_ty = cx.spv.ty_ptr(SpirvStorageClass.Output, arr_ty)
+    let vid = cx.spv.fresh_id()
+    cx.spv.globals.push(SpirvGlobalVar {
+        id: vid, ptr_ty, storage: SpirvStorageClass.Output,
+        name: "p_vis_id", location: Option.Some(1u32), per_primitive: true,
+    })
+    cx.mesh_prim_u32_var = Option.Some(vid)
+    vid
+}
+
+priv fn lb_ensure_frag_prim_u32(mut cx: LowerCtx) -> u32 {
+    if cx.frag_prim_u32_var is Option.Some(v) { return v }
+    let u32_ty = cx.spv.ty_u32()
+    let ptr_ty = cx.spv.ty_ptr(SpirvStorageClass.Input, u32_ty)
+    let vid = cx.spv.fresh_id()
+    cx.spv.globals.push(SpirvGlobalVar {
+        id: vid, ptr_ty, storage: SpirvStorageClass.Input,
+        name: "p_vis_id", location: Option.Some(1u32), flat: true, per_primitive: true,
+    })
+    cx.frag_prim_u32_var = Option.Some(vid)
+    vid
+}
+
+priv fn lb_ensure_task_payload(mut cx: LowerCtx) -> u32 {
+    if cx.task_payload_var is Option.Some(v) { return v }
+    let u32_ty = cx.spv.ty_u32()
+    let arr_ty = cx.spv.intern_type(SpirvType.Array { elem: u32_ty, len: 64u32, stride: 0u32 })
+    let ptr_ty = cx.spv.ty_ptr(SpirvStorageClass.TaskPayloadWorkgroupEXT, arr_ty)
+    let vid = cx.spv.fresh_id()
+    cx.spv.globals.push(SpirvGlobalVar {
+        id: vid, ptr_ty, storage: SpirvStorageClass.TaskPayloadWorkgroupEXT,
+        name: "__blood_task_payload",
+    })
+    cx.task_payload_var = Option.Some(vid)
+    vid
+}
+
+priv fn spv_is_integer_io_ty(spv: SpirvModule, ty: u32) -> bool {
+    if ty.to_u64() >= spv.types.len() { return false }
+    match spv.types[ty.to_u64()] {
+        SpirvType.I32 | SpirvType.U32 | SpirvType.I64 | SpirvType.U64 => true
+        SpirvType.Vec { elem, .. } => spv_is_integer_io_ty(spv, elem)
+        _ => false
+    }
 }
 
 priv fn lb_ensure_ray_query_var(mut cx: LowerCtx) -> u32 {
@@ -2278,9 +2334,10 @@ priv fn lower_bir_function(
                     let io_ty = lb_io_spv_ty(mut cx, raw_ty)
                     let ptr_ty = cx.spv.ty_ptr(SpirvStorageClass.Input, io_ty)
                     let ivar = cx.spv.fresh_id()
+                    let need_flat = (opts.stage is SpirvStage.Fragment) && spv_is_integer_io_ty(cx.spv, io_ty)
                     cx.spv.globals.push(SpirvGlobalVar {
                         id: ivar, ptr_ty, storage: SpirvStorageClass.Input,
-                        name: bp.name.clone(), location: Option.Some(index),
+                        name: bp.name.clone(), location: Option.Some(index), flat: need_flat,
                     })
                     interface_vars.push(ivar)
                     param_input_vars.push((bp.slot.to_u64(), ivar, io_ty, raw_ty, false))
@@ -3309,6 +3366,32 @@ priv fn lower_bir_function(
                         let ptr_ty = cx.spv.ty_ptr(SpirvStorageClass.Output, uvec3_ty)
                         let ep = lb_emit(mut cx, mut insts, ptr_ty, SpirvInstKind.AccessChain { base: mp_var, indices: [pidx] })
                         insts.push(SpirvInst { id: 0u32, ty: void_ty, kind: SpirvInstKind.Store { ptr: ep, val: tri } })
+                    } else if is_gpu_any && op == "mesh_set_prim_u32" && arg_ids.len() == 2u64 {
+                        let max_p: u32 = match opts.stage { SpirvStage.Mesh { max_prims, .. } => max_prims, _ => 1u32 }
+                        let mp_var = lb_ensure_mesh_prim_u32(mut cx, max_p)
+                        let pidx = lb_to_u32(mut cx, mut insts, arg_ids[0], arg_tys[0])
+                        let val = lb_to_u32(mut cx, mut insts, arg_ids[1], arg_tys[1])
+                        let ptr_ty = cx.spv.ty_ptr(SpirvStorageClass.Output, u32_ty)
+                        let ep = lb_emit(mut cx, mut insts, ptr_ty, SpirvInstKind.AccessChain { base: mp_var, indices: [pidx] })
+                        insts.push(SpirvInst { id: 0u32, ty: void_ty, kind: SpirvInstKind.Store { ptr: ep, val } })
+                    } else if is_gpu_any && op == "frag_prim_u32" && arg_ids.len() == 0u64 {
+                        let fp_var = lb_ensure_frag_prim_u32(mut cx)
+                        let id = lb_emit_loc(mut cx, mut insts, u32_ty, SpirvInstKind.Load { ptr: fp_var }, line_no)
+                        reg_map.insert(dst, id)
+                    } else if is_gpu_any && op == "task_payload_store_u32" && arg_ids.len() == 2u64 {
+                        let tp_var = lb_ensure_task_payload(mut cx)
+                        let idx = lb_to_u32(mut cx, mut insts, arg_ids[0], arg_tys[0])
+                        let val = lb_to_u32(mut cx, mut insts, arg_ids[1], arg_tys[1])
+                        let ptr_ty = cx.spv.ty_ptr(SpirvStorageClass.TaskPayloadWorkgroupEXT, u32_ty)
+                        let ep = lb_emit(mut cx, mut insts, ptr_ty, SpirvInstKind.AccessChain { base: tp_var, indices: [idx] })
+                        insts.push(SpirvInst { id: 0u32, ty: void_ty, kind: SpirvInstKind.Store { ptr: ep, val } })
+                    } else if is_gpu_any && op == "task_payload_load_u32" && arg_ids.len() == 1u64 {
+                        let tp_var = lb_ensure_task_payload(mut cx)
+                        let idx = lb_to_u32(mut cx, mut insts, arg_ids[0], arg_tys[0])
+                        let ptr_ty = cx.spv.ty_ptr(SpirvStorageClass.TaskPayloadWorkgroupEXT, u32_ty)
+                        let ep = lb_emit(mut cx, mut insts, ptr_ty, SpirvInstKind.AccessChain { base: tp_var, indices: [idx] })
+                        let id = lb_emit_loc(mut cx, mut insts, u32_ty, SpirvInstKind.Load { ptr: ep }, line_no)
+                        reg_map.insert(dst, id)
                     } else if is_gpu_any && op == "ray_query_init" && arg_ids.len() == 7u64 {
                         let rq_var = lb_ensure_ray_query_var(mut cx)
                         let tlas_arr = cx.spv.ensure_bindless_tlas()
@@ -3627,7 +3710,7 @@ priv fn lower_bir_function(
             compiler.BirTerminator.Return { value, .. } => {
                 let spv_term = if is_entry {
                     if pending_emit_mesh is Option.Some((gx, gy, gz)) {
-                        SpirvTerm.EmitMeshTasksEXT { x: gx, y: gy, z: gz }
+                        SpirvTerm.EmitMeshTasksEXT { x: gx, y: gy, z: gz, payload: cx.task_payload_var }
                     } else {
                         let rv = reg_map.lookup(value) ?? 0u32
                         for (ovar, fidx, io_ty, field_ty, is_field) in ret_output_vars {
@@ -3670,6 +3753,16 @@ priv fn lower_bir_function(
     // Emit any synthetic unreachable merge blocks at the tail of the function.
     for ubb in plan.unreachable_bbs {
         spv_blocks.push(SpirvBlock { id: ubb, insts: [], term: SpirvTerm.Unreachable })
+    }
+
+    // Ensure every `EmitMeshTasksEXT` terminator in a `@task` entry carries `task_payload_var`
+    // regardless of basic-block lowering order.
+    if is_entry && cx.task_payload_var is Option.Some(pvar) {
+        for sbi in 0u64..spv_blocks.len() {
+            if spv_blocks[sbi].term is SpirvTerm.EmitMeshTasksEXT { x, y, z, .. } {
+                spv_blocks[sbi].term = SpirvTerm.EmitMeshTasksEXT { x, y, z, payload: Option.Some(pvar) }
+            }
+        }
     }
 
     let fname = if is_entry { opts.entry_name.clone() } else { bir_def_name(bir, def) }

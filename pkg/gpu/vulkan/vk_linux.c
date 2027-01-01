@@ -354,6 +354,7 @@ typedef struct BloodVkDispatch {
     PFN_vkAcquireNextImageKHR           AcquireNextImageKHR;
     PFN_vkQueuePresentKHR               QueuePresentKHR;
     PFN_vkCmdDrawMeshTasksEXT           CmdDrawMeshTasksEXT;
+    PFN_vkCmdDrawMeshTasksIndirectEXT   CmdDrawMeshTasksIndirectEXT;
     PFN_vkCreateAccelerationStructureKHR          CreateAccelerationStructureKHR;
     PFN_vkDestroyAccelerationStructureKHR         DestroyAccelerationStructureKHR;
     PFN_vkGetAccelerationStructureBuildSizesKHR   GetAccelerationStructureBuildSizesKHR;
@@ -377,6 +378,8 @@ typedef struct BloodVkFaultBufferMem {
 
 static_assert(sizeof(BloodVkFaultBufferMem) == 64u + 16u * 48u, "BloodVkFaultBufferMem must be 832 bytes");
 static_assert(offsetof(BloodVkFaultBufferMem, ring) == 64u, "FaultBufferMem.ring offset");
+static_assert(sizeof(VkAccelerationStructureInstanceKHR) == 64u, "VkAccelerationStructureInstanceKHR must be 64 bytes");
+static_assert(offsetof(VkAccelerationStructureInstanceKHR, accelerationStructureReference) == 56u, "VkASInstance ref offset");
 
 typedef struct BloodVkBuffer {
     uint32_t       gen;
@@ -444,6 +447,10 @@ typedef struct BloodVkTlas {
     VkDeviceMemory               memory;
     uint64_t                     alloc_bytes;
     uint64_t                     device_addr;
+    VkBuffer                     scratch_buffer;
+    VkDeviceMemory               scratch_memory;
+    uint64_t                     scratch_alloc_bytes;
+    uint64_t                     scratch_aligned_addr;
     uint32_t                     slot;
     uint32_t                     instance_count;
     VkBuildAccelerationStructureFlagsKHR build_flags;
@@ -526,6 +533,8 @@ typedef struct BloodVkDevice {
     bool             has_inherited_queries;
     bool             has_fill_mode_non_solid;
     bool             has_anisotropy;
+    bool             has_frag_stores_atomics;
+    bool             has_vert_stores_atomics;
     float            max_sampler_anisotropy;
     bool             has_swapchain_ext;
     bool             has_xcb_surface_ext;
@@ -1513,6 +1522,8 @@ int32_t blood_vk_create_device(const BloodVkConfig *cfg, uint64_t *out_dev) {
     bool best_inherited_queries = false;
     bool best_fill_non_solid = false;
     bool best_anisotropy = false;
+    bool best_frag_stores_atomics = false;
+    bool best_vert_stores_atomics = false;
     float best_max_anisotropy = 1.0f;
     bool best_float16 = false;
     bool best_swapchain = false;
@@ -1621,6 +1632,8 @@ int32_t blood_vk_create_device(const BloodVkConfig *cfg, uint64_t *out_dev) {
             best_inherited_queries = (f2.features.inheritedQueries == VK_TRUE);
             best_fill_non_solid = (f2.features.fillModeNonSolid == VK_TRUE);
             best_anisotropy = (f2.features.samplerAnisotropy == VK_TRUE);
+            best_frag_stores_atomics = (f2.features.fragmentStoresAndAtomics == VK_TRUE);
+            best_vert_stores_atomics = (f2.features.vertexPipelineStoresAndAtomics == VK_TRUE);
             best_max_anisotropy = (p->limits.maxSamplerAnisotropy >= 1.0f) ? p->limits.maxSamplerAnisotropy : 1.0f;
             best_float16 = (f12.shaderFloat16 == VK_TRUE);
             best_vk_mem_model = (f12.vulkanMemoryModel == VK_TRUE);
@@ -1759,6 +1772,8 @@ int32_t blood_vk_create_device(const BloodVkConfig *cfg, uint64_t *out_dev) {
     dev->has_inherited_queries = best_inherited_queries;
     dev->has_fill_mode_non_solid = best_fill_non_solid;
     dev->has_anisotropy = best_anisotropy;
+    dev->has_frag_stores_atomics = best_frag_stores_atomics;
+    dev->has_vert_stores_atomics = best_vert_stores_atomics;
     dev->max_sampler_anisotropy = best_max_anisotropy;
     dev->has_swapchain_ext = best_swapchain;
     dev->subgroup_size = best_subgroup_size;
@@ -1882,6 +1897,8 @@ int32_t blood_vk_create_device(const BloodVkConfig *cfg, uint64_t *out_dev) {
             .samplerAnisotropy = best_anisotropy ? VK_TRUE : VK_FALSE,
             .inheritedQueries = best_inherited_queries ? VK_TRUE : VK_FALSE,
             .pipelineStatisticsQuery = best_pipeline_stats ? VK_TRUE : VK_FALSE,
+            .vertexPipelineStoresAndAtomics = best_vert_stores_atomics ? VK_TRUE : VK_FALSE,
+            .fragmentStoresAndAtomics = best_frag_stores_atomics ? VK_TRUE : VK_FALSE,
             .shaderInt64 = VK_TRUE,
         },
     };
@@ -1951,6 +1968,7 @@ int32_t blood_vk_create_device(const BloodVkConfig *cfg, uint64_t *out_dev) {
     }
     if (best_enable_mesh) {
         dev->vk.CmdDrawMeshTasksEXT = (PFN_vkCmdDrawMeshTasksEXT)dev->vk.GetDeviceProcAddr(dev->device, "vkCmdDrawMeshTasksEXT");
+        dev->vk.CmdDrawMeshTasksIndirectEXT = (PFN_vkCmdDrawMeshTasksIndirectEXT)dev->vk.GetDeviceProcAddr(dev->device, "vkCmdDrawMeshTasksIndirectEXT");
         if (!dev->vk.CmdDrawMeshTasksEXT) {
             dev->caps.mesh_shader = 0u;
             dev->has_task_shader = false;
@@ -2071,6 +2089,8 @@ void blood_vk_destroy_device(uint64_t dev_h) {
         }
         if (t->buffer != VK_NULL_HANDLE) dev->vk.DestroyBuffer(dev->device, t->buffer, nullptr);
         if (t->memory != VK_NULL_HANDLE) dev->vk.FreeMemory(dev->device, t->memory, nullptr);
+        if (t->scratch_buffer != VK_NULL_HANDLE) dev->vk.DestroyBuffer(dev->device, t->scratch_buffer, nullptr);
+        if (t->scratch_memory != VK_NULL_HANDLE) dev->vk.FreeMemory(dev->device, t->scratch_memory, nullptr);
     }
     free(dev->tlases);
 
@@ -4060,6 +4080,34 @@ int32_t blood_vk_build_tlas(
         return BLOOD_VK_ERR_OUT_OF_MEMORY;
     }
 
+    // Pre-allocate persistent aligned update scratch buffer when `allow_update` is enabled so
+    // `blood_vk_cmd_refit_tlas` performs 0 per-frame heap or VkDeviceMemory allocations.
+    VkBuffer scratch_buf = VK_NULL_HANDLE;
+    VkDeviceMemory scratch_mem = VK_NULL_HANDLE;
+    uint64_t scratch_alloc_bytes = 0u;
+    uint64_t scratch_aligned_addr = 0u;
+    if (allow_update != 0u) {
+        uint64_t align = (dev->as_scratch_align > 0u) ? (uint64_t)dev->as_scratch_align : 256u;
+        uint64_t need_scratch = (sizes.updateScratchSize > sizes.buildScratchSize)
+            ? sizes.updateScratchSize : sizes.buildScratchSize;
+        uint64_t alloc_scratch = (need_scratch > 0u ? need_scratch : align) + align;
+        uint64_t scratch_raw_addr = 0u;
+        rc = alloc_as_internal_buffer_locked(
+            dev, alloc_scratch, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            BLOOD_VK_MEM_DEVICE_LOCAL, BLOOD_VK_BUF_STORAGE,
+            &scratch_buf, &scratch_mem, &scratch_alloc_bytes, &scratch_raw_addr, nullptr, nullptr
+        );
+        if (rc != BLOOD_VK_OK) {
+            slot_pool_free(&dev->tlas_slots, bind_slot);
+            dev->vk.DestroyAccelerationStructureKHR(dev->device, as, nullptr);
+            dev->vk.FreeMemory(dev->device, as_mem, nullptr);
+            dev->vk.DestroyBuffer(dev->device, as_buf, nullptr);
+            pthread_mutex_unlock(&dev->mu);
+            return rc;
+        }
+        scratch_aligned_addr = (scratch_raw_addr + (align - 1u)) & ~(align - 1u);
+    }
+
     VkWriteDescriptorSetAccelerationStructureKHR as_w = {
         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR,
         .accelerationStructureCount = 1u,
@@ -4087,6 +4135,8 @@ int32_t blood_vk_build_tlas(
     BLOOD_TABLE_ALLOC(dev->tlases, dev->tlases_cap, BloodVkTlas, slot, ok);
     if (!ok) {
         slot_pool_free(&dev->tlas_slots, bind_slot);
+        if (scratch_buf != VK_NULL_HANDLE) dev->vk.DestroyBuffer(dev->device, scratch_buf, nullptr);
+        if (scratch_mem != VK_NULL_HANDLE) dev->vk.FreeMemory(dev->device, scratch_mem, nullptr);
         dev->vk.DestroyAccelerationStructureKHR(dev->device, as, nullptr);
         dev->vk.FreeMemory(dev->device, as_mem, nullptr);
         dev->vk.DestroyBuffer(dev->device, as_buf, nullptr);
@@ -4103,12 +4153,16 @@ int32_t blood_vk_build_tlas(
         .memory = as_mem,
         .alloc_bytes = as_alloc_bytes,
         .device_addr = as_addr,
+        .scratch_buffer = scratch_buf,
+        .scratch_memory = scratch_mem,
+        .scratch_alloc_bytes = scratch_alloc_bytes,
+        .scratch_aligned_addr = scratch_aligned_addr,
         .slot = bind_slot,
         .instance_count = prim_count,
         .build_flags = build_flags,
         .allow_update = (allow_update != 0u),
     };
-    vram_add_buffer(dev, as_alloc_bytes);
+    vram_add_buffer(dev, as_alloc_bytes + scratch_alloc_bytes);
     *out_handle = pack_handle(slot, g);
     *out_device_addr = as_addr;
     *out_slot = bind_slot;
@@ -4205,6 +4259,141 @@ int32_t blood_vk_refit_tlas(
     return rc;
 }
 
+int32_t blood_vk_cmd_refit_tlas(
+    uint64_t dev_h,
+    uint64_t enc_h,
+    uint64_t tlas_handle,
+    uint64_t instance_buf_handle,
+    uint64_t instance_offset,
+    uint32_t instance_count
+) {
+    BloodVkDevice *dev = dev_from_u64(dev_h);
+    if (!dev) return BLOOD_VK_ERR_INVALID_HANDLE;
+    if ((instance_offset & 15u) != 0u) return BLOOD_VK_ERR_UNALIGNED;
+
+    pthread_mutex_lock(&dev->mu);
+    if (dev->device_lost) {
+        pthread_mutex_unlock(&dev->mu);
+        return BLOOD_VK_ERR_DEVICE_LOST;
+    }
+    if (dev->caps.ray_query == 0u || !dev->vk.CmdBuildAccelerationStructuresKHR) {
+        pthread_mutex_unlock(&dev->mu);
+        return BLOOD_VK_ERR_CAPABILITY_UNSUPPORTED;
+    }
+    BloodVkEncoder *enc = nullptr;
+    BloodVkTlas *rec = nullptr;
+    BloodVkBuffer *ibuf = nullptr;
+    BLOOD_TABLE_LOOKUP(dev->encoders, dev->encoders_cap, enc_h, enc);
+    BLOOD_TABLE_LOOKUP(dev->tlases, dev->tlases_cap, tlas_handle, rec);
+    BLOOD_TABLE_LOOKUP(dev->buffers, dev->buffers_cap, instance_buf_handle, ibuf);
+    if (!enc || enc->state != BLOOD_ENC_OPEN || !rec || !ibuf) {
+        pthread_mutex_unlock(&dev->mu);
+        return BLOOD_VK_ERR_INVALID_HANDLE;
+    }
+    if (enc->queue_kind == BLOOD_VK_QUEUE_TRANSFER &&
+        dev->transfer_family != dev->gfx_family &&
+        dev->transfer_family != dev->compute_family) {
+        pthread_mutex_unlock(&dev->mu);
+        return BLOOD_VK_ERR_INVALID_USAGE;
+    }
+    if (!rec->allow_update || rec->scratch_aligned_addr == 0u) {
+        pthread_mutex_unlock(&dev->mu);
+        return BLOOD_VK_ERR_INVALID_USAGE;
+    }
+    if ((ibuf->usage & BLOOD_VK_BUF_ACCEL_INPUT) == 0u || ibuf->device_addr == 0u) {
+        pthread_mutex_unlock(&dev->mu);
+        return BLOOD_VK_ERR_INVALID_USAGE;
+    }
+    if (instance_count != rec->instance_count) {
+        pthread_mutex_unlock(&dev->mu);
+        return BLOOD_VK_ERR_INVALID_DESC;
+    }
+    uint64_t inst_bytes = (uint64_t)instance_count * (uint64_t)sizeof(VkAccelerationStructureInstanceKHR);
+    if (instance_offset > ibuf->size || inst_bytes > ibuf->size - instance_offset) {
+        pthread_mutex_unlock(&dev->mu);
+        return BLOOD_VK_ERR_OUT_OF_BOUNDS;
+    }
+    uint64_t inst_addr = ibuf->device_addr + instance_offset;
+    if ((inst_addr & 15u) != 0u) {
+        pthread_mutex_unlock(&dev->mu);
+        return BLOOD_VK_ERR_UNALIGNED;
+    }
+
+    VkMemoryBarrier2 pre_mb = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+        .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+        .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+        .dstAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+                         VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR |
+                         VK_ACCESS_2_SHADER_READ_BIT,
+    };
+    VkDependencyInfo pre_dep = {
+        .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+        .memoryBarrierCount = 1u,
+        .pMemoryBarriers = &pre_mb,
+    };
+    dev->vk.CmdPipelineBarrier2(enc->cmd, &pre_dep);
+
+    if (enc->ts_pool != VK_NULL_HANDLE) {
+        dev->vk.CmdResetQueryPool(enc->cmd, enc->ts_pool, 0u, 2u);
+        dev->vk.CmdWriteTimestamp2(enc->cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, enc->ts_pool, 0u);
+    }
+
+    VkAccelerationStructureGeometryKHR geom = {
+        .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+        .geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR,
+        .geometry = {
+            .instances = {
+                .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR,
+                .arrayOfPointers = VK_FALSE,
+                .data = { .deviceAddress = inst_addr },
+            },
+        },
+    };
+    VkAccelerationStructureBuildGeometryInfoKHR build_info = {
+        .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
+        .type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+        .flags = rec->build_flags,
+        .mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR,
+        .srcAccelerationStructure = rec->as,
+        .dstAccelerationStructure = rec->as,
+        .geometryCount = 1u,
+        .pGeometries = &geom,
+        .scratchData = { .deviceAddress = rec->scratch_aligned_addr },
+    };
+    VkAccelerationStructureBuildRangeInfoKHR range_info = {
+        .primitiveCount = instance_count,
+    };
+    const VkAccelerationStructureBuildRangeInfoKHR *range_ptr = &range_info;
+    dev->vk.CmdBuildAccelerationStructuresKHR(enc->cmd, 1u, &build_info, &range_ptr);
+
+    if (enc->ts_pool != VK_NULL_HANDLE) {
+        dev->vk.CmdWriteTimestamp2(enc->cmd, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, enc->ts_pool, 1u);
+        enc->ts_written = true;
+    }
+
+    VkMemoryBarrier2 post_mb = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+        .srcStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+        .srcAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+        .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+        .dstAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+                         VK_ACCESS_2_SHADER_READ_BIT |
+                         VK_ACCESS_2_MEMORY_READ_BIT |
+                         VK_ACCESS_2_MEMORY_WRITE_BIT,
+    };
+    VkDependencyInfo post_dep = {
+        .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+        .memoryBarrierCount = 1u,
+        .pMemoryBarriers = &post_mb,
+    };
+    dev->vk.CmdPipelineBarrier2(enc->cmd, &post_dep);
+
+    pthread_mutex_unlock(&dev->mu);
+    return BLOOD_VK_OK;
+}
+
 void blood_vk_destroy_tlas(uint64_t dev_h, uint64_t tlas_handle) {
     BloodVkDevice *dev = dev_from_u64(dev_h);
     if (!dev) return;
@@ -4218,7 +4407,9 @@ void blood_vk_destroy_tlas(uint64_t dev_h, uint64_t tlas_handle) {
         }
         if (rec->buffer != VK_NULL_HANDLE) dev->vk.DestroyBuffer(dev->device, rec->buffer, nullptr);
         if (rec->memory != VK_NULL_HANDLE) dev->vk.FreeMemory(dev->device, rec->memory, nullptr);
-        vram_sub_buffer(dev, rec->alloc_bytes);
+        if (rec->scratch_buffer != VK_NULL_HANDLE) dev->vk.DestroyBuffer(dev->device, rec->scratch_buffer, nullptr);
+        if (rec->scratch_memory != VK_NULL_HANDLE) dev->vk.FreeMemory(dev->device, rec->scratch_memory, nullptr);
+        vram_sub_buffer(dev, rec->alloc_bytes + rec->scratch_alloc_bytes);
         uint32_t g = next_gen(rec->gen);
         memset(rec, 0, sizeof(*rec));
         rec->gen = g;
@@ -5352,7 +5543,8 @@ int32_t blood_vk_begin_compute(uint64_t dev_h, uint64_t enc_h, uint32_t dynamic_
 
     vk_memory_barrier(dev, enc->cmd,
         VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
-        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+        VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
 
     if (enc->ts_pool != VK_NULL_HANDLE) {
         dev->vk.CmdResetQueryPool(enc->cmd, enc->ts_pool, 0u, 2u);
@@ -5576,7 +5768,8 @@ int32_t blood_vk_begin_render(
         VK_ACCESS_2_INDEX_READ_BIT |
         VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
         VK_ACCESS_2_SHADER_READ_BIT |
-        VK_ACCESS_2_MEMORY_READ_BIT);
+        VK_ACCESS_2_MEMORY_READ_BIT |
+        VK_ACCESS_2_MEMORY_WRITE_BIT);
 
     // Queries must be reset and timestamps written OUTSIDE dynamic rendering.
     // Pipeline-statistics queries begin INSIDE dynamic rendering so mesh-shader draws can end
@@ -5944,6 +6137,51 @@ int32_t blood_vk_draw_mesh_tasks(uint64_t dev_h, uint64_t enc_h, uint32_t x, uin
             enc->stats_written = true;
         }
         dev->vk.CmdDrawMeshTasksEXT(enc->cmd, x, y, z);
+    }
+    pthread_mutex_unlock(&dev->mu);
+    return BLOOD_VK_OK;
+}
+
+int32_t blood_vk_draw_mesh_tasks_indirect(
+    uint64_t dev_h,
+    uint64_t enc_h,
+    uint64_t indirect_h,
+    uint64_t offset,
+    uint32_t draw_count,
+    uint32_t stride
+) {
+    BloodVkDevice *dev = dev_from_u64(dev_h);
+    if (!dev) return BLOOD_VK_ERR_INVALID_HANDLE;
+    if ((offset & 3u) != 0u || (stride & 3u) != 0u) return BLOOD_VK_ERR_UNALIGNED;
+
+    pthread_mutex_lock(&dev->mu);
+    if (dev->caps.mesh_shader == 0u || !dev->vk.CmdDrawMeshTasksIndirectEXT) {
+        pthread_mutex_unlock(&dev->mu);
+        return BLOOD_VK_ERR_CAPABILITY_UNSUPPORTED;
+    }
+    BloodVkEncoder *enc = nullptr;
+    BloodVkBuffer *ibuf = nullptr;
+    BLOOD_TABLE_LOOKUP(dev->encoders, dev->encoders_cap, enc_h, enc);
+    BLOOD_TABLE_LOOKUP(dev->buffers, dev->buffers_cap, indirect_h, ibuf);
+    if (!enc || enc->state != BLOOD_ENC_RENDER || !ibuf) {
+        pthread_mutex_unlock(&dev->mu);
+        return BLOOD_VK_ERR_INVALID_HANDLE;
+    }
+    if (!enc->has_pipe) {
+        pthread_mutex_unlock(&dev->mu);
+        return BLOOD_VK_ERR_INVALID_PIPELINE;
+    }
+    if ((ibuf->usage & BLOOD_VK_BUF_INDIRECT) == 0u) {
+        pthread_mutex_unlock(&dev->mu);
+        return BLOOD_VK_ERR_INVALID_USAGE;
+    }
+    if (draw_count > 0u) {
+        if (enc->stats_active && enc->stats_pool != VK_NULL_HANDLE) {
+            dev->vk.CmdEndQuery(enc->cmd, enc->stats_pool, 0u);
+            enc->stats_active = false;
+            enc->stats_written = true;
+        }
+        dev->vk.CmdDrawMeshTasksIndirectEXT(enc->cmd, ibuf->buffer, (VkDeviceSize)offset, draw_count, stride);
     }
     pthread_mutex_unlock(&dev->mu);
     return BLOOD_VK_OK;
@@ -6575,7 +6813,8 @@ int32_t blood_vk_submit_mt_draws(
         VK_ACCESS_2_INDEX_READ_BIT |
         VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
         VK_ACCESS_2_SHADER_READ_BIT |
-        VK_ACCESS_2_MEMORY_READ_BIT);
+        VK_ACCESS_2_MEMORY_READ_BIT |
+        VK_ACCESS_2_MEMORY_WRITE_BIT);
 
     if (ts_pool != VK_NULL_HANDLE) {
         dev->vk.CmdResetQueryPool(prim_cmd, ts_pool, 0u, 2u);
@@ -6806,6 +7045,13 @@ int32_t blood_vk_end_render(uint64_t dev_h, uint64_t enc_h) {
             }
         }
     }
+
+    // Make fragment/task/mesh BDA stores & atomics visible to downstream compute, copies, and host reads.
+    vk_memory_barrier(dev, enc->cmd,
+        VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+        VK_ACCESS_2_MEMORY_WRITE_BIT,
+        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_HOST_BIT,
+        VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_HOST_READ_BIT);
 
     enc->state = BLOOD_ENC_OPEN;
     enc->has_pipe = false;

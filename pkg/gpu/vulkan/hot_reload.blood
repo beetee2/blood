@@ -570,3 +570,276 @@ pub fn HotComputePipeline.destroy(move h: HotComputePipeline) needs { gpu.Gpu } 
     }
     gpu.Gpu.destroy_compute_pipeline(move active)
 }
+
+priv fn build_mesh_pso(
+    task_spv: [u8],
+    task_entry: str,
+    mesh_spv: [u8],
+    mesh_entry: str,
+    fs_spv: [u8],
+    fs_entry: str,
+    desc: gpu.RenderPipelineDesc,
+) -> gpu.Pipeline needs { gpu.Gpu, Control } fails { gpu.Error } {
+    let mesh_sh = gpu.Gpu.compile_shader(.Spirv, mesh_spv)?
+    defer gpu.Gpu.destroy_shader(move mesh_sh)
+    let fs_sh = gpu.Gpu.compile_shader(.Spirv, fs_spv)?
+    defer gpu.Gpu.destroy_shader(move fs_sh)
+    if task_spv.len() > 0u64 {
+        let task_sh = gpu.Gpu.compile_shader(.Spirv, task_spv)?
+        defer gpu.Gpu.destroy_shader(move task_sh)
+        Control.create_task_mesh_pipeline(task_sh, task_entry, mesh_sh, mesh_entry, fs_sh, fs_entry, desc)?
+    } else {
+        Control.create_mesh_pipeline(mesh_sh, mesh_entry, fs_sh, fs_entry, desc)?
+    }
+}
+
+/// Linear hot-reloadable task/mesh graphics pipeline preserving its last known-good PSO across
+/// failed reloads and supporting fence-safe deferred retirement for pipelined multi-frame loops.
+pub linear struct HotMeshPipeline {
+    priv active: gpu.Pipeline
+    priv desc: gpu.RenderPipelineDesc
+    priv task_entry: str
+    priv mesh_entry: str
+    priv fs_entry: str
+    priv generation: u64
+    priv last_good_task_spv: Vec<u8>
+    priv last_good_mesh_spv: Vec<u8>
+    priv last_good_fs_spv: Vec<u8>
+    priv last_event: ReloadEvent
+    priv retired: Vec<RetiredRenderPipe>
+}
+
+/// Compiles initial optional-task/mesh/fragment SPIR-V modules and constructs a `HotMeshPipeline`
+/// at generation 1. Pass an empty `task_spv` slice for mesh-only pipelines.
+pub fn HotMeshPipeline.new(
+    task_spv: [u8],
+    task_entry: str,
+    mesh_spv: [u8],
+    mesh_entry: str,
+    fs_spv: [u8],
+    fs_entry: str,
+    desc: gpu.RenderPipelineDesc,
+) -> HotMeshPipeline needs { gpu.Gpu, Control } fails { gpu.Error } {
+    let active = build_mesh_pso(task_spv, task_entry, mesh_spv, mesh_entry, fs_spv, fs_entry, desc)?
+    HotMeshPipeline {
+        active
+        desc
+        task_entry: task_entry.clone()
+        mesh_entry: mesh_entry.clone()
+        fs_entry: fs_entry.clone()
+        generation: 1u64
+        last_good_task_spv: hot_clone_bytes(task_spv)
+        last_good_mesh_spv: hot_clone_bytes(mesh_spv)
+        last_good_fs_spv: hot_clone_bytes(fs_spv)
+        last_event: ReloadEvent {
+            generation: 1u64
+            ok: true
+            compile_us: 0u64
+            pso_swap_us: 0u64
+            error_message: ""
+        }
+        retired: []
+    }
+}
+
+/// Binds the currently active mesh graphics PSO onto `pass`.
+pub fn HotMeshPipeline.bind(h: HotMeshPipeline, mut pass: gpu.RenderPass) needs { gpu.Gpu } fails { gpu.Error } {
+    gpu.Gpu.set_render_pipeline(mut pass, h.active)?
+}
+
+/// Current monotonic PSO generation (starts at 1; increments only on successful swaps).
+@inline
+pub fn HotMeshPipeline.generation(h: HotMeshPipeline) -> u64 { h.generation }
+
+/// Immutable `RenderPipelineDesc` used when rebuilding this mesh pipeline.
+@inline
+pub fn HotMeshPipeline.desc(h: HotMeshPipeline) -> gpu.RenderPipelineDesc { h.desc }
+
+/// Most recent `ReloadEvent` recorded by `new`, `try_reload`, `try_reload_timed`, `try_reload_deferred`, or `record_compile_error`.
+pub fn HotMeshPipeline.last_event(h: HotMeshPipeline) -> ReloadEvent {
+    ReloadEvent {
+        generation: h.last_event.generation
+        ok: h.last_event.ok
+        compile_us: h.last_event.compile_us
+        pso_swap_us: h.last_event.pso_swap_us
+        error_message: h.last_event.error_message.clone()
+    }
+}
+
+/// View of the last known-good task SPIR-V bytes (empty for mesh-only pipelines).
+pub fn HotMeshPipeline.last_good_task_spv(h: HotMeshPipeline) -> [u8] { h.last_good_task_spv.view_of() }
+
+/// View of the last known-good mesh SPIR-V bytes.
+pub fn HotMeshPipeline.last_good_mesh_spv(h: HotMeshPipeline) -> [u8] { h.last_good_mesh_spv.view_of() }
+
+/// View of the last known-good fragment SPIR-V bytes.
+pub fn HotMeshPipeline.last_good_fs_spv(h: HotMeshPipeline) -> [u8] { h.last_good_fs_spv.view_of() }
+
+priv fn hot_mesh_commit_or_fail(
+    mut h: HotMeshPipeline,
+    new_task_spv: [u8],
+    new_mesh_spv: [u8],
+    new_fs_spv: [u8],
+    compile_us: u64,
+    pso_swap_us: u64,
+    retire_after: Option<gpu.Fence>,
+    move built: Result<gpu.Pipeline, gpu.Error>,
+) -> ReloadEvent needs { gpu.Gpu } {
+    match move built {
+        .Ok(new_pipe) => {
+            let old_pipe = std.mem.replace<gpu.Pipeline>(mut h.active, move new_pipe)
+            match retire_after {
+                .Some(fence) => h.retired.push(RetiredRenderPipe { retire_after: fence, pipe: move old_pipe })
+                .None => gpu.Gpu.destroy_render_pipeline(move old_pipe)
+            }
+            h.generation += 1u64
+            h.last_good_task_spv = hot_clone_bytes(new_task_spv)
+            h.last_good_mesh_spv = hot_clone_bytes(new_mesh_spv)
+            h.last_good_fs_spv = hot_clone_bytes(new_fs_spv)
+            let ev = ReloadEvent {
+                generation: h.generation
+                ok: true
+                compile_us
+                pso_swap_us
+                error_message: ""
+            }
+            h.last_event = ReloadEvent {
+                generation: ev.generation
+                ok: ev.ok
+                compile_us: ev.compile_us
+                pso_swap_us: ev.pso_swap_us
+                error_message: ""
+            }
+            ev
+        }
+        .Err(e) => {
+            let msg = hot_gpu_error_message(e)
+            let ev = ReloadEvent {
+                generation: h.generation
+                ok: false
+                compile_us
+                pso_swap_us
+                error_message: msg
+            }
+            h.last_event = ReloadEvent {
+                generation: ev.generation
+                ok: ev.ok
+                compile_us: ev.compile_us
+                pso_swap_us: ev.pso_swap_us
+                error_message: ev.error_message.clone()
+            }
+            ev
+        }
+    }
+}
+
+/// Attempts to build a replacement mesh graphics PSO and atomically swap it into `h`.
+/// Preserves the active PSO and `generation` completely intact on any error.
+pub fn HotMeshPipeline.try_reload(
+    mut h: HotMeshPipeline,
+    new_task_spv: [u8],
+    new_mesh_spv: [u8],
+    new_fs_spv: [u8],
+    compile_us: u64,
+) -> ReloadEvent needs { gpu.Gpu, Control } {
+    let built: Result<gpu.Pipeline, gpu.Error> = try {
+        .Ok(build_mesh_pso(new_task_spv, h.task_entry, new_mesh_spv, h.mesh_entry, new_fs_spv, h.fs_entry, h.desc)?)
+    } catch { e => .Err(e) }
+    hot_mesh_commit_or_fail(mut h, new_task_spv, new_mesh_spv, new_fs_spv, compile_us, 0u64, .None, move built)
+}
+
+/// Like `HotMeshPipeline.try_reload`, additionally measuring wall-monotonic `pso_swap_us` via `std.sys.Clock`.
+pub fn HotMeshPipeline.try_reload_timed(
+    mut h: HotMeshPipeline,
+    new_task_spv: [u8],
+    new_mesh_spv: [u8],
+    new_fs_spv: [u8],
+    compile_us: u64,
+) -> ReloadEvent needs { gpu.Gpu, Control, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let built: Result<gpu.Pipeline, gpu.Error> = try {
+        .Ok(build_mesh_pso(new_task_spv, h.task_entry, new_mesh_spv, h.mesh_entry, new_fs_spv, h.fs_entry, h.desc)?)
+    } catch { e => .Err(e) }
+    let t1 = std.sys.Clock.now()
+    let swap_us = if t1 >= t0 { (t1 - t0) / 1000u64 } else { 0u64 }
+    hot_mesh_commit_or_fail(mut h, new_task_spv, new_mesh_spv, new_fs_spv, compile_us, swap_us, .None, move built)
+}
+
+/// Like `HotMeshPipeline.try_reload_timed`, but defers destruction of the replaced mesh PSO
+/// until `retire_after` has completed on the GPU.
+pub fn HotMeshPipeline.try_reload_deferred(
+    mut h: HotMeshPipeline,
+    new_task_spv: [u8],
+    new_mesh_spv: [u8],
+    new_fs_spv: [u8],
+    compile_us: u64,
+    retire_after: gpu.Fence,
+) -> ReloadEvent needs { gpu.Gpu, Control, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let built: Result<gpu.Pipeline, gpu.Error> = try {
+        .Ok(build_mesh_pso(new_task_spv, h.task_entry, new_mesh_spv, h.mesh_entry, new_fs_spv, h.fs_entry, h.desc)?)
+    } catch { e => .Err(e) }
+    let t1 = std.sys.Clock.now()
+    let swap_us = if t1 >= t0 { (t1 - t0) / 1000u64 } else { 0u64 }
+    hot_mesh_commit_or_fail(mut h, new_task_spv, new_mesh_spv, new_fs_spv, compile_us, swap_us, .Some(retire_after), move built)
+}
+
+/// Destroys any deferred retired mesh PSOs whose `retire_after` fence has completed.
+pub fn HotMeshPipeline.collect_retired(mut h: HotMeshPipeline) -> u64 needs { gpu.Gpu } {
+    let old = std.mem.replace<Vec<RetiredRenderPipe>>(mut h.retired, [])
+    let kept: Vec<RetiredRenderPipe> = []
+    let freed: u64 = 0u64
+    for item in move old {
+        let RetiredRenderPipe { retire_after, pipe } = move item
+        if gpu.Gpu.poll_fence(retire_after) {
+            gpu.Gpu.destroy_render_pipeline(move pipe)
+            freed += 1u64
+        } else {
+            kept.push(RetiredRenderPipe { retire_after, pipe: move pipe })
+        }
+    }
+    let leftover = std.mem.replace<Vec<RetiredRenderPipe>>(mut h.retired, move kept)
+    for item in move leftover {
+        let RetiredRenderPipe { pipe, .. } = move item
+        gpu.Gpu.destroy_render_pipeline(move pipe)
+    }
+    freed
+}
+
+/// Number of replaced mesh PSOs awaiting fence completion before destruction.
+@inline
+pub fn HotMeshPipeline.retired_count(h: HotMeshPipeline) -> u64 { h.retired.len() }
+
+/// Records an upstream mesh shader compilation failure without touching the active PSO or `generation`.
+pub fn HotMeshPipeline.record_compile_error(
+    mut h: HotMeshPipeline,
+    compile_us: u64,
+    error_message: str,
+) -> ReloadEvent {
+    let ev = ReloadEvent {
+        generation: h.generation
+        ok: false
+        compile_us
+        pso_swap_us: 0u64
+        error_message: error_message.clone()
+    }
+    h.last_event = ReloadEvent {
+        generation: ev.generation
+        ok: ev.ok
+        compile_us: ev.compile_us
+        pso_swap_us: ev.pso_swap_us
+        error_message: error_message.clone()
+    }
+    ev
+}
+
+/// Consumes `h`, waits for any deferred retired mesh PSOs, and destroys all owned `gpu.Pipeline`s.
+pub fn HotMeshPipeline.destroy(move h: HotMeshPipeline) needs { gpu.Gpu } {
+    let HotMeshPipeline { active, retired, .. } = move h
+    for item in move retired {
+        let RetiredRenderPipe { retire_after, pipe } = move item
+        match try gpu.Gpu.wait_fence(retire_after) { .Ok(()) => (), .Err(_) => () }
+        gpu.Gpu.destroy_render_pipeline(move pipe)
+    }
+    gpu.Gpu.destroy_render_pipeline(move active)
+}

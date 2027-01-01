@@ -314,7 +314,7 @@ priv fn storage_to_ptr_kind(s: SpirvStorageClass) -> TracePtrKind {
         SpirvStorageClass.Input => TracePtrKind.GlobalInput
         SpirvStorageClass.Output => TracePtrKind.GlobalOutput
         SpirvStorageClass.PushConstant => TracePtrKind.PushConstant
-        SpirvStorageClass.Workgroup => TracePtrKind.Workgroup
+        SpirvStorageClass.Workgroup | SpirvStorageClass.TaskPayloadWorkgroupEXT => TracePtrKind.Workgroup
         SpirvStorageClass.PhysicalStorageBuffer => TracePtrKind.PhysicalStorageBuffer
         SpirvStorageClass.UniformConstant => TracePtrKind.GlobalInput
     }

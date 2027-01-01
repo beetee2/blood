@@ -315,6 +315,9 @@ pub shareable extern service Sys {
         mut out_handle: u64, mut out_addr: u64, mut out_slot: u32,
     ) -> i32 = "blood_vk_build_tlas"
     priv fn refit_tlas(dev: u64, tlas: u64, instances: [RawTlasInstance]) -> i32 = "blood_vk_refit_tlas"
+    priv fn cmd_refit_tlas(
+        dev: u64, enc: u64, tlas: u64, instance_buf: u64, instance_offset: u64, instance_count: u32,
+    ) -> i32 = "blood_vk_cmd_refit_tlas"
     priv fn destroy_tlas(dev: u64, tlas: u64) = "blood_vk_destroy_tlas"
 
     priv fn compile_shader(dev: u64, bytes: [u8], mut out_handle: u64) -> i32 = "blood_vk_compile_shader"
@@ -395,6 +398,9 @@ pub shareable extern service Sys {
         count_buf: u64, count_offset: u64, max_draw_count: u32, stride: u32,
     ) -> i32 = "blood_vk_draw_indexed_indirect_count"
     priv fn draw_mesh_tasks(dev: u64, enc: u64, x: u32, y: u32, z: u32) -> i32 = "blood_vk_draw_mesh_tasks"
+    priv fn draw_mesh_tasks_indirect(
+        dev: u64, enc: u64, indirect: u64, offset: u64, draw_count: u32, stride: u32,
+    ) -> i32 = "blood_vk_draw_mesh_tasks_indirect"
     priv fn replay_render_tape(
         dev: u64, enc: u64, packets: [gpu.TapePacket], push_arena: [u8],
     ) -> i32 = "blood_vk_replay_render_tape"
@@ -708,6 +714,8 @@ pub service Control {
         desc: gpu.RenderPipelineDesc,
     ) -> gpu.Pipeline fails { gpu.Error }
     fn draw_mesh_tasks(mut pass: gpu.RenderPass, x: u32, y: u32, z: u32) fails { gpu.Error }
+    fn draw_mesh_tasks_indirect(mut pass: gpu.RenderPass, indirect: gpu.Buffer, offset: u64, draw_count: u32, stride: u32) fails { gpu.Error }
+    fn cmd_refit_tlas(mut e: gpu.Encoder, mut tlas: gpu.Tlas, instance_buf: gpu.Buffer, offset: u64, count: u32) fails { gpu.Error }
 }
 
 // ---------------------------------------------------------------------------
@@ -1094,6 +1102,31 @@ pub layer Gpu.Vulkan(config: Config): gpu.Gpu, Control needs { Sys } fails { gpu
     fn draw_mesh_tasks(mut pass: gpu.RenderPass, x: u32, y: u32, z: u32) fails { gpu.Error } {
         let .Some((eraw, _)) = sess.tok.borrow_render_pass(pass) else { fail .InvalidHandle }
         vk_check(Sys.draw_mesh_tasks(sess.dev, eraw, x, y, z))?
+    }
+
+    fn draw_mesh_tasks_indirect(
+        mut pass: gpu.RenderPass,
+        indirect: gpu.Buffer,
+        offset: u64,
+        draw_count: u32,
+        stride: u32,
+    ) fails { gpu.Error } {
+        let .Some((eraw, _)) = sess.tok.borrow_render_pass(pass) else { fail .InvalidHandle }
+        let .Some(braw) = sess.tok.borrow_buffer(indirect) else { fail .InvalidHandle }
+        vk_check(Sys.draw_mesh_tasks_indirect(sess.dev, eraw, braw, offset, draw_count, stride))?
+    }
+
+    fn cmd_refit_tlas(
+        mut e: gpu.Encoder,
+        mut tlas: gpu.Tlas,
+        instance_buf: gpu.Buffer,
+        offset: u64,
+        count: u32,
+    ) fails { gpu.Error } {
+        let .Some((eraw, _)) = sess.tok.borrow_encoder(e) else { fail .InvalidHandle }
+        let .Some(traw) = sess.tok.borrow_tlas(tlas) else { fail .InvalidHandle }
+        let .Some(braw) = sess.tok.borrow_buffer(instance_buf) else { fail .InvalidHandle }
+        vk_check(Sys.cmd_refit_tlas(sess.dev, eraw, traw, braw, offset, count))?
     }
 
     // --- gpu.Gpu ---

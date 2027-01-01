@@ -673,6 +673,57 @@ priv fn run_blas_tlas_ray_query_suite(prefer_software: bool) needs { Sys, std.r#
             assert v2_f32_near(std.bytes.load_u32_le(rd.view_of(), 4u64), 4.0f32)
             assert v2_f32_near(std.bytes.load_u32_le(rd.view_of(), 16u64), 0.25f32)
             assert v2_f32_near(std.bytes.load_u32_le(rd.view_of(), 20u64), 0.25f32)
+
+            // 3b. Encoder-recorded zero-alloc GPU TLAS refit (`Control.cmd_refit_tlas`)
+            // Translate +6.0 along Z in persistent VRAM instance buffer -> t == 4.0 + 6.0 == 10.0
+            let inst_buf = gpu.Gpu.create_buffer(gpu.BufferDesc {
+                size: 64u64
+                usage: gpu.BufferUsage.from_bits(gpu.BUF_ACCEL_INPUT | gpu.BUF_STORAGE | gpu.BUF_DEVICE_ADDR | gpu.BUF_MAP_WRITE | gpu.BUF_COPY_DST)
+                memory: .HostUpload
+            })?
+            defer gpu.Gpu.destroy_buffer(move inst_buf)
+            let raw_inst = std.bytes.Bytes.with_capacity(64u64)
+            // Row-major 3x4 affine transform: identity + (0, 0, 6.0)
+            raw_inst.push_u32_le(1.0f32.to_bits()); raw_inst.push_u32_le(0.0f32.to_bits()); raw_inst.push_u32_le(0.0f32.to_bits()); raw_inst.push_u32_le(0.0f32.to_bits())
+            raw_inst.push_u32_le(0.0f32.to_bits()); raw_inst.push_u32_le(1.0f32.to_bits()); raw_inst.push_u32_le(0.0f32.to_bits()); raw_inst.push_u32_le(0.0f32.to_bits())
+            raw_inst.push_u32_le(0.0f32.to_bits()); raw_inst.push_u32_le(0.0f32.to_bits()); raw_inst.push_u32_le(1.0f32.to_bits()); raw_inst.push_u32_le(6.0f32.to_bits())
+            raw_inst.push_u32_le(0xFF00_0000u32) // custom_index=0 | (mask=0xFF << 24)
+            raw_inst.push_u32_le(0u32)           // sbt_offset=0 | (flags=0 << 24)
+            raw_inst.push_u64_le(blas.device_addr())
+            gpu.Gpu.write_buffer(mut inst_buf, 0u64, raw_inst.view_of())?
+            gpu.Gpu.write_buffer(mut out_buf, 0u64, zeros)?
+
+            let vram_pre_cmd_refit = Control.vram_stats().live_bytes
+            let renc = gpu.Gpu.begin_encoder(.Graphics)?
+            let refit_ok: Result<(), gpu.Error> = try {
+                Control.cmd_refit_tlas(mut renc, mut tlas, inst_buf, 0u64, 1u32)?
+                .Ok(())
+            } catch { e => .Err(e) }
+            match refit_ok {
+                .Ok(()) => ()
+                .Err(e) => { gpu.Gpu.discard_encoder(move renc); fail e }
+            }
+            let rpass = gpu.Gpu.begin_compute(move renc, gpu.ComputePassDesc {})?
+            let rok: Result<(), gpu.Error> = try {
+                gpu.Gpu.set_compute_pipeline(mut rpass, pipe)?
+                gpu.Gpu.push_compute_constants(mut rpass, pc.view_of())?
+                gpu.Gpu.dispatch(mut rpass, 1u32, 1u32, 1u32)?
+                .Ok(())
+            } catch { e => .Err(e) }
+            let renc2 = gpu.Gpu.end_compute(move rpass)?
+            match rok {
+                .Ok(()) => ()
+                .Err(e) => { gpu.Gpu.discard_encoder(move renc2); fail e }
+            }
+            let rcmd = gpu.Gpu.finish(move renc2)?
+            let rfence = gpu.Gpu.submit(move rcmd, [])?
+            gpu.Gpu.wait_fence(rfence)?
+            assert Control.vram_stats().live_bytes == vram_pre_cmd_refit
+
+            let _ = gpu.Gpu.read_buffer(out_buf, 0u64, mut rd.view_of_mut())?
+            assert std.bytes.load_u32_le(rd.view_of(), 0u64) == gpu.RAY_INTERSECTION_TRIANGLE
+            assert v2_f32_near(std.bytes.load_u32_le(rd.view_of(), 4u64), 10.0f32)
+            assert std.bytes.load_u32_le(rd.view_of(), 32u64) == gpu.RAY_INTERSECTION_NONE
         }
 
         // Verify VRAM returned to baseline after BLAS/TLAS destruction
